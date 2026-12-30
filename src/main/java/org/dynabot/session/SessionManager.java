@@ -4,6 +4,7 @@ import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import org.dynabot.config.AppConfig;
 
+import java.util.Collection;
 import java.util.Optional;
 
 /**
@@ -87,4 +88,39 @@ public interface SessionManager {
      * @return Future containing session count
      */
     Future<Long> getSessionCount();
+
+    /**
+     * Persist an outbound QoS 1/2 pending message asynchronously.
+     */
+    default Future<Void> savePendingMessage(String clientId, ClientSession.PendingMessage message) {
+        return Future.succeededFuture();
+    }
+
+    /**
+     * Remove an outbound QoS 1/2 pending message asynchronously.
+     */
+    default Future<Void> removePendingMessage(String clientId, int qos, int messageId) {
+        return Future.succeededFuture();
+    }
+
+    /**
+     * Persist an inbound QoS 2 packet ID asynchronously.
+     */
+    default Future<Void> saveInboundQoS2(String clientId, int messageId) {
+        return Future.succeededFuture();
+    }
+
+    /**
+     * Remove an inbound QoS 2 packet ID asynchronously.
+     */
+    default Future<Void> removeInboundQoS2(String clientId, int messageId) {
+        return Future.succeededFuture();
+    }
+
+    /**
+     * Persist queued outbound QoS 1/2 messages asynchronously.
+     */
+    default Future<Void> saveQueuedMessages(String clientId, Collection<ClientSession.QueuedMessage> queuedMessages) {
+        return Future.succeededFuture();
+    }
 }

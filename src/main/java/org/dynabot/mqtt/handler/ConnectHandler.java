@@ -7,6 +7,7 @@ import io.vertx.mqtt.MqttEndpoint;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.auth.AuthProvider;
 import org.dynabot.config.AppConfig;
+import org.dynabot.mqtt.delivery.OutboundMessageDelivery;
 import org.dynabot.session.ClientSession;
 import org.dynabot.session.SessionManager;
 import org.dynabot.subscription.SubscriptionManager;
@@ -25,14 +26,17 @@ public class ConnectHandler {
     private final SubscriptionManager subscriptionManager;
     private final AppConfig config;
     private final AuthProvider authProvider;
+    private final OutboundMessageDelivery outboundDelivery;
 
     public ConnectHandler(Vertx vertx, SessionManager sessionManager,
-            SubscriptionManager subscriptionManager, AppConfig config, AuthProvider authProvider) {
+            SubscriptionManager subscriptionManager, AppConfig config, AuthProvider authProvider,
+            OutboundMessageDelivery outboundDelivery) {
         this.vertx = vertx;
         this.sessionManager = sessionManager;
         this.subscriptionManager = subscriptionManager;
         this.config = config;
         this.authProvider = authProvider;
+        this.outboundDelivery = outboundDelivery;
     }
 
     /**
@@ -118,15 +122,19 @@ public class ConnectHandler {
                     localSessions.put(clientId, session);
 
                     // Accept connection BEFORE updateSession (in case updateSession is slow/fails)
-                    boolean sessionPresent = !cleanSession && !session.getSubscriptions().isEmpty();
+                    boolean sessionPresent = !cleanSession && (session.isRestored() || session.hasPersistentState());
                     endpoint.accept(sessionPresent);
 
                     log.info("Client connected: {} (sessionPresent: {})", clientId, sessionPresent);
 
-                    // If session was restored, re-register subscriptions
+                    // If session was restored, re-register subscriptions and replay pending outbound packets
                     if (sessionPresent) {
                         session.getSubscriptions()
                                 .forEach((topic, qos) -> subscriptionManager.addSubscription(clientId, topic, qos));
+
+                        if (outboundDelivery != null) {
+                            vertx.runOnContext(v -> outboundDelivery.replaySession(session));
+                        }
                     }
 
                     // Update session in background - don't fail the connection if this fails
