@@ -14,7 +14,10 @@ import io.vertx.ext.web.handler.BodyHandler;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
 import org.dynabot.acl.RedisAclProvider;
+import org.dynabot.auth.RedisAuthProvider;
 import org.dynabot.config.AppConfig;
+import org.dynabot.retain.LocalRetainMessageStore;
+import org.dynabot.retain.RedisRetainMessageStore;
 import org.dynabot.routing.DataRoute;
 import org.dynabot.routing.RouteManager;
 import org.dynabot.session.RedisSessionManager;
@@ -460,6 +463,299 @@ class AdminControllerTest {
                             });
                             return s.close();
                         }))
+                .onComplete(testContext.succeedingThenComplete());
+
+        assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void retainedMessagesApiSupportsScanPaginationPrefixFilterSlashDeletionAndClusterSync(
+            Vertx vertx, VertxTestContext testContext) throws Throwable {
+        FakeRedisSupport.InMemoryRedis redis = new FakeRedisSupport.InMemoryRedis();
+        redis.scanPageSize = 2;
+
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("redis", new JsonObject().put("enabled", true))
+                        .put("cluster", new JsonObject().put("node-name", "node-1")))));
+        RedisRetainMessageStore retainStore = new RedisRetainMessageStore(vertx, config, redis.api());
+        AdminController controller = new AdminController(vertx, config, redis.api(), null, retainStore, null);
+
+        Router router = Router.router(vertx);
+        router.get("/api/admin/retained").handler(controller::getRetainedMessages);
+        router.delete("/api/admin/retained").handler(controller::deleteRetainedMessage);
+        router.delete("/api/admin/retained/*").handler(controller::deleteRetainedMessage);
+
+        HttpServer server = vertx.createHttpServer().requestHandler(router);
+        HttpClient httpClient = vertx.createHttpClient();
+
+        Future.all(
+                retainStore.store("sensors/room1/temp", Buffer.buffer("21.5"), 1),
+                retainStore.store("sensors/room2/humidity", Buffer.buffer("55%"), 0),
+                retainStore.store("sensors/room+3/temp", Buffer.buffer("23.0"), 1),
+                retainStore.store("alerts/fire/zone1", Buffer.buffer("OK"), 2))
+                .compose(v -> {
+                    redis.publishedMessages.clear();
+                    redis.commandsExecuted.clear();
+                    return server.listen(0, "127.0.0.1");
+                })
+                .compose(s -> {
+                    int port = s.actualPort();
+                    // 1. Cursor pagination with prefix=sensors/
+                    return requestJson(httpClient, port, "/api/admin/retained?prefix=sensors/&cursor=0&limit=2")
+                            .compose(page1 -> {
+                                testContext.verify(() -> {
+                                    JsonArray msgs = page1.getJsonArray("messages");
+                                    assertEquals(2, msgs.size());
+                                    assertTrue(page1.getBoolean("hasMore"));
+                                    assertNotEquals("0", page1.getString("nextCursor"));
+                                    for (int i = 0; i < msgs.size(); i++) {
+                                        assertTrue(msgs.getJsonObject(i).getString("topic").startsWith("sensors/"));
+                                    }
+                                    assertFalse(redis.commandsExecuted.contains("keys"), "Must never call KEYS");
+                                });
+                                String next = page1.getString("nextCursor");
+                                return requestJson(httpClient, port, "/api/admin/retained?prefix=sensors/&cursor=" + next + "&limit=2");
+                            })
+                            .compose(page2 -> {
+                                testContext.verify(() -> {
+                                    assertEquals(1, page2.getJsonArray("messages").size());
+                                    assertFalse(page2.getBoolean("hasMore"));
+                                    assertEquals("0", page2.getString("nextCursor"));
+                                });
+                                // 2. Delete slash-containing topic via wildcard path
+                                return sendHttp(httpClient, HttpMethod.DELETE, port,
+                                        "/api/admin/retained/sensors/room+3/temp", null);
+                            })
+                            .compose(del1 -> {
+                                testContext.verify(() -> {
+                                    assertEquals(200, del1.statusCode);
+                                    assertEquals("sensors/room+3/temp", new JsonObject(del1.body).getString("topic"));
+                                    assertFalse(redis.strings.containsKey("dynamq:retain:sensors/room+3/temp"));
+                                    List<String> syncs = redis.publishedMessages.stream()
+                                            .filter(m -> m.startsWith("dynamq:retain:sync::"))
+                                            .toList();
+                                    assertEquals(1, syncs.size());
+                                    JsonObject syncJson = new JsonObject(syncs.get(0).substring("dynamq:retain:sync::".length()));
+                                    assertEquals("remove", syncJson.getString("action"));
+                                    assertEquals("sensors/room+3/temp", syncJson.getString("topic"));
+                                });
+                                // 3. Delete slash-containing topic via query param
+                                return sendHttp(httpClient, HttpMethod.DELETE, port,
+                                        "/api/admin/retained?topic=alerts/fire/zone1", null);
+                            })
+                            .compose(del2 -> {
+                                testContext.verify(() -> {
+                                    assertEquals(200, del2.statusCode);
+                                    assertFalse(redis.strings.containsKey("dynamq:retain:alerts/fire/zone1"));
+                                    long syncCount = redis.publishedMessages.stream()
+                                            .filter(m -> m.startsWith("dynamq:retain:sync::"))
+                                            .count();
+                                    assertEquals(2, syncCount);
+                                });
+                                return s.close();
+                            });
+                })
+                .onComplete(testContext.succeedingThenComplete());
+
+        assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void retainedMessagesApiWorksWithLocalInMemoryStoreWhenRedisDisabled(
+            Vertx vertx, VertxTestContext testContext) throws Throwable {
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
+                .put("dynamq", new JsonObject().put("redis", new JsonObject().put("enabled", false)))));
+        LocalRetainMessageStore localStore = new LocalRetainMessageStore(config);
+        AdminController controller = new AdminController(vertx, config, null, null, localStore, null);
+
+        Router router = Router.router(vertx);
+        router.get("/api/admin/retained").handler(controller::getRetainedMessages);
+        router.delete("/api/admin/retained/*").handler(controller::deleteRetainedMessage);
+
+        HttpServer server = vertx.createHttpServer().requestHandler(router);
+        HttpClient httpClient = vertx.createHttpClient();
+
+        Future.all(
+                localStore.store("factory/a/temp", Buffer.buffer("10"), 1),
+                localStore.store("factory/b/temp", Buffer.buffer("20"), 1),
+                localStore.store("office/c/temp", Buffer.buffer("30"), 0))
+                .compose(v -> server.listen(0, "127.0.0.1"))
+                .compose(s -> {
+                    int port = s.actualPort();
+                    return requestJson(httpClient, port, "/api/admin/retained?prefix=factory/&cursor=0&limit=1")
+                            .compose(page1 -> {
+                                testContext.verify(() -> {
+                                    assertEquals(1, page1.getJsonArray("messages").size());
+                                    assertEquals("factory/a/temp", page1.getJsonArray("messages").getJsonObject(0).getString("topic"));
+                                    assertTrue(page1.getBoolean("hasMore"));
+                                    assertEquals("1", page1.getString("nextCursor"));
+                                });
+                                return sendHttp(httpClient, HttpMethod.DELETE, port, "/api/admin/retained/factory/a/temp", null);
+                            })
+                            .compose(del -> {
+                                testContext.verify(() -> {
+                                    assertEquals(200, del.statusCode);
+                                    assertEquals(2, localStore.getRetainCount());
+                                });
+                                return s.close();
+                            });
+                })
+                .onComplete(testContext.succeedingThenComplete());
+
+        assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void mqttUsersApiSupportsScanPaginationAsyncBcryptHashingAuthVerificationAndDeletion(
+            Vertx vertx, VertxTestContext testContext) throws Throwable {
+        FakeRedisSupport.InMemoryRedis redis = new FakeRedisSupport.InMemoryRedis();
+        redis.scanPageSize = 2;
+
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("redis", new JsonObject().put("enabled", true))
+                        .put("auth", new JsonObject().put("bcrypt-cost", 4)))));
+        AdminController controller = new AdminController(vertx, config, redis.api(), null);
+        RedisAuthProvider authProvider = new RedisAuthProvider(vertx, redis.api(), config);
+
+        Router router = Router.router(vertx);
+        router.route().handler(BodyHandler.create());
+        router.get("/api/admin/users").handler(controller::getUsers);
+        router.post("/api/admin/users").handler(controller::createUser);
+        router.delete("/api/admin/users/:username").handler(controller::deleteUser);
+
+        HttpServer server = vertx.createHttpServer().requestHandler(router);
+        HttpClient httpClient = vertx.createHttpClient();
+
+        server.listen(0, "127.0.0.1")
+                .compose(s -> {
+                    int port = s.actualPort();
+                    // 1. Validation error on missing password
+                    return sendHttp(httpClient, HttpMethod.POST, port, "/api/admin/users",
+                            new JsonObject().put("username", "alice").encode())
+                            .compose(bad -> {
+                                testContext.verify(() -> assertEquals(400, bad.statusCode));
+                                // 2. Create 3 users
+                                return Future.all(
+                                        sendHttp(httpClient, HttpMethod.POST, port, "/api/admin/users",
+                                                new JsonObject().put("username", "alice").put("password", "AliceSecret!1").encode()),
+                                        sendHttp(httpClient, HttpMethod.POST, port, "/api/admin/users",
+                                                new JsonObject().put("username", "bob").put("password", "BobSecret!2").encode()),
+                                        sendHttp(httpClient, HttpMethod.POST, port, "/api/admin/users",
+                                                new JsonObject().put("username", "charlie").put("password", "CharlieSecret!3").encode()));
+                            })
+                            .compose(cf -> {
+                                HttpResp aliceResp = cf.resultAt(0);
+                                testContext.verify(() -> {
+                                    assertEquals(201, aliceResp.statusCode);
+                                    assertFalse(aliceResp.body.contains("AliceSecret!1"), "Response must never contain plaintext password");
+                                    assertFalse(aliceResp.body.contains("$2a$"), "Response must never contain BCrypt hash");
+                                    assertFalse(aliceResp.body.contains("password"), "Response must not expose password field");
+                                    String storedHash = redis.strings.get(RedisAuthProvider.USER_KEY_PREFIX + "alice");
+                                    assertNotNull(storedHash);
+                                    assertTrue(storedHash.startsWith("$2a$"), "Stored credential must be a BCrypt hash");
+                                });
+                                // 3. Verify authentication succeeds with RedisAuthProvider
+                                return authProvider.authenticate("client-1", "alice", "AliceSecret!1");
+                            })
+                            .compose(authResult -> {
+                                testContext.verify(() -> assertTrue(authResult.isSuccess()));
+                                redis.commandsExecuted.clear();
+                                // 4. Cursor pagination on GET /api/admin/users
+                                return requestJson(httpClient, port, "/api/admin/users?cursor=0&limit=2");
+                            })
+                            .compose(page1 -> {
+                                testContext.verify(() -> {
+                                    assertEquals(2, page1.getJsonArray("users").size());
+                                    assertTrue(page1.getBoolean("hasMore"));
+                                    assertNotEquals("0", page1.getString("nextCursor"));
+                                    assertFalse(page1.encode().contains("$2a$"), "List must never expose BCrypt hashes");
+                                    assertFalse(page1.encode().contains("Secret"), "List must never expose passwords");
+                                    assertFalse(redis.commandsExecuted.contains("keys"), "Must never call Redis KEYS");
+                                });
+                                String next = page1.getString("nextCursor");
+                                return requestJson(httpClient, port, "/api/admin/users?cursor=" + next + "&limit=2");
+                            })
+                            .compose(page2 -> {
+                                testContext.verify(() -> {
+                                    assertEquals(1, page2.getJsonArray("users").size());
+                                    assertFalse(page2.getBoolean("hasMore"));
+                                    assertEquals("0", page2.getString("nextCursor"));
+                                });
+                                // 5. Delete user
+                                return sendHttp(httpClient, HttpMethod.DELETE, port, "/api/admin/users/alice", null);
+                            })
+                            .compose(del -> {
+                                testContext.verify(() -> {
+                                    assertEquals(200, del.statusCode);
+                                    assertFalse(redis.strings.containsKey(RedisAuthProvider.USER_KEY_PREFIX + "alice"));
+                                });
+                                // 6. Delete non-existent user -> 404
+                                return sendHttp(httpClient, HttpMethod.DELETE, port, "/api/admin/users/alice", null);
+                            })
+                            .compose(notFound -> {
+                                testContext.verify(() -> assertEquals(404, notFound.statusCode));
+                                return s.close();
+                            });
+                })
+                .onComplete(testContext.succeedingThenComplete());
+
+        assertTrue(testContext.awaitCompletion(10, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void auditStorePersistsBoundedEntriesInRedisAndPaginatesNewestFirst(
+            Vertx vertx, VertxTestContext testContext) throws Throwable {
+        FakeRedisSupport.InMemoryRedis redis = new FakeRedisSupport.InMemoryRedis();
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("redis", new JsonObject().put("enabled", true))
+                        .put("admin", new JsonObject()
+                                .put("audit", new JsonObject().put("max-entries", 3))))));
+
+        AdminAuditStore auditStore = new AdminAuditStore(config, redis.api());
+        AdminController controller = new AdminController(vertx, config, redis.api(), null, null, auditStore);
+
+        Router router = Router.router(vertx);
+        router.get("/api/admin/audit").handler(controller::getAuditLogs);
+
+        HttpServer server = vertx.createHttpServer().requestHandler(router);
+        HttpClient httpClient = vertx.createHttpClient();
+
+        // Record 4 entries sequentially (max-entries=3 should trim the oldest #1)
+        auditStore.record(new JsonObject().put("id", "e1").put("method", "POST").put("resource", "users/1"))
+                .compose(v -> auditStore.record(new JsonObject().put("id", "e2").put("method", "POST").put("resource", "users/2")))
+                .compose(v -> auditStore.record(new JsonObject().put("id", "e3").put("method", "PUT").put("resource", "routes/3")))
+                .compose(v -> auditStore.record(new JsonObject().put("id", "e4").put("method", "DELETE").put("resource", "retained/a/b")))
+                .compose(v -> server.listen(0, "127.0.0.1"))
+                .compose(s -> {
+                    int port = s.actualPort();
+                    return requestJson(httpClient, port, "/api/admin/audit?cursor=0&limit=2")
+                            .compose(page1 -> {
+                                testContext.verify(() -> {
+                                    assertEquals(3, redis.lists.get(AdminAuditStore.AUDIT_KEY).size(),
+                                            "Redis list must be trimmed to max-entries=3");
+                                    JsonArray entries = page1.getJsonArray("entries");
+                                    assertEquals(2, entries.size());
+                                    assertEquals("e4", entries.getJsonObject(0).getString("id"));
+                                    assertEquals("e3", entries.getJsonObject(1).getString("id"));
+                                    assertTrue(page1.getBoolean("hasMore"));
+                                    assertEquals("2", page1.getString("nextCursor"));
+                                });
+                                return requestJson(httpClient, port, "/api/admin/audit?cursor=2&limit=2");
+                            })
+                            .compose(page2 -> {
+                                testContext.verify(() -> {
+                                    JsonArray entries = page2.getJsonArray("entries");
+                                    assertEquals(1, entries.size());
+                                    assertEquals("e2", entries.getJsonObject(0).getString("id"));
+                                    assertFalse(page2.getBoolean("hasMore"));
+                                    assertEquals("0", page2.getString("nextCursor"));
+                                });
+                                return s.close();
+                            });
+                })
                 .onComplete(testContext.succeedingThenComplete());
 
         assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));

@@ -120,6 +120,8 @@ public class AppConfig {
     private final int adminPort;
     private final boolean adminAuthEnabled;
     private final String adminApiKey;
+    private final List<AdminApiKey> adminApiKeys;
+    private final int adminAuditMaxEntries;
     private final List<String> adminCorsAllowedOrigins;
     private final long adminMaxBodySize;
     private final boolean rateLimitEnabled;
@@ -264,6 +266,9 @@ public class AppConfig {
         JsonObject adminAuth = admin.getJsonObject("auth", new JsonObject());
         this.adminAuthEnabled = adminAuth.getBoolean("enabled", true);
         this.adminApiKey = resolveEnvVar(adminAuth.getString("api-key", ""), env);
+        this.adminApiKeys = parseAdminApiKeys(adminAuth, this.adminApiKey, env);
+        JsonObject adminAudit = admin.getJsonObject("audit", new JsonObject());
+        this.adminAuditMaxEntries = Math.max(1, adminAudit.getInteger("max-entries", 10000));
         JsonObject rateLimit = admin.getJsonObject("rate-limit", new JsonObject());
         this.rateLimitEnabled = rateLimit.getBoolean("enabled", false);
         this.maxConnectionsPerIp = rateLimit.getInteger("max-connections-per-ip", 100);
@@ -292,11 +297,47 @@ public class AppConfig {
         return Collections.unmodifiableList(protocols);
     }
 
+    private List<AdminApiKey> parseAdminApiKeys(JsonObject adminAuth, String legacyApiKey,
+            Function<String, String> env) {
+        List<AdminApiKey> keys = new ArrayList<>();
+        if (legacyApiKey != null && !legacyApiKey.isBlank()) {
+            keys.add(new AdminApiKey("default-admin", legacyApiKey, AdminRole.ADMIN));
+        }
+
+        JsonArray configuredKeys = adminAuth.getJsonArray("keys");
+        if (configuredKeys != null) {
+            for (int i = 0; i < configuredKeys.size(); i++) {
+                Object rawEntry = configuredKeys.getValue(i);
+                if (!(rawEntry instanceof JsonObject entry)) {
+                    continue;
+                }
+                String resolvedKey = resolveEnvVar(entry.getString("key", ""), env);
+                if (resolvedKey == null || resolvedKey.isBlank()) {
+                    continue;
+                }
+                String resolvedName = resolveEnvVar(entry.getString("name", ""), env);
+                if (resolvedName == null || resolvedName.isBlank()) {
+                    resolvedName = "key-" + (i + 1);
+                }
+                String rawRole = resolveEnvVar(entry.getString("role", AdminRole.VIEWER.name()), env);
+                AdminRole role;
+                try {
+                    role = AdminRole.fromString(rawRole);
+                } catch (IllegalArgumentException e) {
+                    throw new IllegalStateException(
+                            "Invalid role configured for dynamq.admin.auth.keys[" + i + "]: " + e.getMessage(), e);
+                }
+                keys.add(new AdminApiKey(resolvedName.trim(), resolvedKey, role));
+            }
+        }
+        return Collections.unmodifiableList(keys);
+    }
+
     private void validateSecurityConfig() {
-        if (adminAuthEnabled && (adminApiKey == null || adminApiKey.isBlank())) {
+        if (adminAuthEnabled && adminApiKeys.isEmpty()) {
             throw new IllegalStateException(
                     "Admin API authentication is enabled (dynamq.admin.auth.enabled=true) but no API key is configured. "
-                            + "Set ADMIN_API_KEY or dynamq.admin.auth.api-key.");
+                            + "Set ADMIN_API_KEY, dynamq.admin.auth.api-key, or dynamq.admin.auth.keys.");
         }
 
         if (!allowInsecureDefaults) {

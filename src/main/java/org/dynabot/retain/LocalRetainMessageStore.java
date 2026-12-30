@@ -80,6 +80,29 @@ public class LocalRetainMessageStore implements RetainMessageStore {
         return Future.succeededFuture(result);
     }
 
+    @Override
+    public Future<RetainedMessagePage> list(String prefix, String cursor, int limit) {
+        int cappedLimit = Math.max(1, Math.min(limit <= 0 ? 100 : limit, 500));
+        int offset = 0;
+        if (cursor != null && !cursor.isBlank()) {
+            try {
+                offset = Math.max(0, Integer.parseInt(cursor.trim()));
+            } catch (NumberFormatException ignored) {
+                offset = 0;
+            }
+        }
+
+        List<RetainedMessage> all = store.listByPrefix(prefix);
+        if (offset >= all.size()) {
+            return Future.succeededFuture(new RetainedMessagePage(List.of(), "0", false));
+        }
+        int end = Math.min(offset + cappedLimit, all.size());
+        List<RetainedMessage> page = new java.util.ArrayList<>(all.subList(offset, end));
+        boolean hasMore = end < all.size();
+        String nextCursor = hasMore ? String.valueOf(end) : "0";
+        return Future.succeededFuture(new RetainedMessagePage(page, nextCursor, hasMore));
+    }
+
     /**
      * Get the number of retained messages (for testing/metrics)
      */
