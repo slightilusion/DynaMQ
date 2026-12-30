@@ -95,6 +95,16 @@ public class ClientSession {
     @Builder.Default
     private AtomicLong sequenceCounter = new AtomicLong(0);
 
+    // Per-endpoint in-flight Netty socket writes for write-queue backpressure tracking
+    @JsonIgnore
+    @Builder.Default
+    private transient AtomicInteger pendingOutboundWrites = new AtomicInteger(0);
+
+    // Consecutive backpressure drops for stalled-client detection
+    @JsonIgnore
+    @Builder.Default
+    private transient AtomicInteger consecutiveBackpressureDrops = new AtomicInteger(0);
+
     /**
      * Ensure all transient/ignored collections and locks are initialized after deserialization.
      */
@@ -122,6 +132,12 @@ public class ClientSession {
         }
         if (sequenceCounter == null) {
             sequenceCounter = new AtomicLong(0);
+        }
+        if (pendingOutboundWrites == null) {
+            pendingOutboundWrites = new AtomicInteger(0);
+        }
+        if (consecutiveBackpressureDrops == null) {
+            consecutiveBackpressureDrops = new AtomicInteger(0);
         }
     }
 

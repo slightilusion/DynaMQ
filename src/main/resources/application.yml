@@ -7,14 +7,23 @@ dynamq:
     max-connections: 150000
     verticle-instances: 8
     proxy-protocol-enabled: false
+    idle-timeout-seconds: 450
+    reuse-port: true
     
   mqtt:
     max-message-size: 65536
+    max-client-id-length: 128
     default-qos: 1
     keep-alive-max: 300
     session-expiry: 86400
     max-inflight-messages: 20
     max-queued-messages: 1000
+    max-subscriptions-per-client: 1000
+    outbound-write-queue-high-water-mark: 256
+    backpressure-disconnect-threshold: 100
+    retain-max-entries: 10000
+    retain-max-payload-bytes: 67108864
+    retain-ttl-seconds: 86400
     retry-interval-ms: 10000
     max-retries: 3
     offline-queue-max-size: 1000

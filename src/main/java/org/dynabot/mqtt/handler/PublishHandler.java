@@ -308,8 +308,7 @@ public class PublishHandler {
                                     }
                                     // MQTT 3.1.1 Section 3.3.1.3: live forwarded messages must always have retain=false
                                     session.runOnContext(() -> {
-                                        outboundDelivery.deliver(session, topic, payload, qos, false);
-                                        if (session.getEndpoint() != null && session.getEndpoint().isConnected()) {
+                                        if (outboundDelivery.deliver(session, topic, payload, qos, false)) {
                                             MetricsVerticle.incrementMessagesSent();
                                         }
                                     });

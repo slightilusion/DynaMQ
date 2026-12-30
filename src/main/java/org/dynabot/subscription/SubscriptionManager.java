@@ -8,10 +8,13 @@ import io.vertx.core.Vertx;
 import io.vertx.redis.client.RedisAPI;
 import io.vertx.redis.client.Response;
 import lombok.extern.slf4j.Slf4j;
+import org.dynabot.config.AppConfig;
 import org.dynabot.session.ResilientRedisClient;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Manages MQTT subscriptions with topic filter matching.
@@ -25,20 +28,37 @@ public class SubscriptionManager {
 
     private final Vertx vertx;
     private final SubscriptionTree subscriptionTree;
+    private final ConcurrentHashMap<String, SubscriptionTree> sharedGroupTrees = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, AtomicInteger> sharedGroupCounters = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Map<String, Integer>> clientSubscriptions = new ConcurrentHashMap<>();
     // In-memory fallback for persisted subscriptions of offline clients when Redis is disabled
     private final ConcurrentHashMap<String, Map<String, Integer>> persistedLocalSubscriptions = new ConcurrentHashMap<>();
+    private volatile int maxSubscriptionsPerClient;
     private RedisAPI redis;
     private ResilientRedisClient redisClient;
     private ObjectMapper objectMapper = org.dynabot.util.JsonUtils.getMapper();
 
     public static SubscriptionManager create(Vertx vertx) {
-        return new SubscriptionManager(vertx);
+        return new SubscriptionManager(vertx, 0);
     }
 
-    private SubscriptionManager(Vertx vertx) {
+    public static SubscriptionManager create(Vertx vertx, AppConfig config) {
+        int cap = config != null ? config.getMaxSubscriptionsPerClient() : 0;
+        return new SubscriptionManager(vertx, cap);
+    }
+
+    private SubscriptionManager(Vertx vertx, int maxSubscriptionsPerClient) {
         this.vertx = vertx;
         this.subscriptionTree = new SubscriptionTree();
+        this.maxSubscriptionsPerClient = Math.max(0, maxSubscriptionsPerClient);
+    }
+
+    public void setMaxSubscriptionsPerClient(int maxSubscriptionsPerClient) {
+        this.maxSubscriptionsPerClient = Math.max(0, maxSubscriptionsPerClient);
+    }
+
+    public int getMaxSubscriptionsPerClient() {
+        return maxSubscriptionsPerClient;
     }
 
     /**
@@ -66,16 +86,63 @@ public class SubscriptionManager {
     }
 
     /**
-     * Add a subscription for a client
+     * Add a subscription for a client (enforces configured per-client cap if set).
      */
     public void addSubscription(String clientId, String topicFilter, int qos) {
-        subscriptionTree.addSubscription(clientId, topicFilter, qos);
-        clientSubscriptions.computeIfAbsent(clientId, k -> new ConcurrentHashMap<>())
-                .put(topicFilter, qos);
+        if (!tryAddSubscription(clientId, topicFilter, qos)) {
+            log.warn("Rejected subscription for client {} on {}: maxSubscriptionsPerClient ({}) reached",
+                    clientId, topicFilter, maxSubscriptionsPerClient);
+        }
+    }
+
+    /**
+     * Attempt to add a subscription for a client, enforcing {@code maxSubscriptionsPerClient}
+     * if configured (&gt; 0). Re-subscribing to an existing filter updates its QoS and succeeds.
+     *
+     * @return true if the subscription was added or updated; false if rejected due to cap or invalid shared filter
+     */
+    public boolean tryAddSubscription(String clientId, String topicFilter, int qos) {
+        if (clientId == null || topicFilter == null || topicFilter.isEmpty()) {
+            return false;
+        }
+        Optional<SharedSubscription> shared = Optional.empty();
+        if (SharedSubscription.isSharedFilter(topicFilter)) {
+            shared = SharedSubscription.parse(topicFilter);
+            if (shared.isEmpty()) {
+                return false;
+            }
+        }
+
+        int cap = this.maxSubscriptionsPerClient;
+        AtomicBoolean accepted = new AtomicBoolean(false);
+        clientSubscriptions.compute(clientId, (id, existing) -> {
+            Map<String, Integer> map = existing != null ? existing : new ConcurrentHashMap<>();
+            if (cap > 0 && !map.containsKey(topicFilter) && map.size() >= cap) {
+                accepted.set(false);
+                return map;
+            }
+            map.put(topicFilter, qos);
+            accepted.set(true);
+            return map;
+        });
+
+        if (!accepted.get()) {
+            return false;
+        }
+
+        if (shared.isPresent()) {
+            SharedSubscription sub = shared.get();
+            sharedGroupTrees.computeIfAbsent(sub.getGroup(), g -> new SubscriptionTree())
+                    .addSubscription(clientId, sub.getTopicFilter(), qos);
+        } else {
+            subscriptionTree.addSubscription(clientId, topicFilter, qos);
+        }
+
         persistedLocalSubscriptions.remove(clientId);
         log.debug("Added subscription: client={}, topic={}, qos={}", clientId, topicFilter, qos);
 
         saveToRedis(clientId);
+        return true;
     }
 
     /**
@@ -84,7 +151,7 @@ public class SubscriptionManager {
      * @return true if a subscription existed and was removed
      */
     public boolean removeSubscription(String clientId, String topicFilter) {
-        subscriptionTree.removeSubscription(clientId, topicFilter);
+        removeFromRoutingTree(clientId, topicFilter);
         boolean removed = false;
         Map<String, Integer> topics = clientSubscriptions.get(clientId);
         if (topics != null) {
@@ -101,6 +168,19 @@ public class SubscriptionManager {
 
         saveToRedis(clientId);
         return removed;
+    }
+
+    private void removeFromRoutingTree(String clientId, String topicFilter) {
+        if (SharedSubscription.isSharedFilter(topicFilter)) {
+            SharedSubscription.parse(topicFilter).ifPresent(sub -> {
+                SubscriptionTree groupTree = sharedGroupTrees.get(sub.getGroup());
+                if (groupTree != null) {
+                    groupTree.removeSubscription(clientId, sub.getTopicFilter());
+                }
+            });
+        } else {
+            subscriptionTree.removeSubscription(clientId, topicFilter);
+        }
     }
 
     /**
@@ -135,7 +215,7 @@ public class SubscriptionManager {
         if (topics != null) {
             removedCount = topics.size();
             for (String topicFilter : topics.keySet()) {
-                subscriptionTree.removeSubscription(clientId, topicFilter);
+                removeFromRoutingTree(clientId, topicFilter);
             }
             if (!removeFromRedis && resolveRedis() == null && !topics.isEmpty()) {
                 persistedLocalSubscriptions.put(clientId, new ConcurrentHashMap<>(topics));
@@ -157,10 +237,33 @@ public class SubscriptionManager {
     }
 
     /**
-     * Find all subscribers matching a topic (local in-memory active routing table)
+     * Find all subscribers matching a topic (local in-memory active routing table).
+     * Includes all matching regular subscribers plus one round-robin selected member
+     * per matching {@code $share/{group}/{filter}} shared subscription group.
      */
     public Map<String, Integer> findMatchingSubscribers(String topic) {
-        return subscriptionTree.match(topic);
+        Map<String, Integer> result = subscriptionTree.match(topic);
+        if (sharedGroupTrees.isEmpty() || topic == null || topic.isEmpty()) {
+            return result;
+        }
+
+        for (Map.Entry<String, SubscriptionTree> groupEntry : sharedGroupTrees.entrySet()) {
+            String group = groupEntry.getKey();
+            Map<String, Integer> candidates = groupEntry.getValue().match(topic);
+            if (candidates.isEmpty()) {
+                continue;
+            }
+
+            List<String> sortedClients = new ArrayList<>(candidates.keySet());
+            Collections.sort(sortedClients);
+            AtomicInteger counter = sharedGroupCounters.computeIfAbsent(group, g -> new AtomicInteger(0));
+            int index = Math.floorMod(counter.getAndIncrement(), sortedClients.size());
+            String chosenClient = sortedClients.get(index);
+            int qos = candidates.get(chosenClient);
+            result.merge(chosenClient, qos, Math::max);
+        }
+
+        return result;
     }
 
     /**
@@ -175,6 +278,9 @@ public class SubscriptionManager {
             for (Map.Entry<String, Map<String, Integer>> clientEntry : persistedLocalSubscriptions.entrySet()) {
                 String clientId = clientEntry.getKey();
                 for (Map.Entry<String, Integer> sub : clientEntry.getValue().entrySet()) {
+                    if (SharedSubscription.isSharedFilter(sub.getKey())) {
+                        continue;
+                    }
                     if (SubscriptionTree.topicMatches(sub.getKey(), topic)) {
                         matches.merge(clientId, sub.getValue(), Math::max);
                     }
@@ -210,6 +316,9 @@ public class SubscriptionManager {
                                         value.toString(), new TypeReference<Map<String, Integer>>() {
                                         });
                                 for (Map.Entry<String, Integer> sub : subs.entrySet()) {
+                                    if (SharedSubscription.isSharedFilter(sub.getKey())) {
+                                        continue;
+                                    }
                                     if (SubscriptionTree.topicMatches(sub.getKey(), topic)) {
                                         matches.merge(clientId, sub.getValue(), Math::max);
                                     }

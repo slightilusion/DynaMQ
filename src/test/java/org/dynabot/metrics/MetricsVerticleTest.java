@@ -83,6 +83,10 @@ class MetricsVerticleTest {
                     MetricsVerticle.decrementSubscriptions(1);
                     MetricsVerticle.incrementKafkaSuccess();
                     MetricsVerticle.incrementKafkaFailed();
+                    MetricsVerticle.incrementMessagesDropped();
+                    MetricsVerticle.incrementBackpressureDisconnects();
+                    MetricsVerticle.incrementRetainEvictions();
+                    MetricsVerticle.incrementRejectedSubscriptions();
                     MetricsVerticle.recordPublishLatency(TimeUnit.MILLISECONDS.toNanos(5));
                     MetricsVerticle.recordKafkaPublishLatency(TimeUnit.MILLISECONDS.toNanos(12));
 
@@ -106,6 +110,10 @@ class MetricsVerticleTest {
                     assertTrue(scrape.contains("# TYPE dynamq_messages_qos2_total counter"), scrape);
                     assertTrue(scrape.contains("# TYPE dynamq_kafka_publish_success_total counter"), scrape);
                     assertTrue(scrape.contains("# TYPE dynamq_kafka_publish_failed_total counter"), scrape);
+                    assertTrue(scrape.contains("# TYPE dynamq_messages_dropped_total counter"), scrape);
+                    assertTrue(scrape.contains("# TYPE dynamq_connections_backpressure_disconnects_total counter"), scrape);
+                    assertTrue(scrape.contains("# TYPE dynamq_retain_evictions_total counter"), scrape);
+                    assertTrue(scrape.contains("# TYPE dynamq_subscriptions_rejected_total counter"), scrape);
 
                     // Point-in-time gauges
                     assertTrue(scrape.contains("# TYPE dynamq_connections_active gauge"), scrape);

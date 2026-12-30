@@ -61,7 +61,9 @@ public class ClusterMessageRouter {
     }
 
     public void setOutboundDelivery(OutboundMessageDelivery outboundDelivery) {
-        this.outboundDelivery = outboundDelivery;
+        if (outboundDelivery != null) {
+            this.outboundDelivery = outboundDelivery;
+        }
     }
 
     public ClusterMessageRouter(Vertx vertx, SessionManager sessionManager, AppConfig config) {
@@ -77,6 +79,7 @@ public class ClusterMessageRouter {
         this.nodeId = config.getNodeName();
         this.clusterEnabled = config.isClusterEnabled();
         this.redisEnabled = config.isRedisEnabled();
+        this.outboundDelivery = new OutboundMessageDelivery(sessionManager, config);
 
         // Register direct node delivery consumer once per node (used by KafkaCommandConsumer)
         registerDirectDeliveryConsumer();
@@ -283,26 +286,8 @@ public class ClusterMessageRouter {
      */
     private void deliverToClient(ClientSession session, String topic, byte[] payload, int qos, boolean retain) {
         Runnable doDeliver = () -> session.runOnContext(() -> {
-            OutboundMessageDelivery delivery = this.outboundDelivery;
-            if (delivery != null) {
-                delivery.deliver(session, topic, Buffer.buffer(payload), qos, false);
+            if (outboundDelivery.deliver(session, topic, Buffer.buffer(payload), qos, false)) {
                 MetricsVerticle.incrementMessagesSent();
-                log.debug("Delivered message to {}: topic={}", session.getClientId(), topic);
-                return;
-            }
-            MqttEndpoint endpoint = session.getEndpoint();
-            if (endpoint != null && endpoint.isConnected()) {
-                int messageId = qos > 0 ? session.nextMessageId() : 0;
-
-                endpoint.publish(
-                        topic,
-                        Buffer.buffer(payload),
-                        MqttQoS.valueOf(qos),
-                        false,
-                        false,
-                        messageId);
-                MetricsVerticle.incrementMessagesSent();
-
                 log.debug("Delivered message to {}: topic={}", session.getClientId(), topic);
             }
         });

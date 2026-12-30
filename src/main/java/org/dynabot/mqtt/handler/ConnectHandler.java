@@ -76,7 +76,9 @@ public class ConnectHandler {
         this.config = config;
         this.authProvider = authProvider;
         this.aclProvider = aclProvider != null ? aclProvider : new NoOpAclProvider();
-        this.outboundDelivery = outboundDelivery;
+        this.outboundDelivery = outboundDelivery != null
+                ? outboundDelivery
+                : new OutboundMessageDelivery(sessionManager, config);
         this.offlineMessageStore = offlineMessageStore;
     }
 
@@ -129,8 +131,17 @@ public class ConnectHandler {
                     "Invalid keep-alive: " + keepAliveSeconds + "s (max allowed: " + keepAliveMax + "s)");
         }
 
-        // Validate client ID
+        // Validate client ID per MQTT 3.1.1 [MQTT-3.1.3-7] and [MQTT-3.1.3-8]
         if (clientId == null || clientId.isEmpty()) {
+            if (!cleanSession) {
+                log.warn("Rejecting CONNECT with empty clientId and cleanSession=false ([MQTT-3.1.3-8])");
+                try {
+                    endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_IDENTIFIER_REJECTED);
+                } catch (IllegalStateException e) {
+                    log.debug("Endpoint already closed for empty clientId");
+                }
+                return Future.failedFuture("Empty clientId is not allowed when cleanSession=false");
+            }
             clientId = generateClientId();
             log.debug("Generated client ID: {}", clientId);
         }
@@ -308,15 +319,12 @@ public class ConnectHandler {
                             log.debug("Endpoint closed while draining offline messages for {}", clientId);
                             break;
                         }
-                        int qos = msg.getQos();
-                        int messageId = qos > 0 ? session.nextMessageId() : 0;
-                        endpoint.publish(
+                        outboundDelivery.deliver(
+                                session,
                                 msg.getTopic(),
                                 msg.getPayloadAsBuffer(),
-                                MqttQoS.valueOf(qos),
-                                false,
-                                msg.isRetain(),
-                                messageId);
+                                msg.getQos(),
+                                msg.isRetain());
                     }
                 })
                 .onFailure(err -> log.warn("Failed to drain offline messages for {}: {}", clientId, err.getMessage()));
