@@ -50,6 +50,41 @@ public interface SessionManager {
     Future<Void> updateSession(ClientSession session);
 
     /**
+     * Persist disconnected session state and release the active connection key
+     * (guarded by the session's connectionId epoch token).
+     *
+     * @param session Session being disconnected
+     * @return Future completing when disconnect persistence is done
+     */
+    default Future<Void> disconnectSession(ClientSession session) {
+        session.setEndpoint(null);
+        return updateSession(session);
+    }
+
+    /**
+     * Release the active connection key in the store only if it still belongs
+     * to the given connectionId epoch token.
+     *
+     * @param clientId     Client identifier
+     * @param connectionId Connection epoch token
+     * @return Future completing when release attempt is done
+     */
+    default Future<Void> releaseConnection(String clientId, String connectionId) {
+        return Future.succeededFuture();
+    }
+
+    /**
+     * Asynchronously refresh the active connection TTL for a live session
+     * (throttled to avoid saturating the backing store).
+     *
+     * @param session Active client session
+     * @return Future completing when refresh finishes or is skipped by throttling
+     */
+    default Future<Void> refreshConnectionTtl(ClientSession session) {
+        return Future.succeededFuture();
+    }
+
+    /**
      * Remove a session
      * 
      * @param clientId  Client identifier

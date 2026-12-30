@@ -34,6 +34,9 @@ public class ClientSession {
     private Instant connectedAt;
     private Instant lastActivityAt;
 
+    // Unique epoch token for this connection instance
+    private String connectionId;
+
     // The MQTT endpoint for this session
     @JsonIgnore
     private transient MqttEndpoint endpoint;
@@ -50,6 +53,10 @@ public class ClientSession {
     @JsonIgnore
     @Builder.Default
     private transient Object deliveryLock = new Object();
+
+    // Timestamp (epoch ms) of the last connection TTL refresh in Redis
+    @JsonIgnore
+    private transient volatile long lastConnectionRefreshMillis;
 
     // The node/verticle this session is connected to
     private String nodeId;

@@ -1,0 +1,337 @@
+package org.dynabot.testutil;
+
+import io.vertx.core.Future;
+import io.vertx.redis.client.RedisAPI;
+import io.vertx.redis.client.Response;
+import io.vertx.redis.client.ResponseType;
+
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * In-memory RedisAPI test double supporting strings, lists, TTLs (with controllable clock),
+ * PubSub capture, and the Lua scripts used by RedisSessionManager and RedisOfflineMessageStore.
+ */
+public class InMemoryRedisAPI {
+
+    private static class Entry {
+        String value;
+        List<String> list;
+        long expiresAtMillis; // -1 means no expiry
+
+        Entry(String value, long expiresAtMillis) {
+            this.value = value;
+            this.expiresAtMillis = expiresAtMillis;
+        }
+
+        Entry(List<String> list, long expiresAtMillis) {
+            this.list = list;
+            this.expiresAtMillis = expiresAtMillis;
+        }
+    }
+
+    private final ConcurrentHashMap<String, Entry> store = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, List<String>> publishedMessages = new ConcurrentHashMap<>();
+    private final AtomicLong nowMillis = new AtomicLong(System.currentTimeMillis());
+    private final AtomicInteger evalCount = new AtomicInteger(0);
+    private final RedisAPI proxy;
+
+    public InMemoryRedisAPI() {
+        this.proxy = (RedisAPI) Proxy.newProxyInstance(
+                RedisAPI.class.getClassLoader(),
+                new Class<?>[]{RedisAPI.class},
+                new Handler());
+    }
+
+    public RedisAPI api() {
+        return proxy;
+    }
+
+    public void advanceClockMillis(long deltaMs) {
+        nowMillis.addAndGet(deltaMs);
+    }
+
+    public long currentTimeMillis() {
+        return nowMillis.get();
+    }
+
+    public int getEvalCount() {
+        return evalCount.get();
+    }
+
+    public String getRaw(String key) {
+        Entry e = getLiveEntry(key);
+        return e != null ? e.value : null;
+    }
+
+    public List<String> getRawList(String key) {
+        Entry e = getLiveEntry(key);
+        if (e == null || e.list == null) {
+            return Collections.emptyList();
+        }
+        synchronized (e.list) {
+            return new ArrayList<>(e.list);
+        }
+    }
+
+    public boolean hasTtl(String key) {
+        Entry e = getLiveEntry(key);
+        return e != null && e.expiresAtMillis > 0;
+    }
+
+    public long getTtlSeconds(String key) {
+        Entry e = getLiveEntry(key);
+        if (e == null) {
+            return -2;
+        }
+        if (e.expiresAtMillis <= 0) {
+            return -1;
+        }
+        long remainingMs = e.expiresAtMillis - nowMillis.get();
+        return Math.max(0, (remainingMs + 999) / 1000);
+    }
+
+    public List<String> getPublishedMessages(String channel) {
+        return publishedMessages.getOrDefault(channel, Collections.emptyList());
+    }
+
+    private Entry getLiveEntry(String key) {
+        Entry e = store.get(key);
+        if (e == null) {
+            return null;
+        }
+        if (e.expiresAtMillis > 0 && nowMillis.get() >= e.expiresAtMillis) {
+            store.remove(key, e);
+            return null;
+        }
+        return e;
+    }
+
+    private class Handler implements InvocationHandler {
+        @Override
+        @SuppressWarnings("unchecked")
+        public Object invoke(Object proxy, Method method, Object[] args) {
+            String name = method.getName();
+            switch (name) {
+                case "set": {
+                    List<String> list = (List<String>) args[0];
+                    String key = list.get(0);
+                    String val = list.get(1);
+                    store.put(key, new Entry(val, -1));
+                    return Future.succeededFuture(simpleString("OK"));
+                }
+                case "setex": {
+                    String key = (String) args[0];
+                    long seconds = Long.parseLong((String) args[1]);
+                    String val = (String) args[2];
+                    long exp = seconds > 0 ? nowMillis.get() + seconds * 1000L : -1;
+                    store.put(key, new Entry(val, exp));
+                    return Future.succeededFuture(simpleString("OK"));
+                }
+                case "get": {
+                    String key = (String) args[0];
+                    Entry e = getLiveEntry(key);
+                    return Future.succeededFuture(e != null && e.value != null ? bulkString(e.value) : null);
+                }
+                case "mget": {
+                    List<String> keys = (List<String>) args[0];
+                    List<Response> responses = new ArrayList<>(keys.size());
+                    for (String k : keys) {
+                        Entry e = getLiveEntry(k);
+                        responses.add(e != null && e.value != null ? bulkString(e.value) : null);
+                    }
+                    return Future.succeededFuture(multi(responses));
+                }
+                case "del": {
+                    List<String> keys = (List<String>) args[0];
+                    int deleted = 0;
+                    for (String k : keys) {
+                        Entry e = getLiveEntry(k);
+                        if (e != null && store.remove(k) != null) {
+                            deleted++;
+                        }
+                    }
+                    return Future.succeededFuture(integer(deleted));
+                }
+                case "exists": {
+                    List<String> keys = (List<String>) args[0];
+                    int count = 0;
+                    for (String k : keys) {
+                        if (getLiveEntry(k) != null) {
+                            count++;
+                        }
+                    }
+                    return Future.succeededFuture(integer(count));
+                }
+                case "keys": {
+                    String pattern = (String) args[0];
+                    String prefix = pattern.endsWith("*") ? pattern.substring(0, pattern.length() - 1) : pattern;
+                    List<Response> matched = new ArrayList<>();
+                    for (String k : new ArrayList<>(store.keySet())) {
+                        if (getLiveEntry(k) != null) {
+                            if (pattern.endsWith("*") ? k.startsWith(prefix) : k.equals(pattern)) {
+                                matched.add(bulkString(k));
+                            }
+                        }
+                    }
+                    return Future.succeededFuture(multi(matched));
+                }
+                case "incr": {
+                    String key = (String) args[0];
+                    Entry e = getLiveEntry(key);
+                    long next = (e != null && e.value != null ? Long.parseLong(e.value) : 0L) + 1L;
+                    store.put(key, new Entry(String.valueOf(next), -1));
+                    return Future.succeededFuture(integer(next));
+                }
+                case "decr": {
+                    String key = (String) args[0];
+                    Entry e = getLiveEntry(key);
+                    long next = (e != null && e.value != null ? Long.parseLong(e.value) : 0L) - 1L;
+                    store.put(key, new Entry(String.valueOf(next), -1));
+                    return Future.succeededFuture(integer(next));
+                }
+                case "publish": {
+                    String channel = (String) args[0];
+                    String msg = (String) args[1];
+                    publishedMessages.computeIfAbsent(channel, k -> new CopyOnWriteArrayList<>()).add(msg);
+                    return Future.succeededFuture(integer(1));
+                }
+                case "eval": {
+                    evalCount.incrementAndGet();
+                    List<String> evalArgs = (List<String>) args[0];
+                    return handleEval(evalArgs);
+                }
+                case "toString":
+                    return "InMemoryRedisAPI";
+                case "hashCode":
+                    return System.identityHashCode(this);
+                case "equals":
+                    return proxy == args[0];
+                default:
+                    throw new UnsupportedOperationException("Unsupported RedisAPI method in test double: " + name);
+            }
+        }
+
+        private Future<Response> handleEval(List<String> evalArgs) {
+            String script = evalArgs.get(0);
+            String key = evalArgs.get(2);
+
+            if (script.contains("redis.call('del', KEYS[1])") && script.contains("redis.call('get', KEYS[1])")) {
+                // Compare-and-delete
+                String expected = evalArgs.get(3);
+                Entry e = getLiveEntry(key);
+                if (e != null && expected.equals(e.value)) {
+                    store.remove(key);
+                    return Future.succeededFuture(integer(1));
+                }
+                return Future.succeededFuture(integer(0));
+            }
+
+            if (script.contains("redis.call('expire', KEYS[1]") && script.contains("redis.call('get', KEYS[1])")) {
+                // Compare-and-expire
+                String expected = evalArgs.get(3);
+                long ttlSeconds = Long.parseLong(evalArgs.get(4));
+                Entry e = getLiveEntry(key);
+                if (e != null && expected.equals(e.value)) {
+                    e.expiresAtMillis = nowMillis.get() + ttlSeconds * 1000L;
+                    return Future.succeededFuture(integer(1));
+                }
+                return Future.succeededFuture(integer(0));
+            }
+
+            if (script.contains("RPUSH") && script.contains("LTRIM")) {
+                // Bounded FIFO enqueue + EXPIRE
+                String item = evalArgs.get(3);
+                int maxLen = Integer.parseInt(evalArgs.get(4));
+                long ttlSeconds = Long.parseLong(evalArgs.get(5));
+                Entry e = getLiveEntry(key);
+                if (e == null || e.list == null) {
+                    e = new Entry(new ArrayList<>(), -1);
+                    store.put(key, e);
+                }
+                int len;
+                synchronized (e.list) {
+                    e.list.add(item);
+                    if (maxLen > 0 && e.list.size() > maxLen) {
+                        int excess = e.list.size() - maxLen;
+                        e.list.subList(0, excess).clear();
+                    }
+                    len = e.list.size();
+                }
+                if (ttlSeconds > 0) {
+                    e.expiresAtMillis = nowMillis.get() + ttlSeconds * 1000L;
+                }
+                return Future.succeededFuture(integer(len));
+            }
+
+            if (script.contains("LRANGE") && script.contains("DEL")) {
+                // Atomic FIFO drain
+                Entry e = getLiveEntry(key);
+                store.remove(key);
+                if (e == null || e.list == null) {
+                    return Future.succeededFuture(multi(Collections.emptyList()));
+                }
+                List<Response> items = new ArrayList<>();
+                synchronized (e.list) {
+                    for (String s : e.list) {
+                        items.add(bulkString(s));
+                    }
+                }
+                return Future.succeededFuture(multi(items));
+            }
+
+            throw new UnsupportedOperationException("Unsupported Lua script in InMemoryRedisAPI: " + script);
+        }
+    }
+
+    private static Response simpleString(String value) {
+        return createResponse(ResponseType.SIMPLE, value, null, 0);
+    }
+
+    private static Response bulkString(String value) {
+        return createResponse(ResponseType.BULK, value, null, 0);
+    }
+
+    private static Response integer(long value) {
+        return createResponse(ResponseType.NUMBER, String.valueOf(value), null, value);
+    }
+
+    private static Response multi(List<Response> items) {
+        return createResponse(ResponseType.MULTI, null, items, 0);
+    }
+
+    private static Response createResponse(ResponseType type, String strVal, List<Response> listVal, long longVal) {
+        return (Response) Proxy.newProxyInstance(
+                Response.class.getClassLoader(),
+                new Class<?>[]{Response.class},
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "type":
+                            return type;
+                        case "toString":
+                            return strVal != null ? strVal : (listVal != null ? listVal.toString() : "null");
+                        case "toInteger":
+                            return (int) longVal;
+                        case "toLong":
+                            return longVal;
+                        case "size":
+                            return listVal != null ? listVal.size() : 0;
+                        case "get":
+                            if (args.length == 1 && args[0] instanceof Integer) {
+                                return listVal != null ? listVal.get((Integer) args[0]) : null;
+                            }
+                            return null;
+                        case "iterator":
+                            return listVal != null ? listVal.iterator() : Collections.emptyIterator();
+                        default:
+                            return null;
+                    }
+                });
+    }
+}

@@ -1,6 +1,7 @@
 package org.dynabot.mqtt.handler;
 
 import io.netty.handler.codec.mqtt.MqttConnectReturnCode;
+import io.netty.handler.codec.mqtt.MqttQoS;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.mqtt.MqttEndpoint;
@@ -11,6 +12,8 @@ import org.dynabot.auth.AuthProvider;
 import org.dynabot.config.AppConfig;
 import org.dynabot.mqtt.delivery.OutboundMessageDelivery;
 import org.dynabot.session.ClientSession;
+import org.dynabot.session.OfflineMessage;
+import org.dynabot.session.OfflineMessageStore;
 import org.dynabot.session.SessionManager;
 import org.dynabot.subscription.SubscriptionManager;
 
@@ -30,28 +33,43 @@ public class ConnectHandler {
     private final AuthProvider authProvider;
     private final AclProvider aclProvider;
     private final OutboundMessageDelivery outboundDelivery;
+    private final OfflineMessageStore offlineMessageStore;
 
     public ConnectHandler(Vertx vertx, SessionManager sessionManager,
             SubscriptionManager subscriptionManager, AppConfig config, AuthProvider authProvider) {
-        this(vertx, sessionManager, subscriptionManager, config, authProvider, new NoOpAclProvider(), null);
+        this(vertx, sessionManager, subscriptionManager, config, authProvider, new NoOpAclProvider(), null, null);
     }
 
     public ConnectHandler(Vertx vertx, SessionManager sessionManager,
             SubscriptionManager subscriptionManager, AppConfig config,
             AuthProvider authProvider, AclProvider aclProvider) {
-        this(vertx, sessionManager, subscriptionManager, config, authProvider, aclProvider, null);
+        this(vertx, sessionManager, subscriptionManager, config, authProvider, aclProvider, null, null);
     }
 
     public ConnectHandler(Vertx vertx, SessionManager sessionManager,
             SubscriptionManager subscriptionManager, AppConfig config, AuthProvider authProvider,
             OutboundMessageDelivery outboundDelivery) {
-        this(vertx, sessionManager, subscriptionManager, config, authProvider, new NoOpAclProvider(), outboundDelivery);
+        this(vertx, sessionManager, subscriptionManager, config, authProvider, new NoOpAclProvider(), outboundDelivery, null);
+    }
+
+    public ConnectHandler(Vertx vertx, SessionManager sessionManager,
+            SubscriptionManager subscriptionManager, AppConfig config, AuthProvider authProvider,
+            OfflineMessageStore offlineMessageStore) {
+        this(vertx, sessionManager, subscriptionManager, config, authProvider, new NoOpAclProvider(), null, offlineMessageStore);
     }
 
     public ConnectHandler(Vertx vertx, SessionManager sessionManager,
             SubscriptionManager subscriptionManager, AppConfig config,
             AuthProvider authProvider, AclProvider aclProvider,
             OutboundMessageDelivery outboundDelivery) {
+        this(vertx, sessionManager, subscriptionManager, config, authProvider, aclProvider, outboundDelivery, null);
+    }
+
+    public ConnectHandler(Vertx vertx, SessionManager sessionManager,
+            SubscriptionManager subscriptionManager, AppConfig config,
+            AuthProvider authProvider, AclProvider aclProvider,
+            OutboundMessageDelivery outboundDelivery,
+            OfflineMessageStore offlineMessageStore) {
         this.vertx = vertx;
         this.sessionManager = sessionManager;
         this.subscriptionManager = subscriptionManager;
@@ -59,6 +77,7 @@ public class ConnectHandler {
         this.authProvider = authProvider;
         this.aclProvider = aclProvider != null ? aclProvider : new NoOpAclProvider();
         this.outboundDelivery = outboundDelivery;
+        this.offlineMessageStore = offlineMessageStore;
     }
 
     /**
@@ -231,15 +250,29 @@ public class ConnectHandler {
                     boolean sessionPresent = !cleanSession && (session.isRestored() || session.hasPersistentState());
                     endpoint.accept(sessionPresent);
 
-                    log.info("Client connected: {} (sessionPresent: {})", clientId, sessionPresent);
+                    log.info("Client connected: {} (sessionPresent: {}, connectionId: {})",
+                            clientId, sessionPresent, session.getConnectionId());
 
-                    // If session was restored, re-register subscriptions and replay pending outbound packets
-                    if (sessionPresent) {
-                        session.getSubscriptions()
-                                .forEach((topic, qos) -> subscriptionManager.addSubscription(clientId, topic, qos));
+                    if (cleanSession) {
+                        subscriptionManager.removeAllSubscriptions(clientId);
+                        if (offlineMessageStore != null) {
+                            offlineMessageStore.clear(clientId);
+                        }
+                    } else {
+                        // If session was restored, re-register subscriptions
+                        if (!session.getSubscriptions().isEmpty()) {
+                            session.getSubscriptions()
+                                    .forEach((topic, qos) -> subscriptionManager.addSubscription(clientId, topic, qos));
+                        }
 
-                        if (outboundDelivery != null) {
+                        // Replay pending outbound QoS 1/2 packets if session was restored
+                        if (sessionPresent && outboundDelivery != null) {
                             vertx.runOnContext(v -> outboundDelivery.replaySession(session));
+                        }
+
+                        // Drain any queued offline QoS 1/2 messages in FIFO order
+                        if (offlineMessageStore != null) {
+                            drainOfflineMessages(endpoint, session);
                         }
                     }
 
@@ -260,6 +293,33 @@ public class ConnectHandler {
                     }
                     return Future.failedFuture(err);
                 });
+    }
+
+    private void drainOfflineMessages(MqttEndpoint endpoint, ClientSession session) {
+        String clientId = session.getClientId();
+        offlineMessageStore.drain(clientId)
+                .onSuccess(messages -> {
+                    if (messages == null || messages.isEmpty()) {
+                        return;
+                    }
+                    log.info("Draining {} offline messages for reconnected client {}", messages.size(), clientId);
+                    for (OfflineMessage msg : messages) {
+                        if (!endpoint.isConnected()) {
+                            log.debug("Endpoint closed while draining offline messages for {}", clientId);
+                            break;
+                        }
+                        int qos = msg.getQos();
+                        int messageId = qos > 0 ? session.nextMessageId() : 0;
+                        endpoint.publish(
+                                msg.getTopic(),
+                                msg.getPayloadAsBuffer(),
+                                MqttQoS.valueOf(qos),
+                                false,
+                                msg.isRetain(),
+                                messageId);
+                    }
+                })
+                .onFailure(err -> log.warn("Failed to drain offline messages for {}: {}", clientId, err.getMessage()));
     }
 
     private String generateClientId() {

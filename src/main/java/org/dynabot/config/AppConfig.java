@@ -38,6 +38,7 @@ public class AppConfig {
     private final int maxQueuedMessages;
     private final long retryIntervalMs;
     private final int maxRetries;
+    private final int offlineQueueMaxSize;
 
     // Cluster configuration
     private final boolean clusterEnabled;
@@ -145,6 +146,7 @@ public class AppConfig {
         this.maxQueuedMessages = mqtt.getInteger("max-queued-messages", 1000);
         this.retryIntervalMs = mqtt.getLong("retry-interval-ms", 10000L);
         this.maxRetries = mqtt.getInteger("max-retries", 3);
+        this.offlineQueueMaxSize = mqtt.getInteger("offline-queue-max-size", 1000);
 
         // Cluster
         JsonObject cluster = dynamq.getJsonObject("cluster", new JsonObject());

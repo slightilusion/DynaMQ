@@ -14,11 +14,15 @@ import org.dynabot.kafka.KafkaPublisher;
 import org.dynabot.mqtt.delivery.OutboundMessageDelivery;
 import org.dynabot.retain.RetainMessageStore;
 import org.dynabot.session.ClientSession;
+import org.dynabot.session.OfflineMessage;
+import org.dynabot.session.OfflineMessageStore;
 import org.dynabot.session.SessionManager;
 import org.dynabot.subscription.SubscriptionManager;
 
 import org.dynabot.routing.RouteManager;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -35,14 +39,45 @@ public class PublishHandler {
     private final ClusterMessageRouter clusterRouter;
     private final AclProvider aclProvider;
     private final OutboundMessageDelivery outboundDelivery;
+    private final OfflineMessageStore offlineMessageStore;
+
+    public PublishHandler(Vertx vertx, SessionManager sessionManager,
+            SubscriptionManager subscriptionManager, AppConfig config,
+            RetainMessageStore retainMessageStore, ClusterMessageRouter clusterRouter,
+            AclProvider aclProvider, RouteManager routeManager) {
+        this(vertx, sessionManager, subscriptionManager, config, retainMessageStore,
+                clusterRouter, aclProvider, routeManager,
+                new OutboundMessageDelivery(sessionManager, config), null);
+    }
 
     public PublishHandler(Vertx vertx, SessionManager sessionManager,
             SubscriptionManager subscriptionManager, AppConfig config,
             RetainMessageStore retainMessageStore, ClusterMessageRouter clusterRouter,
             AclProvider aclProvider, RouteManager routeManager,
             OutboundMessageDelivery outboundDelivery) {
+        this(vertx, sessionManager, subscriptionManager, config, retainMessageStore,
+                clusterRouter, aclProvider, routeManager, outboundDelivery, null);
+    }
+
+    public PublishHandler(Vertx vertx, SessionManager sessionManager,
+            SubscriptionManager subscriptionManager, AppConfig config,
+            RetainMessageStore retainMessageStore, ClusterMessageRouter clusterRouter,
+            AclProvider aclProvider, RouteManager routeManager,
+            OfflineMessageStore offlineMessageStore) {
+        this(vertx, sessionManager, subscriptionManager, config, retainMessageStore,
+                clusterRouter, aclProvider, routeManager,
+                new OutboundMessageDelivery(sessionManager, config), offlineMessageStore);
+    }
+
+    public PublishHandler(Vertx vertx, SessionManager sessionManager,
+            SubscriptionManager subscriptionManager, AppConfig config,
+            RetainMessageStore retainMessageStore, ClusterMessageRouter clusterRouter,
+            AclProvider aclProvider, RouteManager routeManager,
+            OutboundMessageDelivery outboundDelivery,
+            OfflineMessageStore offlineMessageStore) {
         this(sessionManager, subscriptionManager, retainMessageStore, clusterRouter, aclProvider,
-                outboundDelivery,
+                outboundDelivery != null ? outboundDelivery : new OutboundMessageDelivery(sessionManager, config),
+                offlineMessageStore,
                 config.isKafkaEnabled() ? new KafkaPublisher(vertx, config, routeManager) : null);
     }
 
@@ -51,12 +86,23 @@ public class PublishHandler {
             RetainMessageStore retainMessageStore, ClusterMessageRouter clusterRouter,
             AclProvider aclProvider, OutboundMessageDelivery outboundDelivery,
             KafkaPublisher kafkaPublisher) {
+        this(sessionManager, subscriptionManager, retainMessageStore, clusterRouter, aclProvider,
+                outboundDelivery, null, kafkaPublisher);
+    }
+
+    public PublishHandler(SessionManager sessionManager,
+            SubscriptionManager subscriptionManager,
+            RetainMessageStore retainMessageStore, ClusterMessageRouter clusterRouter,
+            AclProvider aclProvider, OutboundMessageDelivery outboundDelivery,
+            OfflineMessageStore offlineMessageStore,
+            KafkaPublisher kafkaPublisher) {
         this.sessionManager = sessionManager;
         this.subscriptionManager = subscriptionManager;
         this.retainMessageStore = retainMessageStore;
         this.clusterRouter = clusterRouter;
         this.aclProvider = aclProvider;
         this.outboundDelivery = outboundDelivery;
+        this.offlineMessageStore = offlineMessageStore;
         this.kafkaPublisher = kafkaPublisher;
     }
 
@@ -113,23 +159,95 @@ public class PublishHandler {
                     // Handle QoS acknowledgments
                     handleQoSAck(endpoint, qos, messageId);
 
-                    // Route to local subscribers
-                    Future<Void> routeFuture = routeToLocalSubscribers(session.getClientId(), topic, payload, qos);
+                    return publishInternal(session.getClientId(), topic, payload, qos, retain);
+                });
+    }
 
-                    // Broadcast to cluster
-                    Future<Void> broadcastFuture = clusterRouter != null
-                            ? clusterRouter.broadcastToCluster(topic, payload.getBytes(), qos.value(), retain,
-                                    session.getClientId())
-                            : Future.succeededFuture();
+    /**
+     * Shared internal publish path used by both client PUBLISH frames and Last Will delivery.
+     * Routes to local subscribers, broadcasts to cluster, forwards to Kafka, updates retained store,
+     * and enqueues QoS 1/2 messages for disconnected persistent subscribers.
+     */
+    public Future<Void> publishInternal(String publisherClientId, String topic,
+            Buffer payload, MqttQoS qos, boolean retain) {
+        Buffer safePayload = payload != null ? payload : Buffer.buffer();
+        MqttQoS safeQos = qos != null ? qos : MqttQoS.AT_MOST_ONCE;
 
-                    // Publish to Kafka
-                    Future<Void> kafkaFuture = publishToKafka(session.getClientId(), topic, payload, qos);
+        // Route to local subscribers
+        Future<Void> routeFuture = routeToLocalSubscribers(publisherClientId, topic, safePayload, safeQos);
 
-                    // Handle retain message
-                    Future<Void> retainFuture = retain ? handleRetainMessage(topic, payload, qos)
-                            : Future.succeededFuture();
+        // Broadcast to cluster
+        Future<Void> broadcastFuture = clusterRouter != null
+                ? clusterRouter.broadcastToCluster(topic, safePayload.getBytes(), safeQos.value(), retain,
+                        publisherClientId)
+                : Future.succeededFuture();
 
-                    return Future.all(routeFuture, broadcastFuture, kafkaFuture, retainFuture).mapEmpty();
+        // Publish to Kafka
+        Future<Void> kafkaFuture = publishToKafka(publisherClientId, topic, safePayload, safeQos);
+
+        // Handle retain message
+        Future<Void> retainFuture = retain ? handleRetainMessage(topic, safePayload, safeQos)
+                : Future.succeededFuture();
+
+        // Enqueue QoS 1/2 messages for disconnected persistent subscribers
+        Future<Void> offlineFuture = (safeQos.value() > 0 && offlineMessageStore != null)
+                ? enqueueForOfflineSubscribers(topic, safePayload, safeQos, retain)
+                : Future.succeededFuture();
+
+        return Future.all(routeFuture, broadcastFuture, kafkaFuture, retainFuture, offlineFuture).mapEmpty();
+    }
+
+    private Future<Void> enqueueForOfflineSubscribers(String topic, Buffer payload, MqttQoS qos, boolean retain) {
+        return subscriptionManager.findPersistedMatchingSubscribers(topic)
+                .compose(persistedSubscribers -> {
+                    if (persistedSubscribers == null || persistedSubscribers.isEmpty()) {
+                        return Future.succeededFuture();
+                    }
+
+                    List<Future<Void>> enqueueFutures = new ArrayList<>();
+                    for (Map.Entry<String, Integer> entry : persistedSubscribers.entrySet()) {
+                        String subscriberClientId = entry.getKey();
+                        int effectiveQos = Math.min(qos.value(), entry.getValue());
+                        if (effectiveQos <= 0) {
+                            continue;
+                        }
+
+                        Future<Void> f = sessionManager.isClientConnected(subscriberClientId)
+                                .compose(connected -> {
+                                    if (Boolean.TRUE.equals(connected)) {
+                                        return Future.succeededFuture();
+                                    }
+                                    return sessionManager.getSession(subscriberClientId)
+                                            .compose(optSession -> {
+                                                if (optSession.isEmpty() || optSession.get().isCleanSession()) {
+                                                    return Future.succeededFuture();
+                                                }
+                                                OfflineMessage offlineMsg = OfflineMessage.builder()
+                                                        .topic(topic)
+                                                        .payload(payload.getBytes())
+                                                        .qos(effectiveQos)
+                                                        .retain(retain)
+                                                        .timestamp(System.currentTimeMillis())
+                                                        .build();
+                                                return offlineMessageStore.enqueue(subscriberClientId, offlineMsg);
+                                            });
+                                })
+                                .recover(err -> {
+                                    log.warn("Failed to enqueue offline message for {}: {}",
+                                            subscriberClientId, err.getMessage());
+                                    return Future.<Void>succeededFuture();
+                                });
+                        enqueueFutures.add(f);
+                    }
+
+                    if (enqueueFutures.isEmpty()) {
+                        return Future.<Void>succeededFuture();
+                    }
+                    return Future.all(enqueueFutures).<Void>mapEmpty();
+                })
+                .recover(err -> {
+                    log.warn("Failed to lookup offline subscribers for topic {}: {}", topic, err.getMessage());
+                    return Future.<Void>succeededFuture();
                 });
     }
 

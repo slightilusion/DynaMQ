@@ -17,6 +17,7 @@ dynamq:
     max-queued-messages: 1000
     retry-interval-ms: 10000
     max-retries: 3
+    offline-queue-max-size: 1000
     
   ssl:
     enabled: false
