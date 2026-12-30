@@ -12,6 +12,9 @@ import {
   Share,
   Cpu,
   DataLine,
+  Document,
+  User,
+  List,
   Sunny,
   Moon,
   Fold,
@@ -104,7 +107,10 @@ const navItems = [
   { path: '/acl', icon: Key, label: '访问控制' },
   { path: '/routes', icon: Share, label: '数据路由' },
   { path: '/kafka', icon: Cpu, label: 'Kafka' },
-  { path: '/monitoring', icon: DataLine, label: '监控' }
+  { path: '/monitoring', icon: DataLine, label: '监控' },
+  { path: '/retained', icon: Document, label: '保留消息' },
+  { path: '/users', icon: User, label: 'MQTT 用户' },
+  { path: '/audit', icon: List, label: '审计日志' }
 ]
 </script>
 

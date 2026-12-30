@@ -2,7 +2,7 @@
 import { ref, onMounted, computed } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Search } from '@element-plus/icons-vue'
-import api from '../api'
+import api, { getApiErrorMessage } from '../api'
 
 const loading = ref(true)
 const clients = ref([])
@@ -99,7 +99,7 @@ const kickClient = async (clientId) => {
     detailDialog.value = false
     fetchClients()
   } catch (error) {
-    if (error !== 'cancel') ElMessage.error('操作失败')
+    if (error !== 'cancel') ElMessage.error(getApiErrorMessage(error, '操作失败'))
   }
 }
 

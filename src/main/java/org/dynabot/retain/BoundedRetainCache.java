@@ -124,6 +124,24 @@ public class BoundedRetainCache {
         return result;
     }
 
+    /**
+     * Return all non-expired retained messages whose topic starts with the given prefix,
+     * sorted lexicographically by topic for deterministic cursor pagination.
+     */
+    public synchronized List<RetainedMessage> listByPrefix(String prefix) {
+        evictExpiredLocked(clockMillis.getAsLong());
+        String normalizedPrefix = prefix != null ? prefix : "";
+        List<RetainedMessage> result = new ArrayList<>();
+        for (RetainedMessage message : cache.values()) {
+            if (message != null && message.getTopic() != null
+                    && (normalizedPrefix.isEmpty() || message.getTopic().startsWith(normalizedPrefix))) {
+                result.add(message);
+            }
+        }
+        result.sort((a, b) -> a.getTopic().compareTo(b.getTopic()));
+        return result;
+    }
+
     public synchronized int size() {
         evictExpiredLocked(clockMillis.getAsLong());
         return cache.size();

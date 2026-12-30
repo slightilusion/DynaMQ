@@ -354,4 +354,77 @@ class AppConfigTest {
         assertTrue(config.isAdminAuthEnabled());
         assertEquals(prodSecret, config.getAdminApiKey());
     }
+
+    @Test
+    void parsesScopedAdminRbacKeysAndAuditMaxEntries() {
+        JsonObject raw = new JsonObject().put("dynamq", new JsonObject()
+                .put("admin", new JsonObject()
+                        .put("audit", new JsonObject().put("max-entries", 250))
+                        .put("auth", new JsonObject()
+                                .put("enabled", true)
+                                .put("api-key", "")
+                                .put("keys", new JsonArray()
+                                        .add(new JsonObject()
+                                                .put("name", "ops-admin")
+                                                .put("key", "${PRIMARY_ADMIN_KEY:}")
+                                                .put("role", "ADMIN"))
+                                        .add(new JsonObject()
+                                                .put("name", "readonly-viewer")
+                                                .put("key", "${VIEWER_KEY:}")
+                                                .put("role", "viewer"))
+                                        .add(new JsonObject()
+                                                .put("name", "unset-optional")
+                                                .put("key", "${OPTIONAL_KEY:}")
+                                                .put("role", "VIEWER"))))));
+
+        String primaryAdminKey = "super-secret-admin-key-0123456789abc";
+        String viewerKey = "super-secret-viewer-key-0123456789ab";
+        AppConfig config = new AppConfig(raw, Map.of(
+                "PRIMARY_ADMIN_KEY", primaryAdminKey,
+                "VIEWER_KEY", viewerKey)::get);
+
+        assertEquals(250, config.getAdminAuditMaxEntries());
+        assertEquals(2, config.getAdminApiKeys().size());
+        assertEquals("ops-admin", config.getAdminApiKeys().get(0).name());
+        assertEquals(AdminRole.ADMIN, config.getAdminApiKeys().get(0).role());
+        assertEquals("readonly-viewer", config.getAdminApiKeys().get(1).name());
+        assertEquals(AdminRole.VIEWER, config.getAdminApiKeys().get(1).role());
+        assertFalse(config.getAdminApiKeys().get(0).toString().contains(primaryAdminKey));
+    }
+
+    @Test
+    void rejectsScopedAdminKeyShorterThan32CharactersWithoutEchoingSecret() {
+        String shortScopedKey = "short-scoped-key-only-31-chars!";
+        assertEquals(31, shortScopedKey.length());
+        JsonObject raw = new JsonObject().put("dynamq", new JsonObject()
+                .put("admin", new JsonObject()
+                        .put("auth", new JsonObject()
+                                .put("enabled", true)
+                                .put("keys", new JsonArray()
+                                        .add(new JsonObject()
+                                                .put("name", "weak-viewer")
+                                                .put("key", shortScopedKey)
+                                                .put("role", "VIEWER"))))));
+
+        IllegalStateException ex = assertThrows(IllegalStateException.class, () -> new AppConfig(raw, k -> null));
+        assertTrue(ex.getMessage().contains("32"));
+        assertTrue(ex.getMessage().contains("weak-viewer"));
+        assertFalse(ex.getMessage().contains(shortScopedKey));
+    }
+
+    @Test
+    void rejectsInvalidAdminRoleInScopedKeys() {
+        JsonObject raw = new JsonObject().put("dynamq", new JsonObject()
+                .put("admin", new JsonObject()
+                        .put("auth", new JsonObject()
+                                .put("enabled", true)
+                                .put("keys", new JsonArray()
+                                        .add(new JsonObject()
+                                                .put("name", "bad-role")
+                                                .put("key", "some-key")
+                                                .put("role", "SUPERUSER"))))));
+
+        IllegalStateException ex = assertThrows(IllegalStateException.class, () -> new AppConfig(raw, k -> null));
+        assertTrue(ex.getMessage().contains("Invalid role"));
+    }
 }

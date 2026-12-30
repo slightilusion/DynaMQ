@@ -12,6 +12,7 @@ import io.vertx.ext.web.handler.CorsHandler;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
 import org.dynabot.health.HealthProbeService;
+import org.dynabot.retain.RetainMessageStore;
 import org.slf4j.MDC;
 
 import java.util.HashSet;
@@ -28,12 +29,18 @@ public class AdminApiVerticle extends AbstractVerticle {
     private AppConfig appConfig;
     private AdminController adminController;
     private HealthProbeService healthProbeService;
+    private RetainMessageStore retainMessageStore;
 
     public AdminApiVerticle() {
     }
 
     public AdminApiVerticle(HealthProbeService healthProbeService) {
         this.healthProbeService = healthProbeService;
+    }
+
+    public AdminApiVerticle(HealthProbeService healthProbeService, RetainMessageStore retainMessageStore) {
+        this.healthProbeService = healthProbeService;
+        this.retainMessageStore = retainMessageStore;
     }
 
     @Override
@@ -47,7 +54,7 @@ public class AdminApiVerticle extends AbstractVerticle {
         int port = appConfig.getAdminPort();
 
         // Create admin controller
-        adminController = new AdminController(vertx, appConfig, healthProbeService);
+        adminController = new AdminController(vertx, appConfig, healthProbeService, retainMessageStore, null);
 
         // Create router
         Router router = createRouter();
@@ -125,7 +132,11 @@ public class AdminApiVerticle extends AbstractVerticle {
         // Health check (no auth required, dependency-aware)
         router.get("/health").handler(adminController::getHealthStatus);
 
-        // Admin API authentication handler
+        // Operation audit middleware (registered before auth so denied 401/403 mutating attempts are also recorded)
+        AdminAuditHandler auditHandler = new AdminAuditHandler(adminController.getAuditStore());
+        router.route("/api/admin/*").handler(auditHandler);
+
+        // Admin API authentication & RBAC handler
         AdminAuthHandler authHandler = new AdminAuthHandler(appConfig);
         router.route("/api/admin/*").handler(authHandler);
 
@@ -177,6 +188,19 @@ public class AdminApiVerticle extends AbstractVerticle {
         // Metrics & Health API
         router.get("/api/admin/metrics/realtime").handler(adminController::getRealtimeMetrics);
         router.get("/api/admin/health").handler(adminController::getHealthStatus);
+
+        // Retained Messages API
+        router.get("/api/admin/retained").handler(adminController::getRetainedMessages);
+        router.delete("/api/admin/retained").handler(adminController::deleteRetainedMessage);
+        router.delete("/api/admin/retained/*").handler(adminController::deleteRetainedMessage);
+
+        // MQTT Users API
+        router.get("/api/admin/users").handler(adminController::getUsers);
+        router.post("/api/admin/users").handler(adminController::createUser);
+        router.delete("/api/admin/users/:username").handler(adminController::deleteUser);
+
+        // Operation Audit Log API
+        router.get("/api/admin/audit").handler(adminController::getAuditLogs);
 
         log.info("Admin API routes registered");
         return router;

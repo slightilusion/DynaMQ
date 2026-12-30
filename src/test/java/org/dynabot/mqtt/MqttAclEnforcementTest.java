@@ -4,6 +4,7 @@ import io.netty.handler.codec.mqtt.MqttConnectReturnCode;
 import io.netty.handler.codec.mqtt.MqttQoS;
 import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.json.JsonArray;
@@ -292,15 +293,25 @@ class MqttAclEnforcementTest {
                                         .put("priority", 100)))));
 
         List<String> receivedTopics = new CopyOnWriteArrayList<>();
+        Promise<Void> subackPromise = Promise.promise();
+        Promise<Void> expectedReceived = Promise.promise();
 
         vertx.deployVerticle(new MqttBrokerVerticle(), new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(cfg)))
                 .compose(depId -> {
                     MqttClient client = MqttClient.create(vertx,
                             new MqttClientOptions().setClientId("eb-sub").setCleanSession(true));
-                    client.publishHandler(msg -> receivedTopics.add(msg.topicName()));
+                    client.publishHandler(msg -> {
+                        receivedTopics.add(msg.topicName());
+                        if (receivedTopics.contains("sensors/public/local")
+                                && receivedTopics.contains("sensors/public/direct")) {
+                            expectedReceived.tryComplete();
+                        }
+                    });
+                    client.subscribeCompletionHandler(suback -> subackPromise.tryComplete());
                     return client.connect(port, "127.0.0.1")
                             .compose(connack -> client.subscribe("sensors/public/#", 0))
-                            .compose(suback -> {
+                            .compose(packetId -> subackPromise.future())
+                            .compose(v -> {
                                 // Publish via mqtt.local.publish and mqtt.deliver.test-node for both allowed & denied
                                 vertx.eventBus().publish("mqtt.local.publish", new JsonObject()
                                         .put("topic", "sensors/public/local")
@@ -318,10 +329,14 @@ class MqttAclEnforcementTest {
                                         .put("topic", "sensors/public/direct")
                                         .put("payload", "allowed".getBytes())
                                         .put("qos", 0));
-                                return Future.succeededFuture(client);
+                                long timeoutTimerId = vertx.setTimer(5000, tid -> expectedReceived.tryFail(
+                                        "Timed out waiting for allowed topics; received=" + receivedTopics));
+                                return expectedReceived.future()
+                                        .onComplete(ar -> vertx.cancelTimer(timeoutTimerId))
+                                        .map(client);
                             });
                 })
-                .onComplete(testContext.succeeding(client -> vertx.setTimer(300, id -> testContext.verify(() -> {
+                .onComplete(testContext.succeeding(client -> vertx.setTimer(150, id -> testContext.verify(() -> {
                     assertTrue(receivedTopics.contains("sensors/public/local"));
                     assertTrue(receivedTopics.contains("sensors/public/direct"));
                     assertFalse(receivedTopics.contains("sensors/secret/direct"),

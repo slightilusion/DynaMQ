@@ -77,6 +77,16 @@ dynamq:
     auth:
       enabled: true
       api-key: ${ADMIN_API_KEY:}
+      keys: []
+      # Optional scoped RBAC keys (ADMIN = full access, VIEWER = read-only GET/HEAD/OPTIONS):
+      # - name: admin-primary
+      #   key: ${ADMIN_API_KEY:}
+      #   role: ADMIN
+      # - name: ops-viewer
+      #   key: ${ADMIN_VIEWER_API_KEY:}
+      #   role: VIEWER
+    audit:
+      max-entries: 10000
     rate-limit:
       enabled: true
       max-connections-per-ip: 10000
