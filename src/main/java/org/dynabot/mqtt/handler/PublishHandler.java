@@ -57,13 +57,21 @@ public class PublishHandler {
      */
     public Future<Void> handle(MqttEndpoint endpoint, ClientSession session, MqttPublishMessage message) {
         String topic = message.topicName();
+        if (!isValidPublishTopic(topic)) {
+            log.warn("Invalid PUBLISH topic: client={}, topic={}", session.getClientId(), topic);
+            if (endpoint != null) {
+                endpoint.close();
+            }
+            return Future.succeededFuture();
+        }
+
         Buffer payload = message.payload();
         MqttQoS qos = message.qosLevel();
         boolean retain = message.isRetain();
         int messageId = message.messageId();
 
         log.debug("PUBLISH: client={}, topic={}, qos={}, retain={}, size={}",
-                session.getClientId(), topic, qos, retain, payload.length());
+                session.getClientId(), topic, qos, retain, payload != null ? payload.length() : 0);
 
         session.touch();
 
@@ -182,6 +190,19 @@ public class PublishHandler {
         log.debug("Storing retain message for topic: {}, qos: {}, size: {}",
                 topic, qos.value(), payload.length());
         return retainMessageStore.store(topic, payload, qos.value());
+    }
+
+    /**
+     * Validate PUBLISH topic name according to MQTT 3.1.1 Section 4.7.
+     * Topic names must be non-empty and must not contain '+', '#', or U+0000.
+     */
+    static boolean isValidPublishTopic(String topic) {
+        if (topic == null || topic.isEmpty()) {
+            return false;
+        }
+        return topic.indexOf('+') == -1
+                && topic.indexOf('#') == -1
+                && topic.indexOf('\u0000') == -1;
     }
 
     /**
