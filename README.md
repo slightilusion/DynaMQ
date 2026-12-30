@@ -91,7 +91,7 @@ docker-compose up -d
 | MQTT | 1883 | MQTT Protocol |
 | Admin API | 8080 | REST API |
 | Admin UI | 3000 | Web Console |
-| Metrics | 8080/metrics | Prometheus Endpoint |
+| Metrics | 9090/metrics | Prometheus Endpoint |
 
 ## ⚙️ Configuration
 
@@ -116,13 +116,18 @@ kafka:
 
 ## 📊 Monitoring
 
-Access Prometheus metrics at `http://localhost:8080/metrics`
+Access Prometheus metrics at `http://localhost:9090/metrics`
 
 Key metrics:
-- `dynamq_connections_total` - Total active connections
-- `dynamq_messages_received_total` - Messages received
-- `dynamq_messages_sent_total` - Messages sent
-- `dynamq_subscriptions_total` - Active subscriptions
+- `dynamq_connections_active` - Current active MQTT connections (gauge)
+- `dynamq_connections_total` - Total MQTT connections (counter)
+- `dynamq_connections_rejected_total` - Total rejected MQTT connections (counter)
+- `dynamq_messages_received_total` - Total messages received (counter)
+- `dynamq_messages_sent_total` - Total messages delivered to subscribers (counter)
+- `dynamq_subscriptions_count` - Current active subscriptions (gauge)
+- `dynamq_mqtt_publish_latency_seconds` - MQTT publish routing latency histogram (timer)
+- `dynamq_kafka_publish_latency_seconds` - Kafka publish latency histogram (timer)
+- `jvm_*` - JVM memory, GC, thread, classloader, and CPU metrics
 
 ## 🛠️ Tech Stack
 

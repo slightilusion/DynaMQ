@@ -4,6 +4,7 @@ import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.mqtt.MqttEndpoint;
 import lombok.extern.slf4j.Slf4j;
+import org.dynabot.metrics.MetricsVerticle;
 import org.dynabot.session.ClientSession;
 import org.dynabot.session.SessionManager;
 import org.dynabot.subscription.SubscriptionManager;
@@ -42,8 +43,11 @@ public class DisconnectHandler {
             publishWillMessage(session);
         }
 
-        // Remove local subscriptions
-        subscriptionManager.removeAllSubscriptions(clientId);
+        // Remove local subscriptions and update metrics
+        int removedSubscriptions = subscriptionManager.removeAllSubscriptions(clientId);
+        if (removedSubscriptions > 0) {
+            MetricsVerticle.decrementSubscriptions(removedSubscriptions);
+        }
 
         // Handle session cleanup
         if (session.isCleanSession()) {

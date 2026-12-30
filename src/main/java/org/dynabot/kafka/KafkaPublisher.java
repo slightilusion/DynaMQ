@@ -96,13 +96,16 @@ public class KafkaPublisher {
                 envelope.encode() // value
         );
 
+        long startNanos = System.nanoTime();
         return producer.send(record)
                 .onSuccess(metadata -> {
+                    org.dynabot.metrics.MetricsVerticle.recordKafkaPublishLatency(System.nanoTime() - startNanos);
                     org.dynabot.metrics.MetricsVerticle.incrementKafkaSuccess();
                     log.debug("Published to Kafka: topic={}, partition={}, offset={}",
                             kafkaTopic, metadata.getPartition(), metadata.getOffset());
                 })
                 .onFailure(err -> {
+                    org.dynabot.metrics.MetricsVerticle.recordKafkaPublishLatency(System.nanoTime() - startNanos);
                     org.dynabot.metrics.MetricsVerticle.incrementKafkaFailed();
                     log.error("Failed to publish to Kafka: topic={}, error={}",
                             kafkaTopic, err.getMessage());

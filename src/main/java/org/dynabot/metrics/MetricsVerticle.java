@@ -1,7 +1,9 @@
 package org.dynabot.metrics;
 
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import io.micrometer.prometheus.PrometheusMeterRegistry;
 import io.vertx.core.AbstractVerticle;
 import io.vertx.core.Promise;
@@ -13,9 +15,11 @@ import io.vertx.redis.client.RedisAPI;
 import io.vertx.redis.client.RedisOptions;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
+import org.dynabot.health.HealthProbeService;
+import org.slf4j.MDC;
 
 import java.util.List;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -31,8 +35,31 @@ public class MetricsVerticle extends AbstractVerticle {
 
     private HttpServer httpServer;
     private AppConfig appConfig;
+    private HealthProbeService healthProbeService;
     private static RedisAPI redis;
     private static long startTime = System.currentTimeMillis();
+
+    // Micrometer Counters for monotonic cumulative totals
+    private static volatile Counter totalConnectionsCounter;
+    private static volatile Counter rejectedConnectionsCounter;
+    private static volatile Counter messagesReceivedCounter;
+    private static volatile Counter messagesSentCounter;
+    private static volatile Counter messagesQos0Counter;
+    private static volatile Counter messagesQos1Counter;
+    private static volatile Counter messagesQos2Counter;
+    private static volatile Counter kafkaPublishSuccessCounter;
+    private static volatile Counter kafkaPublishFailedCounter;
+
+    // Micrometer Timers for latency histograms
+    private static volatile Timer mqttPublishLatencyTimer;
+    private static volatile Timer kafkaPublishLatencyTimer;
+
+    public MetricsVerticle() {
+    }
+
+    public MetricsVerticle(HealthProbeService healthProbeService) {
+        this.healthProbeService = healthProbeService;
+    }
 
     // Cluster-wide rate calculation (from Redis)
     private static volatile long lastClusterReceived = 0;
@@ -64,7 +91,12 @@ public class MetricsVerticle extends AbstractVerticle {
     @Override
     public void start(Promise<Void> startPromise) {
         appConfig = new AppConfig(config());
+        MDC.put("nodeId", appConfig.getNodeName());
         startTime = System.currentTimeMillis();
+
+        if (healthProbeService == null) {
+            healthProbeService = HealthProbeService.getShared(vertx, appConfig);
+        }
 
         // Initialize Redis if enabled
         if (appConfig.isRedisEnabled()) {
@@ -113,11 +145,23 @@ public class MetricsVerticle extends AbstractVerticle {
             }
         });
 
-        // Ready check endpoint
+        // Ready check endpoint (dependency-aware readiness probe)
         router.get("/ready").handler(ctx -> {
-            ctx.response()
-                    .putHeader("Content-Type", "application/json")
-                    .end("{\"status\":\"READY\"}");
+            healthProbeService.checkHealth()
+                    .onSuccess(report -> {
+                        int statusCode = report.isHealthy() ? 200 : 503;
+                        ctx.response()
+                                .setStatusCode(statusCode)
+                                .putHeader("Content-Type", "application/json")
+                                .end(report.toJson("READY", appConfig.getKafkaBootstrapServers()).encode());
+                    })
+                    .onFailure(err -> {
+                        ctx.response()
+                                .setStatusCode(503)
+                                .putHeader("Content-Type", "application/json")
+                                .end("{\"status\":\"DOWN\",\"error\":\""
+                                        + String.valueOf(err.getMessage()).replace("\"", "'") + "\"}");
+                    });
         });
 
         httpServer = vertx.createHttpServer();
@@ -195,35 +239,53 @@ public class MetricsVerticle extends AbstractVerticle {
         }
     }
 
-    private void registerMetrics(MeterRegistry registry) {
+    public static void registerMetrics(MeterRegistry registry) {
+        // Point-in-time state gauges
         Gauge.builder("dynamq.connections.active", activeConnections, AtomicLong::get)
                 .description("Current number of active MQTT connections")
                 .register(registry);
-        Gauge.builder("dynamq.connections.total", totalConnections, AtomicLong::get)
-                .description("Total number of MQTT connections since startup")
-                .register(registry);
-        Gauge.builder("dynamq.connections.rejected", rejectedConnections, AtomicLong::get)
-                .description("Total number of rejected connections")
-                .register(registry);
-        Gauge.builder("dynamq.messages.received.total", messagesReceived, AtomicLong::get)
-                .description("Total number of messages received")
-                .register(registry);
-        Gauge.builder("dynamq.messages.sent.total", messagesSent, AtomicLong::get)
-                .description("Total number of messages sent")
-                .register(registry);
-        Gauge.builder("dynamq.messages.qos0", messagesQos0, AtomicLong::get)
-                .description("Messages with QoS 0").register(registry);
-        Gauge.builder("dynamq.messages.qos1", messagesQos1, AtomicLong::get)
-                .description("Messages with QoS 1").register(registry);
-        Gauge.builder("dynamq.messages.qos2", messagesQos2, AtomicLong::get)
-                .description("Messages with QoS 2").register(registry);
         Gauge.builder("dynamq.subscriptions.count", subscriptionCount, AtomicLong::get)
                 .description("Current number of active subscriptions")
                 .register(registry);
-        Gauge.builder("dynamq.kafka.publish.success", kafkaPublishSuccess, AtomicLong::get)
-                .description("Successful Kafka publishes").register(registry);
-        Gauge.builder("dynamq.kafka.publish.failed", kafkaPublishFailed, AtomicLong::get)
-                .description("Failed Kafka publishes").register(registry);
+
+        // Monotonic cumulative counters
+        totalConnectionsCounter = Counter.builder("dynamq.connections.total")
+                .description("Total number of MQTT connections since startup")
+                .register(registry);
+        rejectedConnectionsCounter = Counter.builder("dynamq.connections.rejected")
+                .description("Total number of rejected connections")
+                .register(registry);
+        messagesReceivedCounter = Counter.builder("dynamq.messages.received.total")
+                .description("Total number of messages received")
+                .register(registry);
+        messagesSentCounter = Counter.builder("dynamq.messages.sent.total")
+                .description("Total number of messages sent to subscribers")
+                .register(registry);
+        messagesQos0Counter = Counter.builder("dynamq.messages.qos0")
+                .description("Total messages received with QoS 0")
+                .register(registry);
+        messagesQos1Counter = Counter.builder("dynamq.messages.qos1")
+                .description("Total messages received with QoS 1")
+                .register(registry);
+        messagesQos2Counter = Counter.builder("dynamq.messages.qos2")
+                .description("Total messages received with QoS 2")
+                .register(registry);
+        kafkaPublishSuccessCounter = Counter.builder("dynamq.kafka.publish.success")
+                .description("Total successful Kafka publishes")
+                .register(registry);
+        kafkaPublishFailedCounter = Counter.builder("dynamq.kafka.publish.failed")
+                .description("Total failed Kafka publishes")
+                .register(registry);
+
+        // Latency histogram timers
+        mqttPublishLatencyTimer = Timer.builder("dynamq.mqtt.publish.latency")
+                .description("MQTT publish routing latency")
+                .publishPercentileHistogram(true)
+                .register(registry);
+        kafkaPublishLatencyTimer = Timer.builder("dynamq.kafka.publish.latency")
+                .description("Kafka publish latency")
+                .publishPercentileHistogram(true)
+                .register(registry);
 
         log.info("Metrics registered");
     }
@@ -315,56 +377,113 @@ public class MetricsVerticle extends AbstractVerticle {
 
     // Static methods for updating metrics (with Redis persistence)
 
+    private static void incrementCounter(Counter counter) {
+        if (counter != null) {
+            counter.increment();
+        }
+    }
+
     public static void incrementActiveConnections() {
         activeConnections.incrementAndGet();
         incrementAndPersist(totalConnections, "totalConnections");
+        incrementCounter(totalConnectionsCounter);
     }
 
     public static void decrementActiveConnections() {
-        activeConnections.decrementAndGet();
+        activeConnections.updateAndGet(v -> Math.max(0, v - 1));
     }
 
     public static void incrementRejectedConnections() {
         incrementAndPersist(rejectedConnections, "rejectedConnections");
+        incrementCounter(rejectedConnectionsCounter);
     }
 
     public static void incrementMessagesReceived() {
         incrementAndPersist(messagesReceived, "messagesReceived");
+        incrementCounter(messagesReceivedCounter);
     }
 
     public static void incrementMessagesReceived(int qos) {
         incrementAndPersist(messagesReceived, "messagesReceived");
+        incrementCounter(messagesReceivedCounter);
         switch (qos) {
             case 0:
                 incrementAndPersist(messagesQos0, "messagesQos0");
+                incrementCounter(messagesQos0Counter);
                 break;
             case 1:
                 incrementAndPersist(messagesQos1, "messagesQos1");
+                incrementCounter(messagesQos1Counter);
                 break;
             case 2:
                 incrementAndPersist(messagesQos2, "messagesQos2");
+                incrementCounter(messagesQos2Counter);
                 break;
         }
     }
 
     public static void incrementMessagesSent() {
         incrementAndPersist(messagesSent, "messagesSent");
+        incrementCounter(messagesSentCounter);
     }
 
     public static void incrementKafkaSuccess() {
         incrementAndPersist(kafkaPublishSuccess, "kafkaPublishSuccess");
+        incrementCounter(kafkaPublishSuccessCounter);
     }
 
     public static void incrementKafkaFailed() {
         incrementAndPersist(kafkaPublishFailed, "kafkaPublishFailed");
+        incrementCounter(kafkaPublishFailedCounter);
     }
 
     public static void incrementSubscriptions(int count) {
+        if (count <= 0) {
+            return;
+        }
         addAndPersist(subscriptionCount, "subscriptionCount", count);
     }
 
     public static void decrementSubscriptions(int count) {
-        addAndPersist(subscriptionCount, "subscriptionCount", -count);
+        if (count <= 0) {
+            return;
+        }
+        subscriptionCount.updateAndGet(v -> Math.max(0, v - count));
+        if (redis != null) {
+            pendingDeltas.computeIfAbsent("subscriptionCount", k -> new AtomicLong(0)).addAndGet(-count);
+        }
+    }
+
+    public static void recordPublishLatency(long durationNanos) {
+        Timer timer = mqttPublishLatencyTimer;
+        if (timer != null && durationNanos >= 0) {
+            timer.record(durationNanos, TimeUnit.NANOSECONDS);
+        }
+    }
+
+    public static void recordKafkaPublishLatency(long durationNanos) {
+        Timer timer = kafkaPublishLatencyTimer;
+        if (timer != null && durationNanos >= 0) {
+            timer.record(durationNanos, TimeUnit.NANOSECONDS);
+        }
+    }
+
+    /**
+     * Reset in-memory metric counters/gauges (intended for unit tests).
+     */
+    public static void resetInMemoryMetrics() {
+        activeConnections.set(0);
+        totalConnections.set(0);
+        rejectedConnections.set(0);
+        messagesReceived.set(0);
+        messagesSent.set(0);
+        subscriptionCount.set(0);
+        messagesQos0.set(0);
+        messagesQos1.set(0);
+        messagesQos2.set(0);
+        kafkaPublishSuccess.set(0);
+        kafkaPublishFailed.set(0);
+        pendingDeltas.clear();
     }
 
     // Getters for API

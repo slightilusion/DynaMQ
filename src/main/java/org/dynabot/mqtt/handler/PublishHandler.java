@@ -11,6 +11,7 @@ import org.dynabot.acl.AclProvider;
 import org.dynabot.cluster.ClusterMessageRouter;
 import org.dynabot.config.AppConfig;
 import org.dynabot.kafka.KafkaPublisher;
+import org.dynabot.metrics.MetricsVerticle;
 import org.dynabot.retain.RetainMessageStore;
 import org.dynabot.session.ClientSession;
 import org.dynabot.session.SessionManager;
@@ -56,6 +57,7 @@ public class PublishHandler {
      * Handle a PUBLISH message
      */
     public Future<Void> handle(MqttEndpoint endpoint, ClientSession session, MqttPublishMessage message) {
+        long startNanos = System.nanoTime();
         String topic = message.topicName();
         Buffer payload = message.payload();
         MqttQoS qos = message.qosLevel();
@@ -98,8 +100,9 @@ public class PublishHandler {
                     Future<Void> retainFuture = retain ? handleRetainMessage(topic, payload, qos)
                             : Future.succeededFuture();
 
-                    return Future.all(routeFuture, broadcastFuture, kafkaFuture, retainFuture).mapEmpty();
-                });
+                    return Future.all(routeFuture, broadcastFuture, kafkaFuture, retainFuture).<Void>mapEmpty();
+                })
+                .onComplete(ar -> MetricsVerticle.recordPublishLatency(System.nanoTime() - startNanos));
     }
 
     private void handleQoSAck(MqttEndpoint endpoint, MqttQoS qos, int messageId) {
@@ -152,6 +155,7 @@ public class PublishHandler {
                         if (endpoint != null && endpoint.isConnected()) {
                             int messageId = qos > 0 ? session.nextMessageId() : 0;
                             endpoint.publish(topic, payload, MqttQoS.valueOf(qos), false, retain, messageId);
+                            MetricsVerticle.incrementMessagesSent();
                             log.trace("Delivered to local {}: topic={}, qos={}", clientId, topic, qos);
                         }
                     }

@@ -17,6 +17,7 @@ services:
     ports:
       - "1885:1883"
       - "8082:8080"
+      - "9092:9090"
     restart: unless-stopped
 
   # Admin UI

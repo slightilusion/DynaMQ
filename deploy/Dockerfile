@@ -21,6 +21,6 @@ ENV JAVA_OPTS="-Xms4g -Xmx5g \
     -Dio.netty.recycler.maxCapacityPerThread=0 \
     -Dio.netty.leakDetection.level=disabled"
 
-EXPOSE 1883 8080
+EXPOSE 1883 8080 9090
 
 ENTRYPOINT ["sh", "-c", "java $JAVA_OPTS -jar app.jar"]

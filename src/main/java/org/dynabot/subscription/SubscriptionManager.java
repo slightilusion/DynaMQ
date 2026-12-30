@@ -57,28 +57,36 @@ public class SubscriptionManager {
 
     /**
      * Remove a subscription for a client
+     *
+     * @return true if a subscription existed and was removed
      */
-    public void removeSubscription(String clientId, String topicFilter) {
+    public boolean removeSubscription(String clientId, String topicFilter) {
         subscriptionTree.removeSubscription(clientId, topicFilter);
+        boolean removed = false;
         Map<String, Integer> topics = clientSubscriptions.get(clientId);
         if (topics != null) {
-            topics.remove(topicFilter);
+            removed = topics.remove(topicFilter) != null;
         }
         log.debug("Removed subscription: client={}, topic={}", clientId, topicFilter);
 
         saveToRedis(clientId);
+        return removed;
     }
 
     /**
      * Remove all subscriptions for a client
+     *
+     * @return number of subscriptions removed
      */
-    public void removeAllSubscriptions(String clientId) {
+    public int removeAllSubscriptions(String clientId) {
         Map<String, Integer> topics = clientSubscriptions.remove(clientId);
+        int removedCount = 0;
         if (topics != null) {
+            removedCount = topics.size();
             for (String topicFilter : topics.keySet()) {
                 subscriptionTree.removeSubscription(clientId, topicFilter);
             }
-            log.debug("Removed all subscriptions for client: {} ({} topics)", clientId, topics.size());
+            log.debug("Removed all subscriptions for client: {} ({} topics)", clientId, removedCount);
         }
 
         // Delete from Redis
@@ -87,6 +95,7 @@ public class SubscriptionManager {
             redis.del(List.of(redisKey))
                     .onFailure(err -> log.error("Failed to delete subscriptions from Redis: {}", err.getMessage()));
         }
+        return removedCount;
     }
 
     /**

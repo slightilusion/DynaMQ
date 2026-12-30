@@ -13,6 +13,7 @@ import io.vertx.redis.client.RedisOptions;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.acl.AclRule;
 import org.dynabot.config.AppConfig;
+import org.dynabot.health.HealthProbeService;
 import org.dynabot.metrics.MetricsVerticle;
 import org.dynabot.routing.DataRoute;
 import org.dynabot.routing.RouteManager;
@@ -78,11 +79,17 @@ public class AdminController {
     private final ObjectMapper objectMapper;
     private final AppConfig config;
     private final RouteManager routeManager;
+    private final HealthProbeService healthProbeService;
 
     public AdminController(Vertx vertx, AppConfig config) {
+        this(vertx, config, HealthProbeService.getShared(vertx, config));
+    }
+
+    public AdminController(Vertx vertx, AppConfig config, HealthProbeService healthProbeService) {
         this.vertx = vertx;
         this.config = config;
         this.objectMapper = new ObjectMapper();
+        this.healthProbeService = healthProbeService;
 
         // Create Redis client
         RedisOptions options = new RedisOptions()
@@ -566,17 +573,29 @@ public class AdminController {
 
     /**
      * GET /api/admin/kafka/status
-     * Returns Kafka connection status
+     * Returns Kafka connection status by probing broker reachability when enabled.
      */
     public void getKafkaStatus(RoutingContext ctx) {
-        // For now, return basic status - could be enhanced with actual connection check
-        JsonObject status = new JsonObject()
-                .put("connected", config.isKafkaEnabled())
-                .put("bootstrapServers", config.getKafkaBootstrapServers())
-                .put("routeCount", routeManager.getRouteCount())
-                .put("enabledRoutes", routeManager.getEnabledRouteCount());
+        healthProbeService.checkKafka()
+                .onSuccess(kafkaHealth -> {
+                    boolean connected = kafkaHealth.isEnabled() && kafkaHealth.isHealthy();
+                    int statusCode = (!kafkaHealth.isEnabled() || kafkaHealth.isHealthy()) ? 200 : 503;
 
-        sendJson(ctx, status);
+                    JsonObject status = new JsonObject()
+                            .put("status", kafkaHealth.getStatus())
+                            .put("enabled", kafkaHealth.isEnabled())
+                            .put("connected", connected)
+                            .put("bootstrapServers", config.getKafkaBootstrapServers())
+                            .put("routeCount", routeManager.getRouteCount())
+                            .put("enabledRoutes", routeManager.getEnabledRouteCount());
+
+                    if (kafkaHealth.getError() != null && !kafkaHealth.getError().isBlank()) {
+                        status.put("error", kafkaHealth.getError());
+                    }
+
+                    sendJson(ctx, statusCode, status);
+                })
+                .onFailure(err -> sendError(ctx, 503, err.getMessage()));
     }
 
     private static final String METRICS_KEY_PREFIX = "dynamq:metrics:";
@@ -739,28 +758,16 @@ public class AdminController {
 
     /**
      * GET /api/admin/health
-     * Returns health status for all components
+     * Returns health status for all components with HTTP 503 if any enabled dependency is DOWN.
      */
     public void getHealthStatus(RoutingContext ctx) {
-        Future<String> redisFuture = redis.ping(List.of())
-                .map(r -> "UP")
-                .otherwise("DOWN");
-
-        redisFuture.onSuccess(redisStatus -> {
-            JsonObject health = new JsonObject()
-                    .put("status", "UP")
-                    .put("timestamp", Instant.now().toString())
-                    .put("components", new JsonObject()
-                            .put("redis", new JsonObject()
-                                    .put("status", redisStatus)
-                                    .put("enabled", config.isRedisEnabled()))
-                            .put("kafka", new JsonObject()
-                                    .put("status", config.isKafkaEnabled() ? "UP" : "DISABLED")
-                                    .put("enabled", config.isKafkaEnabled())
-                                    .put("bootstrapServers", config.getKafkaBootstrapServers())));
-
-            sendJson(ctx, health);
-        }).onFailure(err -> sendError(ctx, 500, err.getMessage()));
+        healthProbeService.checkHealth()
+                .onSuccess(report -> {
+                    int statusCode = report.isHealthy() ? 200 : 503;
+                    JsonObject health = report.toJson("UP", config.getKafkaBootstrapServers());
+                    sendJson(ctx, statusCode, health);
+                })
+                .onFailure(err -> sendError(ctx, 503, err.getMessage()));
     }
 
     // ========== Helper Methods ==========
@@ -896,7 +903,12 @@ public class AdminController {
     }
 
     private void sendJson(RoutingContext ctx, JsonObject json) {
+        sendJson(ctx, 200, json);
+    }
+
+    private void sendJson(RoutingContext ctx, int statusCode, JsonObject json) {
         ctx.response()
+                .setStatusCode(statusCode)
                 .putHeader("Content-Type", "application/json")
                 .end(json.encode());
     }

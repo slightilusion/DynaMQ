@@ -71,5 +71,5 @@ dynamq:
 logging:
   level:
     root: INFO
-    org.dynabot: DEBUG
+    org.dynabot: INFO
     io.vertx: INFO
