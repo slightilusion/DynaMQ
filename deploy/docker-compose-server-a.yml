@@ -1,37 +1,66 @@
 version: '3.8'
 
-# 服务器 A: dynamq-1 + dynamq-2
-# 部署到第一台服务器
+# Server A: dynamq-1 + dynamq-2 (Multi-host cluster deployment)
+# Set ADMIN_API_KEY, REDIS_URL, KAFKA_BOOTSTRAP_SERVERS, and DYNAMQ_HAZELCAST_MEMBERS
+# in deploy/.env before running: docker compose -f docker-compose-server-a.yml up -d --build
+
+x-dynamq-node: &dynamq-node
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 30s
 
 services:
   # DynaMQ Broker Node 1
   dynamq-1:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
+    <<: *dynamq-node
     container_name: dynamq-1
     environment:
       - NODE_NAME=dynamq-1
       - MQTT_PORT=1883
       - ADMIN_PORT=8080
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY must be set}
+      - ADMIN_VIEWER_API_KEY=${ADMIN_VIEWER_API_KEY:-}
+      - ADMIN_CORS_ALLOWED_ORIGINS=${ADMIN_CORS_ALLOWED_ORIGINS:-}
+      - REDIS_URL=${REDIS_URL:?REDIS_URL must be set}
+      - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS:-localhost:9092}
+      - DYNAMQ_HAZELCAST_CLUSTER_NAME=${DYNAMQ_HAZELCAST_CLUSTER_NAME:-dynamq-cluster}
+      - DYNAMQ_HAZELCAST_MEMBERS=${DYNAMQ_HAZELCAST_MEMBERS:?Set comma-separated cluster member IPs/hostnames}
+      - DYNAMQ_HAZELCAST_SPLIT_BRAIN_ENABLED=${DYNAMQ_HAZELCAST_SPLIT_BRAIN_ENABLED:-true}
+      - DYNAMQ_HAZELCAST_QUORUM_SIZE=${DYNAMQ_HAZELCAST_QUORUM_SIZE:-2}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms512m -Xmx1g -XX:+UseZGC -XX:MaxDirectMemorySize=256m -Dvertx.hazelcast.config=/app/cluster.xml}
     ports:
       - "1883:1883"
       - "8080:8080"
       - "9090:9090"
-    restart: unless-stopped
 
   # DynaMQ Broker Node 2
   dynamq-2:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
+    <<: *dynamq-node
     container_name: dynamq-2
     environment:
       - NODE_NAME=dynamq-2
       - MQTT_PORT=1883
       - ADMIN_PORT=8080
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY must be set}
+      - ADMIN_VIEWER_API_KEY=${ADMIN_VIEWER_API_KEY:-}
+      - ADMIN_CORS_ALLOWED_ORIGINS=${ADMIN_CORS_ALLOWED_ORIGINS:-}
+      - REDIS_URL=${REDIS_URL:?REDIS_URL must be set}
+      - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS:-localhost:9092}
+      - DYNAMQ_HAZELCAST_CLUSTER_NAME=${DYNAMQ_HAZELCAST_CLUSTER_NAME:-dynamq-cluster}
+      - DYNAMQ_HAZELCAST_MEMBERS=${DYNAMQ_HAZELCAST_MEMBERS:?Set comma-separated cluster member IPs/hostnames}
+      - DYNAMQ_HAZELCAST_SPLIT_BRAIN_ENABLED=${DYNAMQ_HAZELCAST_SPLIT_BRAIN_ENABLED:-true}
+      - DYNAMQ_HAZELCAST_QUORUM_SIZE=${DYNAMQ_HAZELCAST_QUORUM_SIZE:-2}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms512m -Xmx1g -XX:+UseZGC -XX:MaxDirectMemorySize=256m -Dvertx.hazelcast.config=/app/cluster.xml}
     ports:
       - "1884:1883"
       - "8081:8080"
       - "9091:9090"
-    restart: unless-stopped

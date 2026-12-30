@@ -357,7 +357,7 @@ class AppConfigTest {
 
     @Test
     void resolvesAuthAndAclProvidersFromEnvironmentWithSimpleFallback() {
-        JsonObject raw = minimalSecureConfig("test-key");
+        JsonObject raw = minimalSecureConfig(VALID_TEST_KEY);
         raw.getJsonObject("dynamq")
                 .put("auth", new JsonObject()
                         .put("enabled", true)

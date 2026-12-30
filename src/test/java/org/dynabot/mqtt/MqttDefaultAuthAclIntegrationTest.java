@@ -48,7 +48,7 @@ class MqttDefaultAuthAclIntegrationTest {
                 .put("admin", new JsonObject()
                         .put("auth", new JsonObject()
                                 .put("enabled", true)
-                                .put("api-key", "integration-test-admin-key"))));
+                                .put("api-key", "integration-test-admin-key-0123456789abcdef"))));
     }
 
     @Test

@@ -1,32 +1,39 @@
-#!/bin/bash
-# DynaMQ 服务器端部署脚本
-# 在服务器上执行此脚本进行构建和部署
+#!/usr/bin/env bash
+# DynaMQ Cluster Deployment Script
+# Uses the multi-stage deploy/Dockerfile and deploy/Dockerfile.admin-ui (no host Maven build required).
 
-set -e
+set -euo pipefail
 
 echo "=== DynaMQ Cluster Deployment ==="
 
-# 1. 克隆或更新仓库
+# 1. Clone or update repository
 if [ -d "DynaMQ" ]; then
     echo "Updating repository..."
     cd DynaMQ
     git pull origin master
+elif [ -f "deploy/docker-compose.yml" ]; then
+    echo "Using current DynaMQ repository..."
 else
     echo "Cloning repository..."
     git clone https://github.com/slightilusion/DynaMQ.git
     cd DynaMQ
 fi
 
-# 2. 构建 JAR 包 (使用支持 ARM64 的镜像)
-echo "Building JAR..."
-docker run --rm -v "$(pwd)":/app -w /app maven:3.9-eclipse-temurin-17 mvn clean package -DskipTests
-
-# 3. 构建和启动容器
-echo "Building and starting containers..."
 cd deploy
-docker-compose up -d --build
 
+# 2. Ensure required secrets are configured
+if [ -z "${ADMIN_API_KEY:-}" ] && [ ! -f ".env" ]; then
+    echo "ERROR: ADMIN_API_KEY is not set and deploy/.env does not exist." >&2
+    echo "Copy deploy/.env.example to deploy/.env and set a strong ADMIN_API_KEY first." >&2
+    exit 1
+fi
+
+# 3. Build and start containers with Docker Compose v2
+echo "Building and starting containers..."
+docker compose up -d --build
+
+HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || echo "localhost")"
 echo "=== Deployment Complete ==="
-echo "Admin UI:   http://$(hostname -I | awk '{print $1}'):3000"
-echo "Admin API:  http://$(hostname -I | awk '{print $1}'):8000"
-echo "MQTT:       $(hostname -I | awk '{print $1}'):1880"
+echo "Admin UI:   http://${HOST_IP}:3000"
+echo "Admin API:  http://${HOST_IP}:8000"
+echo "MQTT:       ${HOST_IP}:1880"

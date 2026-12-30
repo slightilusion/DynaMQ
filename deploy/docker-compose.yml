@@ -1,109 +1,121 @@
 version: '3.8'
 
+# Local / self-built 3-node DynaMQ cluster stack.
+# Copy deploy/.env.example to deploy/.env and set ADMIN_API_KEY before running:
+#   docker compose up -d --build
+
+x-dynamq-common: &dynamq-common
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  expose:
+    - "1883"
+    - "8883"
+    - "8080"
+    - "9090"
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  networks:
+    - dynamq-network
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 30s
+
 services:
   # DynaMQ Broker Node 1
   dynamq-1:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
+    <<: *dynamq-common
     container_name: dynamq-1
     hostname: dynamq-1
     environment:
       - HOSTNAME=dynamq-1
-      - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY must be set}
+      - NODE_NAME=dynamq-1
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?Set ADMIN_API_KEY in deploy/.env or environment}
+      - ADMIN_VIEWER_API_KEY=${ADMIN_VIEWER_API_KEY:-}
+      - ADMIN_CORS_ALLOWED_ORIGINS=${ADMIN_CORS_ALLOWED_ORIGINS:-http://localhost:3000}
       - MQTT_AUTH_PROVIDER=${MQTT_AUTH_PROVIDER:-simple}
       - MQTT_ACL_PROVIDER=${MQTT_ACL_PROVIDER:-simple}
       - MQTT_AUTH_USERNAME=${MQTT_AUTH_USERNAME:-}
       - MQTT_AUTH_PASSWORD_HASH=${MQTT_AUTH_PASSWORD_HASH:-}
       - MQTT_AUTH_USERS=${MQTT_AUTH_USERS:-}
-      - JAVA_OPTS=-Xms4g -Xmx5g -XX:+UseZGC -XX:MaxDirectMemorySize=1g -Dvertx.hazelcast.config=/app/cluster.xml
+      - REDIS_URL=${REDIS_URL:-redis://host.docker.internal:6379}
+      - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS:-host.docker.internal:9092}
+      - DYNAMQ_HAZELCAST_CLUSTER_NAME=${DYNAMQ_HAZELCAST_CLUSTER_NAME:-dynamq-cluster}
+      - DYNAMQ_HAZELCAST_MEMBERS=${DYNAMQ_HAZELCAST_MEMBERS:-dynamq-1,dynamq-2,dynamq-3}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms512m -Xmx1g -XX:+UseZGC -XX:MaxDirectMemorySize=256m -Dvertx.hazelcast.config=/app/cluster.xml}
     # Optional: mount a custom config file with dynamq.auth.simple.users and dynamq.acl.rules
     # volumes:
     #   - ./application.yml:/app/application.yml:ro
-    expose:
-      - "9090"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    networks:
-      - dynamq-network
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
 
   # DynaMQ Broker Node 2
   dynamq-2:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
+    <<: *dynamq-common
     container_name: dynamq-2
     hostname: dynamq-2
     environment:
       - HOSTNAME=dynamq-2
-      - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY must be set}
+      - NODE_NAME=dynamq-2
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?Set ADMIN_API_KEY in deploy/.env or environment}
+      - ADMIN_VIEWER_API_KEY=${ADMIN_VIEWER_API_KEY:-}
+      - ADMIN_CORS_ALLOWED_ORIGINS=${ADMIN_CORS_ALLOWED_ORIGINS:-http://localhost:3000}
       - MQTT_AUTH_PROVIDER=${MQTT_AUTH_PROVIDER:-simple}
       - MQTT_ACL_PROVIDER=${MQTT_ACL_PROVIDER:-simple}
       - MQTT_AUTH_USERNAME=${MQTT_AUTH_USERNAME:-}
       - MQTT_AUTH_PASSWORD_HASH=${MQTT_AUTH_PASSWORD_HASH:-}
       - MQTT_AUTH_USERS=${MQTT_AUTH_USERS:-}
-      - JAVA_OPTS=-Xms4g -Xmx5g -XX:+UseZGC -XX:MaxDirectMemorySize=1g -Dvertx.hazelcast.config=/app/cluster.xml
+      - REDIS_URL=${REDIS_URL:-redis://host.docker.internal:6379}
+      - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS:-host.docker.internal:9092}
+      - DYNAMQ_HAZELCAST_CLUSTER_NAME=${DYNAMQ_HAZELCAST_CLUSTER_NAME:-dynamq-cluster}
+      - DYNAMQ_HAZELCAST_MEMBERS=${DYNAMQ_HAZELCAST_MEMBERS:-dynamq-1,dynamq-2,dynamq-3}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms512m -Xmx1g -XX:+UseZGC -XX:MaxDirectMemorySize=256m -Dvertx.hazelcast.config=/app/cluster.xml}
     # volumes:
     #   - ./application.yml:/app/application.yml:ro
-    expose:
-      - "9090"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    networks:
-      - dynamq-network
     depends_on:
       - dynamq-1
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
 
   # DynaMQ Broker Node 3
   dynamq-3:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
+    <<: *dynamq-common
     container_name: dynamq-3
     hostname: dynamq-3
     environment:
       - HOSTNAME=dynamq-3
-      - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY must be set}
+      - NODE_NAME=dynamq-3
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?Set ADMIN_API_KEY in deploy/.env or environment}
+      - ADMIN_VIEWER_API_KEY=${ADMIN_VIEWER_API_KEY:-}
+      - ADMIN_CORS_ALLOWED_ORIGINS=${ADMIN_CORS_ALLOWED_ORIGINS:-http://localhost:3000}
       - MQTT_AUTH_PROVIDER=${MQTT_AUTH_PROVIDER:-simple}
       - MQTT_ACL_PROVIDER=${MQTT_ACL_PROVIDER:-simple}
       - MQTT_AUTH_USERNAME=${MQTT_AUTH_USERNAME:-}
       - MQTT_AUTH_PASSWORD_HASH=${MQTT_AUTH_PASSWORD_HASH:-}
       - MQTT_AUTH_USERS=${MQTT_AUTH_USERS:-}
-      - JAVA_OPTS=-Xms4g -Xmx5g -XX:+UseZGC -XX:MaxDirectMemorySize=1g -Dvertx.hazelcast.config=/app/cluster.xml
+      - REDIS_URL=${REDIS_URL:-redis://host.docker.internal:6379}
+      - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS:-host.docker.internal:9092}
+      - DYNAMQ_HAZELCAST_CLUSTER_NAME=${DYNAMQ_HAZELCAST_CLUSTER_NAME:-dynamq-cluster}
+      - DYNAMQ_HAZELCAST_MEMBERS=${DYNAMQ_HAZELCAST_MEMBERS:-dynamq-1,dynamq-2,dynamq-3}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms512m -Xmx1g -XX:+UseZGC -XX:MaxDirectMemorySize=256m -Dvertx.hazelcast.config=/app/cluster.xml}
     # volumes:
     #   - ./application.yml:/app/application.yml:ro
-    expose:
-      - "9090"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    networks:
-      - dynamq-network
     depends_on:
       - dynamq-1
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
 
-  # Admin UI (Single instance)
+  # Admin UI (Single instance, non-root)
   admin-ui:
     build:
       context: ../dynamq-admin-ui
       dockerfile: ../deploy/Dockerfile.admin-ui
     container_name: dynamq-admin-ui
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
-      - VITE_API_BASE=http://localhost:8000
+      - VITE_API_BASE=${VITE_API_BASE:-}
     ports:
       - "3000:8080"
     depends_on:
@@ -115,6 +127,9 @@ services:
   nginx:
     image: nginx:alpine
     container_name: dynamq-nginx
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "1880:1883"   # MQTT (external:internal)
       - "8000:8080"   # Admin API (external:internal)
@@ -126,7 +141,6 @@ services:
       - dynamq-3
     networks:
       - dynamq-network
-    restart: unless-stopped
 
 networks:
   dynamq-network:

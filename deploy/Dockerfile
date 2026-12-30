@@ -34,7 +34,10 @@ ENV JAVA_OPTS="-Xms512m -Xmx1g \
     -Dio.netty.recycler.maxCapacityPerThread=0 \
     -Dio.netty.leakDetection.level=disabled"
 
-EXPOSE 1883 8080 9090
+EXPOSE 1883 8883 8083 8080 9090
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD curl -fsS http://localhost:8080/health || exit 1
 
 USER dynamq
 
