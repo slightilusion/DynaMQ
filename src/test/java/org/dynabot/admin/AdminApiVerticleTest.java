@@ -269,6 +269,84 @@ class AdminApiVerticleTest {
                 })));
     }
 
+    @Test
+    void bindsConfiguredDynamqAdminPortIgnoringFlatAdminPortKey(Vertx vertx, VertxTestContext testContext) throws Exception {
+        int customPort = findFreePort();
+        int ignoredFlatPort = findFreePort();
+        JsonObject config = new JsonObject()
+                .put("admin.port", ignoredFlatPort)
+                .put("dynamq", new JsonObject()
+                        .put("redis", new JsonObject().put("enabled", false))
+                        .put("kafka", new JsonObject().put("enabled", false))
+                        .put("admin", new JsonObject()
+                                .put("port", customPort)
+                                .put("auth", new JsonObject()
+                                        .put("enabled", true)
+                                        .put("api-key", API_KEY))));
+
+        AdminApiVerticle verticle = new AdminApiVerticle();
+        vertx.deployVerticle(verticle, new DeploymentOptions().setConfig(config))
+                .compose(id -> {
+                    testContext.verify(() -> assertEquals(customPort, verticle.getActualPort()));
+                    HttpClient client = vertx.createHttpClient();
+                    return client.request(HttpMethod.GET, customPort, "127.0.0.1", "/health")
+                            .compose(req -> req.send())
+                            .compose(resp -> resp.body().map(b -> new ResponseData(resp.statusCode(), b.toString())))
+                            .compose(resp -> {
+                                testContext.verify(() -> {
+                                    assertEquals(200, resp.statusCode);
+                                    assertEquals("UP", new JsonObject(resp.body).getString("status"));
+                                });
+                                return vertx.undeploy(id);
+                            });
+                })
+                .onComplete(testContext.succeedingThenComplete());
+    }
+
+    @Test
+    void failureHandlerProducesValidJsonForSpecialCharactersAndNullMessages(Vertx vertx, VertxTestContext testContext) {
+        AdminApiVerticle verticle = new AdminApiVerticle();
+        JsonObject config = buildConfig(new JsonArray(), 1024L);
+
+        vertx.deployVerticle(verticle, new DeploymentOptions().setConfig(config))
+                .compose(id -> {
+                    io.vertx.ext.web.Router router = verticle.createRouter();
+                    router.get("/api/test/boom").handler(ctx -> ctx.fail(500, new RuntimeException("Bad \"quote\"\nline\\slash")));
+                    router.get("/api/test/nullmsg").handler(ctx -> ctx.fail(500, new RuntimeException((String) null)));
+
+                    return vertx.createHttpServer().requestHandler(router).listen(0, "127.0.0.1")
+                            .compose(server -> {
+                                int port = server.actualPort();
+                                HttpClient client = vertx.createHttpClient();
+                                return client.request(HttpMethod.GET, port, "127.0.0.1", "/api/test/boom")
+                                        .compose(req -> req.send().compose(resp -> resp.body()
+                                                .map(b -> new ResponseData(resp.statusCode(), b.toString()))))
+                                        .compose(resp -> {
+                                            testContext.verify(() -> {
+                                                assertEquals(500, resp.statusCode);
+                                                JsonObject json = new JsonObject(resp.body);
+                                                assertTrue(json.getBoolean("error"));
+                                                assertEquals("Bad \"quote\"\nline\\slash", json.getString("message"));
+                                            });
+                                            return client.request(HttpMethod.GET, port, "127.0.0.1", "/api/test/nullmsg")
+                                                    .compose(req -> req.send().compose(r -> r.body()
+                                                            .map(b -> new ResponseData(r.statusCode(), b.toString()))));
+                                        })
+                                        .compose(resp -> {
+                                            testContext.verify(() -> {
+                                                assertEquals(500, resp.statusCode);
+                                                JsonObject json = new JsonObject(resp.body);
+                                                assertTrue(json.getBoolean("error"));
+                                                assertEquals("Unknown error", json.getString("message"));
+                                            });
+                                            return server.close();
+                                        });
+                            })
+                            .compose(v -> vertx.undeploy(id));
+                })
+                .onComplete(testContext.succeedingThenComplete());
+    }
+
     private Future<ResponseData> sendRequest(HttpMethod method, String path, String apiKey, JsonObject body) {
         return httpClient.request(method, adminPort, "127.0.0.1", path)
                 .compose(req -> {

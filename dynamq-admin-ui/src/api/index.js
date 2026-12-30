@@ -42,6 +42,16 @@ api.interceptors.request.use(config => {
     return config
 })
 
+api.interceptors.response.use(
+    response => response,
+    error => {
+        if (error.response?.status === 401 || error.response?.status === 403) {
+            console.error('API Authentication failed. Check API key.')
+        }
+        return Promise.reject(error)
+    }
+)
+
 export default {
     // Dashboard
     getDashboard() {
@@ -49,8 +59,8 @@ export default {
     },
 
     // Clients
-    getClients() {
-        return api.get('/api/admin/clients')
+    getClients(params = {}) {
+        return api.get('/api/admin/clients', { params })
     },
 
     getClientDetail(clientId) {
@@ -62,8 +72,8 @@ export default {
     },
 
     // Subscriptions
-    getSubscriptions() {
-        return api.get('/api/admin/subscriptions')
+    getSubscriptions(params = {}) {
+        return api.get('/api/admin/subscriptions', { params })
     },
 
     // Cluster
@@ -82,5 +92,44 @@ export default {
 
     deleteAclRule(ruleId) {
         return api.delete(`/api/admin/acl/rules/${ruleId}`)
+    },
+
+    // Data Routes
+    getRoutes() {
+        return api.get('/api/admin/routes')
+    },
+
+    addRoute(route) {
+        return api.post('/api/admin/routes', route)
+    },
+
+    updateRoute(routeId, route) {
+        return api.put(`/api/admin/routes/${routeId}`, route)
+    },
+
+    deleteRoute(routeId) {
+        return api.delete(`/api/admin/routes/${routeId}`)
+    },
+
+    toggleRoute(routeId) {
+        return api.put(`/api/admin/routes/${routeId}/toggle`)
+    },
+
+    // Kafka
+    getKafkaConfig() {
+        return api.get('/api/admin/kafka/config')
+    },
+
+    getKafkaStatus() {
+        return api.get('/api/admin/kafka/status')
+    },
+
+    // Monitoring & Health
+    getRealtimeMetrics() {
+        return api.get('/api/admin/metrics/realtime')
+    },
+
+    getHealthStatus() {
+        return api.get('/api/admin/health')
     }
 }

@@ -2,8 +2,7 @@
 import { ref, onMounted, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Plus, Refresh, Edit, Delete, Share } from '@element-plus/icons-vue'
-import axios from 'axios'
-import { API_BASE } from '../config'
+import api from '../api'
 
 const routes = ref([])
 const loading = ref(false)
@@ -26,7 +25,7 @@ const enabledCount = computed(() => routes.value.filter(r => r.enabled).length)
 const fetchRoutes = async () => {
   loading.value = true
   try {
-    const res = await axios.get(`${API_BASE}/api/admin/routes`)
+    const res = await api.getRoutes()
     routes.value = res.data.routes || []
   } catch (err) {
     ElMessage.error('获取路由列表失败')
@@ -58,10 +57,10 @@ const saveRoute = async () => {
   saving.value = true
   try {
     if (isEdit.value) {
-      await axios.put(`${API_BASE}/api/admin/routes/${routeForm.value.id}`, routeForm.value)
+      await api.updateRoute(routeForm.value.id, routeForm.value)
       ElMessage.success('路由已更新')
     } else {
-      await axios.post(`${API_BASE}/api/admin/routes`, routeForm.value)
+      await api.addRoute(routeForm.value)
       ElMessage.success('路由已添加')
     }
     dialogVisible.value = false
@@ -75,7 +74,7 @@ const saveRoute = async () => {
 
 const toggleRoute = async (route) => {
   try {
-    await axios.put(`${API_BASE}/api/admin/routes/${route.id}/toggle`)
+    await api.toggleRoute(route.id)
     ElMessage.success(route.enabled ? '路由已启用' : '路由已禁用')
   } catch (err) {
     route.enabled = !route.enabled
@@ -85,7 +84,7 @@ const toggleRoute = async (route) => {
 
 const deleteRoute = async (id) => {
   try {
-    await axios.delete(`${API_BASE}/api/admin/routes/${id}`)
+    await api.deleteRoute(id)
     ElMessage.success('路由已删除')
     fetchRoutes()
   } catch (err) {

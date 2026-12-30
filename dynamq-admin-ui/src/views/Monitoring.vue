@@ -149,16 +149,14 @@
 import { ref, onMounted, onUnmounted, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { FirstAidKit, Cpu, Box, TrendCharts, PieChart as PieChartIcon, Link } from '@element-plus/icons-vue'
-import axios from 'axios'
 import VChart from 'vue-echarts'
 import { use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
 import { LineChart, PieChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, LegendComponent } from 'echarts/components'
+import api from '../api'
 
 use([CanvasRenderer, LineChart, PieChart, GridComponent, TooltipComponent, LegendComponent])
-
-import { API_BASE } from '../config'
 
 const metrics = ref({})
 const health = ref({ components: {} })
@@ -187,7 +185,7 @@ const formatHeartbeat = (timestamp) => {
 
 const fetchMetrics = async () => {
   try {
-    const res = await axios.get(`${API_BASE}/api/admin/metrics/realtime`)
+    const res = await api.getRealtimeMetrics()
     metrics.value = res.data
     const time = new Date().toLocaleTimeString()
     connectionHistory.value.push({ time, value: res.data.connections?.active || 0 })
@@ -200,7 +198,7 @@ const fetchMetrics = async () => {
 const fetchHealth = async () => {
   loadingHealth.value = true
   try {
-    const res = await axios.get(`${API_BASE}/api/admin/health`)
+    const res = await api.getHealthStatus()
     health.value = res.data
   } catch (err) {
     ElMessage.error('获取健康状态失败')
@@ -212,7 +210,7 @@ const fetchHealth = async () => {
 const fetchClusterNodes = async () => {
   loadingNodes.value = true
   try {
-    const res = await axios.get(`${API_BASE}/api/admin/cluster/nodes`)
+    const res = await api.getClusterNodes()
     clusterNodes.value = res.data.nodes || []
   } catch (err) {
     console.error('Failed to fetch cluster nodes:', err)

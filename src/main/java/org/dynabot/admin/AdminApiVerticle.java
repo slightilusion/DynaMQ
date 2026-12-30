@@ -5,6 +5,7 @@ import io.vertx.core.Promise;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.HttpServerOptions;
+import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.handler.BodyHandler;
 import io.vertx.ext.web.handler.CorsHandler;
@@ -43,7 +44,7 @@ public class AdminApiVerticle extends AbstractVerticle {
         if (healthProbeService == null) {
             healthProbeService = HealthProbeService.getShared(vertx, appConfig);
         }
-        int port = config().getInteger("admin.port", appConfig.getAdminPort());
+        int port = appConfig.getAdminPort();
 
         // Create admin controller
         adminController = new AdminController(vertx, appConfig, healthProbeService);
@@ -137,7 +138,7 @@ public class AdminApiVerticle extends AbstractVerticle {
                 statusCode = 500;
             }
 
-            String message = (failure != null && failure.getMessage() != null)
+            String message = (failure != null && failure.getMessage() != null && !failure.getMessage().isBlank())
                     ? failure.getMessage()
                     : (statusCode == 413 ? "Request entity too large" : "Unknown error");
             log.error("API error: {} - {}", statusCode, message, failure);
@@ -145,7 +146,10 @@ public class AdminApiVerticle extends AbstractVerticle {
             ctx.response()
                     .setStatusCode(statusCode)
                     .putHeader("Content-Type", "application/json")
-                    .end("{\"error\":true,\"message\":\"" + message.replace("\"", "'") + "\"}");
+                    .end(new JsonObject()
+                            .put("error", true)
+                            .put("message", message)
+                            .encode());
         });
 
         // Admin API routes

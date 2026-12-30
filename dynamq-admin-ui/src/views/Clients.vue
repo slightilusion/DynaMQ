@@ -12,6 +12,14 @@ const detailLoading = ref(false)
 const selectedClient = ref(null)
 const statusFilter = ref('all')
 
+// Cursor-based pagination state
+const pageSize = ref(50)
+const currentCursor = ref('0')
+const nextCursor = ref('0')
+const hasMore = ref(false)
+const cursorHistory = ref([])
+const currentPage = computed(() => cursorHistory.value.length + 1)
+
 const formatTime = (time) => {
   if (!time) return '-'
   try {
@@ -23,16 +31,50 @@ const formatTime = (time) => {
   }
 }
 
-const fetchClients = async () => {
+const fetchClients = async (cursor = currentCursor.value) => {
   try {
     loading.value = true
-    const { data } = await api.getClients()
+    const params = { cursor, limit: pageSize.value }
+    if (statusFilter.value === 'online') {
+      params.onlineOnly = true
+    }
+    const { data } = await api.getClients(params)
     clients.value = data.clients || []
+    currentCursor.value = cursor
+    nextCursor.value = data.nextCursor ?? data.cursor ?? '0'
+    hasMore.value = Boolean(data.hasMore) && nextCursor.value !== '0'
   } catch (error) {
     ElMessage.error('加载失败')
   } finally {
     loading.value = false
   }
+}
+
+const goToFirstPage = () => {
+  cursorHistory.value = []
+  fetchClients('0')
+}
+
+const goToPrevPage = () => {
+  if (cursorHistory.value.length === 0) return
+  const prevCursor = cursorHistory.value.pop()
+  fetchClients(prevCursor)
+}
+
+const goToNextPage = () => {
+  if (!hasMore.value) return
+  cursorHistory.value.push(currentCursor.value)
+  fetchClients(nextCursor.value)
+}
+
+const onPageSizeChange = () => {
+  goToFirstPage()
+}
+
+const setStatusFilter = (filter) => {
+  if (statusFilter.value === filter) return
+  statusFilter.value = filter
+  goToFirstPage()
 }
 
 const showClientDetail = async (clientId) => {
@@ -85,20 +127,20 @@ onMounted(fetchClients)
         <h1 class="page-title">客户端</h1>
         <p class="page-subtitle">管理 MQTT 客户端连接</p>
       </div>
-      <button @click="fetchClients" class="icon-btn" :disabled="loading">
+      <button @click="fetchClients()" class="icon-btn" :disabled="loading">
         <el-icon :class="{ spin: loading }" :size="18"><Refresh /></el-icon>
       </button>
     </header>
 
     <!-- Filter Pills -->
     <div class="filter-bar">
-      <button :class="['filter-pill', { active: statusFilter === 'all' }]" @click="statusFilter = 'all'">
+      <button :class="['filter-pill', { active: statusFilter === 'all' }]" @click="setStatusFilter('all')">
         全部 <span class="count">{{ clients.length }}</span>
       </button>
-      <button :class="['filter-pill', { active: statusFilter === 'online' }]" @click="statusFilter = 'online'">
+      <button :class="['filter-pill', { active: statusFilter === 'online' }]" @click="setStatusFilter('online')">
         <span class="dot online"></span>在线 <span class="count">{{ onlineCount }}</span>
       </button>
-      <button :class="['filter-pill', { active: statusFilter === 'offline' }]" @click="statusFilter = 'offline'">
+      <button :class="['filter-pill', { active: statusFilter === 'offline' }]" @click="setStatusFilter('offline')">
         <span class="dot offline"></span>离线 <span class="count">{{ offlineCount }}</span>
       </button>
       
@@ -142,6 +184,30 @@ onMounted(fetchClients)
       </div>
       <div v-else-if="filteredClients.length === 0" class="empty">
         暂无客户端
+      </div>
+    </div>
+
+    <!-- Cursor Pagination Controls -->
+    <div class="pagination-bar">
+      <div class="pagination-info">
+        <span>第 {{ currentPage }} 页</span>
+        <span class="muted">· 当前页 {{ filteredClients.length }} 条</span>
+        <select v-model.number="pageSize" @change="onPageSizeChange" class="page-size-select" :disabled="loading">
+          <option :value="20">20 / 页</option>
+          <option :value="50">50 / 页</option>
+          <option :value="100">100 / 页</option>
+        </select>
+      </div>
+      <div class="pagination-actions">
+        <button @click="goToFirstPage" class="pill-btn secondary small" :disabled="loading || currentPage === 1">
+          首页
+        </button>
+        <button @click="goToPrevPage" class="pill-btn secondary small" :disabled="loading || cursorHistory.length === 0">
+          上一页
+        </button>
+        <button @click="goToNextPage" class="pill-btn secondary small" :disabled="loading || !hasMore">
+          下一页
+        </button>
       </div>
     </div>
 
@@ -451,5 +517,40 @@ onMounted(fetchClients)
   font-size: 11px;
   font-weight: 600;
   color: var(--warning);
+}
+
+.pagination-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 16px;
+  padding: 12px 16px;
+  background: var(--bg-page);
+  border-radius: var(--radius-xl);
+}
+
+.pagination-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.page-size-select {
+  padding: 6px 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  color: var(--text-primary);
+  outline: none;
+  cursor: pointer;
+}
+
+.pagination-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 </style>
