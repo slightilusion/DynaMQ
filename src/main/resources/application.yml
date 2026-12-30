@@ -54,7 +54,9 @@ dynamq:
     bootstrap-servers: yelc.eu.org:9092
     topic-prefix: dynamq.
     producer:
-      acks: "0"
+      acks: "all"
+      enable-idempotence: true
+      max-in-flight-requests: 5
       retries: 3
       batch-size: 32768
       linger-ms: 10

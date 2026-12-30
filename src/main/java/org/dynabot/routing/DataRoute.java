@@ -25,7 +25,7 @@ public class DataRoute {
     private String description;
 
     // Compiled regex pattern (transient, not serialized)
-    private transient Pattern compiledPattern;
+    private volatile transient Pattern compiledPattern;
 
     public enum TransformType {
         RAW, // Forward raw payload
@@ -40,19 +40,48 @@ public class DataRoute {
     }
 
     /**
-     * Compile the MQTT topic pattern to a regex pattern
+     * Compile the MQTT topic pattern to a regex pattern safely.
+     * Splits on '/' and quotes every literal segment with Pattern.quote()
+     * before translating standalone MQTT '+' and trailing '#' wildcards,
+     * preventing PatternSyntaxException and ReDoS from regex metacharacters.
      */
     public Pattern getCompiledPattern() {
-        if (compiledPattern == null && mqttTopicPattern != null) {
-            // Convert MQTT wildcards to regex:
-            // + matches any single level
-            // # matches any number of levels (only at end)
-            String regex = mqttTopicPattern
-                    .replace("+", "[^/]+")
-                    .replace("#", ".*");
-            compiledPattern = Pattern.compile("^" + regex + "$");
+        Pattern local = compiledPattern;
+        if (local == null && mqttTopicPattern != null) {
+            String[] segments = mqttTopicPattern.split("/", -1);
+            StringBuilder regex = new StringBuilder("^");
+
+            for (int i = 0; i < segments.length; i++) {
+                String segment = segments[i];
+                boolean isLast = (i == segments.length - 1);
+
+                if (isLast && "#".equals(segment)) {
+                    if (i == 0) {
+                        regex.append(".*");
+                    } else if (i == 1 && segments[0].isEmpty()) {
+                        // Leading slash pattern "/#" matches "/" and anything under "/"
+                        regex.append("/.*");
+                    } else {
+                        // MQTT multi-level wildcard matches parent level and any sub-levels
+                        regex.append("(?:/.*)?");
+                    }
+                } else {
+                    if (i > 0) {
+                        regex.append('/');
+                    }
+                    if ("+".equals(segment)) {
+                        regex.append("[^/]*");
+                    } else {
+                        regex.append(Pattern.quote(segment));
+                    }
+                }
+            }
+
+            regex.append('$');
+            local = Pattern.compile(regex.toString());
+            compiledPattern = local;
         }
-        return compiledPattern;
+        return local;
     }
 
     /**

@@ -2,11 +2,10 @@ package org.dynabot.cluster;
 
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.redis.client.Redis;
 import io.vertx.redis.client.RedisAPI;
-import io.vertx.redis.client.RedisOptions;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
+import org.dynabot.session.ResilientRedisClient;
 import org.dynabot.session.SessionManager;
 
 import java.time.Instant;
@@ -23,12 +22,14 @@ import java.util.concurrent.ConcurrentHashMap;
 public class NodeHealthMonitor {
 
     private static final String NODE_HEARTBEAT_KEY_PREFIX = "dynamq:node:";
+    private static final String NODE_METRICS_KEY_PREFIX = "dynamq:node:metrics:";
     private static final String ACTIVE_NODES_KEY = "dynamq:nodes:active";
     private static final long HEARTBEAT_INTERVAL_MS = 5000; // 5 seconds
     private static final long NODE_TIMEOUT_SECONDS = 15; // 15 seconds
 
     private final Vertx vertx;
-    private final RedisAPI redis;
+    private final ResilientRedisClient redisClient;
+    private final RedisAPI directRedis;
     private final AppConfig config; // TODO: Use for client takeover configuration
     private final SessionManager sessionManager; // TODO: Use for client takeover on node failure
     private final String nodeId;
@@ -47,16 +48,26 @@ public class NodeHealthMonitor {
         this.config = config;
         this.sessionManager = sessionManager;
         this.nodeId = config.getNodeName();
+        this.redisClient = ResilientRedisClient.getShared(vertx, config);
+        this.directRedis = null;
 
-        // Create Redis client
-        RedisOptions options = new RedisOptions()
-                .setConnectionString(config.getRedisConnectionString())
-                .setMaxPoolSize(config.getRedisMaxPoolSize());
+        log.info("NodeHealthMonitor initialized for node: {} with shared client", nodeId);
+    }
 
-        Redis client = Redis.createClient(vertx, options);
-        this.redis = RedisAPI.api(client);
+    /**
+     * Constructor for testing with an injected RedisAPI.
+     */
+    public NodeHealthMonitor(Vertx vertx, AppConfig config, SessionManager sessionManager, RedisAPI directRedis) {
+        this.vertx = vertx;
+        this.config = config;
+        this.sessionManager = sessionManager;
+        this.nodeId = config.getNodeName();
+        this.redisClient = null;
+        this.directRedis = directRedis;
+    }
 
-        log.info("NodeHealthMonitor initialized for node: {}", nodeId);
+    private RedisAPI redis() {
+        return directRedis != null ? directRedis : (redisClient != null ? redisClient.api() : null);
     }
 
     /**
@@ -76,9 +87,9 @@ public class NodeHealthMonitor {
     }
 
     /**
-     * Stop the health monitor
+     * Stop the health monitor and await Redis node unregistration.
      */
-    public void stop() {
+    public Future<Void> stop() {
         if (heartbeatTimerId != null) {
             vertx.cancelTimer(heartbeatTimerId);
             heartbeatTimerId = null;
@@ -88,22 +99,25 @@ public class NodeHealthMonitor {
             checkTimerId = null;
         }
 
-        // Unregister this node
-        unregisterNode();
-
-        log.info("Node health monitor stopped for node: {}", nodeId);
+        // Unregister this node and return Future so shutdown can await completion
+        return unregisterNode()
+                .onComplete(ar -> log.info("Node health monitor stopped for node: {}", nodeId));
     }
 
     /**
      * Register this node in Redis
      */
     private void registerNode() {
+        RedisAPI api = redis();
+        if (api == null) {
+            return;
+        }
         String nodeKey = NODE_HEARTBEAT_KEY_PREFIX + nodeId;
         long timestamp = Instant.now().toEpochMilli();
 
         // Set node heartbeat with TTL
-        redis.setex(nodeKey, String.valueOf(NODE_TIMEOUT_SECONDS), String.valueOf(timestamp))
-                .compose(v -> redis.sadd(List.of(ACTIVE_NODES_KEY, nodeId)))
+        api.setex(nodeKey, String.valueOf(NODE_TIMEOUT_SECONDS), String.valueOf(timestamp))
+                .compose(v -> api.sadd(List.of(ACTIVE_NODES_KEY, nodeId)))
                 .onSuccess(v -> log.debug("Node registered: {}", nodeId))
                 .onFailure(err -> log.error("Failed to register node", err));
     }
@@ -111,19 +125,29 @@ public class NodeHealthMonitor {
     /**
      * Unregister this node from Redis
      */
-    private void unregisterNode() {
+    private Future<Void> unregisterNode() {
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.succeededFuture();
+        }
         String nodeKey = NODE_HEARTBEAT_KEY_PREFIX + nodeId;
+        String metricsKey = NODE_METRICS_KEY_PREFIX + nodeId;
 
-        redis.del(List.of(nodeKey))
-                .compose(v -> redis.srem(List.of(ACTIVE_NODES_KEY, nodeId)))
+        return api.del(List.of(nodeKey, metricsKey))
+                .compose(v -> api.srem(List.of(ACTIVE_NODES_KEY, nodeId)))
                 .onSuccess(v -> log.debug("Node unregistered: {}", nodeId))
-                .onFailure(err -> log.error("Failed to unregister node", err));
+                .onFailure(err -> log.error("Failed to unregister node", err))
+                .mapEmpty();
     }
 
     /**
      * Publish heartbeat to Redis along with memory metrics
      */
     private void publishHeartbeat() {
+        RedisAPI api = redis();
+        if (api == null) {
+            return;
+        }
         String nodeKey = NODE_HEARTBEAT_KEY_PREFIX + nodeId;
         long timestamp = Instant.now().toEpochMilli();
 
@@ -136,12 +160,12 @@ public class NodeHealthMonitor {
         int usedPercent = (int) (usedMemory * 100 / maxMemory);
 
         // Store heartbeat timestamp
-        redis.setex(nodeKey, String.valueOf(NODE_TIMEOUT_SECONDS), String.valueOf(timestamp))
+        api.setex(nodeKey, String.valueOf(NODE_TIMEOUT_SECONDS), String.valueOf(timestamp))
                 .onSuccess(v -> log.trace("Heartbeat published for node: {}", nodeId))
                 .onFailure(err -> log.error("Failed to publish heartbeat", err));
 
         // Store node metrics in Redis Hash
-        String metricsKey = "dynamq:node:metrics:" + nodeId;
+        String metricsKey = NODE_METRICS_KEY_PREFIX + nodeId;
         io.vertx.core.json.JsonObject metrics = new io.vertx.core.json.JsonObject()
                 .put("used", usedMemory)
                 .put("total", totalMemory)
@@ -150,7 +174,7 @@ public class NodeHealthMonitor {
                 .put("usedPercent", usedPercent)
                 .put("timestamp", timestamp);
 
-        redis.setex(metricsKey, String.valueOf(NODE_TIMEOUT_SECONDS), metrics.encode())
+        api.setex(metricsKey, String.valueOf(NODE_TIMEOUT_SECONDS), metrics.encode())
                 .onFailure(err -> log.error("Failed to store node metrics", err));
     }
 
@@ -158,8 +182,12 @@ public class NodeHealthMonitor {
      * Check all known nodes for failures
      */
     private void checkNodes() {
+        RedisAPI api = redis();
+        if (api == null) {
+            return;
+        }
         // Get all registered nodes
-        redis.smembers(ACTIVE_NODES_KEY)
+        api.smembers(ACTIVE_NODES_KEY)
                 .onSuccess(response -> {
                     Set<String> registeredNodes = new HashSet<>();
                     if (response != null) {
@@ -184,9 +212,13 @@ public class NodeHealthMonitor {
      * Check health of a specific node
      */
     private void checkNodeHealth(String targetNodeId) {
+        RedisAPI api = redis();
+        if (api == null) {
+            return;
+        }
         String nodeKey = NODE_HEARTBEAT_KEY_PREFIX + targetNodeId;
 
-        redis.get(nodeKey)
+        api.get(nodeKey)
                 .onSuccess(response -> {
                     if (response == null) {
                         // Node heartbeat expired, node is considered dead
@@ -218,9 +250,12 @@ public class NodeHealthMonitor {
         knownNodes.remove(failedNodeId);
 
         // Remove from active nodes set
-        redis.srem(List.of(ACTIVE_NODES_KEY, failedNodeId))
-                .onSuccess(v -> log.debug("Removed failed node from active set: {}", failedNodeId))
-                .onFailure(err -> log.error("Failed to remove node from active set", err));
+        RedisAPI api = redis();
+        if (api != null) {
+            api.srem(List.of(ACTIVE_NODES_KEY, failedNodeId))
+                    .onSuccess(v -> log.debug("Removed failed node from active set: {}", failedNodeId))
+                    .onFailure(err -> log.error("Failed to remove node from active set", err));
+        }
 
         // Notify listeners
         notifyNodeLeft(failedNodeId);
@@ -234,7 +269,11 @@ public class NodeHealthMonitor {
      * Get list of active nodes
      */
     public Future<Set<String>> getActiveNodes() {
-        return redis.smembers(ACTIVE_NODES_KEY)
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+        return api.smembers(ACTIVE_NODES_KEY)
                 .map(response -> {
                     Set<String> nodes = new HashSet<>();
                     if (response != null) {
@@ -250,8 +289,12 @@ public class NodeHealthMonitor {
      * Check if a specific node is alive
      */
     public Future<Boolean> isNodeAlive(String targetNodeId) {
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
         String nodeKey = NODE_HEARTBEAT_KEY_PREFIX + targetNodeId;
-        return redis.exists(List.of(nodeKey))
+        return api.exists(List.of(nodeKey))
                 .map(response -> response != null && response.toInteger() > 0);
     }
 

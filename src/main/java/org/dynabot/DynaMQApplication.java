@@ -1,5 +1,6 @@
 package org.dynabot;
 
+import com.hazelcast.config.Config;
 import io.micrometer.prometheus.PrometheusConfig;
 import io.micrometer.prometheus.PrometheusMeterRegistry;
 import io.vertx.config.ConfigRetriever;
@@ -9,13 +10,22 @@ import io.vertx.core.*;
 import io.vertx.core.json.JsonObject;
 import io.vertx.micrometer.MicrometerMetricsOptions;
 import io.vertx.micrometer.VertxPrometheusOptions;
+import io.vertx.spi.cluster.hazelcast.HazelcastClusterManager;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.admin.AdminApiVerticle;
+import org.dynabot.cluster.ClusterConfigLoader;
 import org.dynabot.cluster.NodeHealthMonitor;
 import org.dynabot.config.AppConfig;
+import org.dynabot.kafka.KafkaCommandConsumer;
 import org.dynabot.metrics.MetricsVerticle;
 import org.dynabot.mqtt.MqttBrokerVerticle;
+import org.dynabot.session.RedisSessionManager;
+import org.dynabot.session.ResilientRedisClient;
 import org.dynabot.session.SessionManager;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 /**
  * DynaMQ Application Entry Point.
@@ -27,6 +37,11 @@ public class DynaMQApplication {
     private static Vertx vertx;
     private static AppConfig appConfig;
     private static NodeHealthMonitor nodeHealthMonitor;
+    private static KafkaCommandConsumer kafkaCommandConsumer;
+    private static SessionManager nodeSessionManager;
+    private static String metricsDeploymentId;
+    private static String mqttDeploymentId;
+    private static String adminDeploymentId;
 
     public static void main(String[] args) {
         log.info("Starting DynaMQ MQTT Broker...");
@@ -56,18 +71,11 @@ public class DynaMQApplication {
                 log.info("Shutdown hook triggered - initiating graceful shutdown...");
 
                 try {
-                    // Give time for pending operations to complete
                     long shutdownTimeout = 10000; // 10 seconds
-
-                    // Stop NodeHealthMonitor first
-                    if (nodeHealthMonitor != null) {
-                        nodeHealthMonitor.stop();
-                    }
-
-                    vertx.close()
+                    shutdownAsync()
                             .toCompletionStage()
                             .toCompletableFuture()
-                            .get(shutdownTimeout, java.util.concurrent.TimeUnit.MILLISECONDS);
+                            .get(shutdownTimeout, TimeUnit.MILLISECONDS);
 
                     log.info("Graceful shutdown completed successfully");
                 } catch (Exception e) {
@@ -77,6 +85,86 @@ public class DynaMQApplication {
         }, "DynaMQ-Shutdown-Hook"));
 
         log.info("Shutdown hook registered for graceful shutdown");
+    }
+
+    /**
+     * Perform ordered asynchronous graceful shutdown:
+     * 1. Stop node-level KafkaCommandConsumer
+     * 2. Stop NodeHealthMonitor and await Redis unregistration
+     * 3. Undeploy verticles (closes HTTP/MQTT/SSL/WS listeners and Kafka producers)
+     * 4. Close shared ResilientRedisClient
+     * 5. Close Vert.x instance
+     */
+    public static Future<Void> shutdownAsync() {
+        List<String> deploymentIds = new ArrayList<>();
+        if (adminDeploymentId != null) {
+            deploymentIds.add(adminDeploymentId);
+        }
+        if (mqttDeploymentId != null) {
+            deploymentIds.add(mqttDeploymentId);
+        }
+        if (metricsDeploymentId != null) {
+            deploymentIds.add(metricsDeploymentId);
+        }
+        return shutdownAsync(vertx, kafkaCommandConsumer, nodeHealthMonitor, nodeSessionManager, deploymentIds);
+    }
+
+    /**
+     * Ordered shutdown helper (package-private/public for testing).
+     */
+    static Future<Void> shutdownAsync(Vertx targetVertx,
+            KafkaCommandConsumer commandConsumer,
+            NodeHealthMonitor healthMonitor,
+            SessionManager sessionManager,
+            List<String> deploymentIds) {
+        if (targetVertx == null) {
+            return Future.succeededFuture();
+        }
+
+        // Step 1: Stop KafkaCommandConsumer
+        Future<Void> step1 = commandConsumer != null
+                ? commandConsumer.stop().recover(err -> {
+                    log.warn("Error stopping KafkaCommandConsumer: {}", err.getMessage());
+                    return Future.succeededFuture();
+                })
+                : Future.succeededFuture();
+
+        // Step 2: Stop NodeHealthMonitor (await Redis unregistration before closing Redis/Vert.x)
+        Future<Void> step2 = step1.compose(v -> healthMonitor != null
+                ? healthMonitor.stop().recover(err -> {
+                    log.warn("Error stopping NodeHealthMonitor: {}", err.getMessage());
+                    return Future.succeededFuture();
+                })
+                : Future.succeededFuture());
+
+        // Step 3: Stop node-level SessionManager pub/sub if applicable, then undeploy verticles
+        Future<Void> step3 = step2.compose(v -> {
+            if (sessionManager instanceof RedisSessionManager) {
+                ((RedisSessionManager) sessionManager).stop();
+            }
+            if (deploymentIds == null || deploymentIds.isEmpty()) {
+                return Future.succeededFuture();
+            }
+            Future<Void> chain = Future.succeededFuture();
+            for (String deploymentId : deploymentIds) {
+                if (deploymentId != null) {
+                    chain = chain.compose(ignored -> targetVertx.undeploy(deploymentId).recover(err -> {
+                        log.warn("Error undeploying verticle {}: {}", deploymentId, err.getMessage());
+                        return Future.succeededFuture();
+                    }));
+                }
+            }
+            return chain;
+        });
+
+        // Step 4: Close shared Redis client
+        Future<Void> step4 = step3.compose(v -> {
+            ResilientRedisClient.closeShared(targetVertx);
+            return Future.succeededFuture();
+        });
+
+        // Step 5: Close Vert.x
+        return step4.compose(v -> targetVertx.close());
     }
 
     private static Future<JsonObject> loadConfiguration(Vertx vertx) {
@@ -115,7 +203,12 @@ public class DynaMQApplication {
 
     private static void startClusteredVertx(VertxOptions options) {
         log.info("Starting in clustered mode...");
-        Vertx.clusteredVertx(options)
+        Config hazelcastConfig = ClusterConfigLoader.loadConfig();
+        HazelcastClusterManager clusterManager = new HazelcastClusterManager(hazelcastConfig);
+        Vertx.builder()
+                .with(options)
+                .withClusterManager(clusterManager)
+                .buildClustered()
                 .onSuccess(v -> {
                     vertx = v;
                     log.info("Clustered Vertx started successfully");
@@ -130,21 +223,35 @@ public class DynaMQApplication {
     private static void deployVerticles() {
         // Deploy Metrics Verticle first if enabled
         Future<String> metricsFuture = appConfig.isMetricsEnabled()
-                ? deployMetricsVerticle()
+                ? deployMetricsVerticle().onSuccess(id -> metricsDeploymentId = id)
                 : Future.succeededFuture();
 
         // Chain deployments: Metrics -> MQTT Broker -> Admin API
         metricsFuture
-                .compose(v -> deployMqttBrokerVerticles())
-                .compose(v -> deployAdminApiVerticle())
+                .compose(v -> deployMqttBrokerVerticles().onSuccess(id -> mqttDeploymentId = id))
+                .compose(v -> deployAdminApiVerticle().onSuccess(id -> adminDeploymentId = id))
                 .onSuccess(v -> {
+                    boolean needNodeSessionManager = (appConfig.isClusterEnabled() && appConfig.isRedisEnabled())
+                            || appConfig.isKafkaEnabled();
+                    if (needNodeSessionManager) {
+                        nodeSessionManager = SessionManager.create(vertx, appConfig);
+                    }
+
                     // Start NodeHealthMonitor for cluster node registration
                     if (appConfig.isClusterEnabled() && appConfig.isRedisEnabled()) {
-                        SessionManager sessionManager = SessionManager.create(vertx, appConfig);
-                        nodeHealthMonitor = new NodeHealthMonitor(vertx, appConfig, sessionManager);
+                        nodeHealthMonitor = new NodeHealthMonitor(vertx, appConfig, nodeSessionManager);
                         nodeHealthMonitor.start();
                         log.info("NodeHealthMonitor started for cluster node registration");
                     }
+
+                    // Start single node-level KafkaCommandConsumer when Kafka is enabled
+                    if (appConfig.isKafkaEnabled()) {
+                        kafkaCommandConsumer = new KafkaCommandConsumer(vertx, appConfig, nodeSessionManager);
+                        kafkaCommandConsumer.start()
+                                .onSuccess(ignored -> log.info("KafkaCommandConsumer started (single instance per node)"))
+                                .onFailure(err -> log.error("Failed to start KafkaCommandConsumer: {}", err.getMessage()));
+                    }
+
                     logStartupComplete();
                 })
                 .onFailure(DynaMQApplication::handleDeploymentFailure);

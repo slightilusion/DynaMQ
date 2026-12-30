@@ -14,6 +14,7 @@ import org.dynabot.session.SessionManager;
 
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 
@@ -33,11 +34,24 @@ public class KafkaCommandConsumer {
     private final KafkaConsumer<String, String> consumer;
 
     public KafkaCommandConsumer(Vertx vertx, AppConfig config, SessionManager sessionManager) {
+        this(vertx, config, sessionManager, createConsumer(vertx, config));
+    }
+
+    /**
+     * Package-private constructor for unit/integration testing with an injected KafkaConsumer.
+     */
+    KafkaCommandConsumer(Vertx vertx, AppConfig config, SessionManager sessionManager,
+            KafkaConsumer<String, String> consumer) {
         this.vertx = vertx;
         this.config = config;
         this.sessionManager = sessionManager;
+        this.consumer = consumer;
 
-        // Create Kafka consumer configuration
+        log.info("Kafka command consumer initialized: bootstrap={}, groupId={}",
+                config.getKafkaBootstrapServers(), config.getKafkaConsumerGroupId());
+    }
+
+    private static KafkaConsumer<String, String> createConsumer(Vertx vertx, AppConfig config) {
         Map<String, String> consumerConfig = new HashMap<>();
         consumerConfig.put("bootstrap.servers", config.getKafkaBootstrapServers());
         consumerConfig.put("key.deserializer", "org.apache.kafka.common.serialization.StringDeserializer");
@@ -46,10 +60,7 @@ public class KafkaCommandConsumer {
         consumerConfig.put("auto.offset.reset", config.getKafkaConsumerAutoOffsetReset());
         consumerConfig.put("enable.auto.commit", String.valueOf(config.isKafkaConsumerEnableAutoCommit()));
 
-        this.consumer = KafkaConsumer.create(vertx, consumerConfig);
-
-        log.info("Kafka command consumer initialized: bootstrap={}, groupId={}",
-                config.getKafkaBootstrapServers(), config.getKafkaConsumerGroupId());
+        return KafkaConsumer.create(vertx, consumerConfig);
     }
 
     /**
@@ -64,10 +75,15 @@ public class KafkaCommandConsumer {
             log.error("Kafka consumer error: {}", err.getMessage());
         });
 
-        // Subscribe to command topics
-        return consumer.subscribe(Set.of(COMMAND_TOPIC, config.getKafkaTopicPrefix() + "commands"))
-                .onSuccess(v -> log.info("Subscribed to Kafka topics: {}, {}commands",
-                        COMMAND_TOPIC, config.getKafkaTopicPrefix()))
+        // Subscribe to command topics (deduplicated via HashSet)
+        Set<String> topics = new HashSet<>();
+        topics.add(COMMAND_TOPIC);
+        if (config.getKafkaTopicPrefix() != null && !config.getKafkaTopicPrefix().isEmpty()) {
+            topics.add(config.getKafkaTopicPrefix() + "commands");
+        }
+
+        return consumer.subscribe(topics)
+                .onSuccess(v -> log.info("Subscribed to Kafka command topics: {}", topics))
                 .onFailure(err -> log.error("Failed to subscribe to Kafka topics: {}", err.getMessage()));
     }
 
@@ -82,7 +98,7 @@ public class KafkaCommandConsumer {
     /**
      * Handle incoming Kafka message
      */
-    private void handleMessage(KafkaConsumerRecord<String, String> record) {
+    void handleMessage(KafkaConsumerRecord<String, String> record) {
         log.debug("Received Kafka message: topic={}, partition={}, offset={}, key={}",
                 record.topic(), record.partition(), record.offset(), record.key());
 
@@ -162,11 +178,12 @@ public class KafkaCommandConsumer {
                             log.info("Delivered command to {}: topic={}, qos={}, size={}",
                                     clientId, topic, qos, payload.length());
                         } else {
-                            log.warn("Client {} is not connected locally, routing via Event Bus", clientId);
+                            log.debug("Client {} endpoint not on consumer instance, routing via Event Bus", clientId);
                             routeViaEventBus(clientId, topic, payload, qos);
                         }
                     } else {
-                        log.warn("Session not found for client: {}", clientId);
+                        log.debug("Session not found in consumer SessionManager for {}, routing via Event Bus", clientId);
+                        routeViaEventBus(clientId, topic, payload, qos);
                     }
                 })
                 .onFailure(err -> {
@@ -175,21 +192,21 @@ public class KafkaCommandConsumer {
     }
 
     /**
-     * Route message via Vert.x Event Bus for clustered delivery
+     * Route message via Vert.x Event Bus for local or clustered delivery
      */
     private void routeViaEventBus(String clientId, String topic, Buffer payload, int qos) {
         sessionManager.getClientNode(clientId)
                 .onSuccess(optNode -> {
-                    if (optNode.isPresent()) {
-                        String nodeId = optNode.get();
+                    String targetNode = optNode.orElse(!config.isRedisEnabled() ? config.getNodeName() : null);
+                    if (targetNode != null) {
                         JsonObject message = new JsonObject()
                                 .put("clientId", clientId)
                                 .put("topic", topic)
                                 .put("payload", payload.getBytes())
                                 .put("qos", qos);
 
-                        vertx.eventBus().publish("mqtt.deliver." + nodeId, message);
-                        log.debug("Routed command via Event Bus to node: {}", nodeId);
+                        vertx.eventBus().publish("mqtt.deliver." + targetNode, message);
+                        log.debug("Routed command via Event Bus to node: {}", targetNode);
                     } else {
                         log.warn("Client {} is not connected to any node", clientId);
                     }

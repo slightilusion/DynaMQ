@@ -4,11 +4,11 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.redis.client.Redis;
 import io.vertx.redis.client.RedisAPI;
-import io.vertx.redis.client.RedisOptions;
+import io.vertx.redis.client.RedisConnection;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
+import org.dynabot.session.ResilientRedisClient;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -25,9 +25,10 @@ public class RedisSubscriptionManager {
     private static final String SUBSCRIPTION_CHANNEL = "dynamq:subscriptions:channel";
 
     private final Vertx vertx;
-    private final RedisAPI redis;
+    private final ResilientRedisClient redisClient;
     private final ObjectMapper objectMapper;
     private final AppConfig config;
+    private volatile RedisConnection pubSubConnection;
 
     // Local subscription tree for fast matching
     private final SubscriptionTree subscriptionTree;
@@ -41,28 +42,21 @@ public class RedisSubscriptionManager {
         this.objectMapper = new ObjectMapper();
         this.subscriptionTree = new SubscriptionTree();
 
-        // Create Redis client
-        RedisOptions options = new RedisOptions()
-                .setConnectionString(config.getRedisConnectionString())
-                .setMaxPoolSize(config.getRedisMaxPoolSize());
-
-        Redis client = Redis.createClient(vertx, options);
-        this.redis = RedisAPI.api(client);
+        this.redisClient = ResilientRedisClient.getShared(vertx, config);
 
         // Subscribe to subscription updates from other nodes
         subscribeToUpdates();
 
-        log.info("RedisSubscriptionManager initialized");
+        log.info("RedisSubscriptionManager initialized with shared client");
     }
 
     /**
      * Subscribe to subscription updates via Redis PubSub
      */
     private void subscribeToUpdates() {
-        Redis.createClient(vertx, new RedisOptions()
-                .setConnectionString(config.getRedisConnectionString()))
-                .connect()
+        redisClient.createPubSubConnection()
                 .onSuccess(conn -> {
+                    this.pubSubConnection = conn;
                     conn.handler(message -> {
                         if (message.size() >= 3) {
                             String type = message.get(0).toString();
@@ -174,6 +168,10 @@ public class RedisSubscriptionManager {
         }
 
         // Remove from Redis
+        RedisAPI redis = redisClient.api();
+        if (redis == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
         String redisKey = SUBSCRIPTION_KEY_PREFIX + clientId;
         return redis.del(List.of(redisKey))
                 .compose(v -> publishUpdate("removeAll", clientId, null, null))
@@ -206,6 +204,10 @@ public class RedisSubscriptionManager {
      * Load subscriptions for a client from Redis
      */
     public Future<Map<String, Integer>> loadClientSubscriptions(String clientId) {
+        RedisAPI redis = redisClient.api();
+        if (redis == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
         String redisKey = SUBSCRIPTION_KEY_PREFIX + clientId;
 
         return redis.get(redisKey)
@@ -238,6 +240,10 @@ public class RedisSubscriptionManager {
      * Save client subscriptions to Redis
      */
     private Future<Void> saveClientSubscriptions(String clientId) {
+        RedisAPI redis = redisClient.api();
+        if (redis == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
         String redisKey = SUBSCRIPTION_KEY_PREFIX + clientId;
         Map<String, Integer> subs = clientSubscriptions.get(clientId);
 
@@ -257,6 +263,10 @@ public class RedisSubscriptionManager {
      * Publish subscription update to other nodes
      */
     private Future<Void> publishUpdate(String action, String clientId, String topicFilter, Integer qos) {
+        RedisAPI redis = redisClient.api();
+        if (redis == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
         try {
             Map<String, Object> update = new HashMap<>();
             update.put("action", action);
@@ -285,6 +295,15 @@ public class RedisSubscriptionManager {
      */
     public void stop() {
         log.info("Stopping RedisSubscriptionManager");
+        RedisConnection conn = pubSubConnection;
+        pubSubConnection = null;
+        if (conn != null) {
+            try {
+                conn.close();
+            } catch (Exception e) {
+                log.debug("Error closing subscription PubSub connection: {}", e.getMessage());
+            }
+        }
         // Clear local caches
         subscriptionTree.clear();
         clientSubscriptions.clear();

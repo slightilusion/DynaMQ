@@ -4,11 +4,10 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.redis.client.Redis;
 import io.vertx.redis.client.RedisAPI;
-import io.vertx.redis.client.RedisOptions;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
+import org.dynabot.session.ResilientRedisClient;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -27,7 +26,7 @@ public class RedisAclProvider implements AclProvider {
     private static final long REFRESH_INTERVAL_MS = 30000; // 30 seconds
 
     private final Vertx vertx;
-    private final RedisAPI redis;
+    private final ResilientRedisClient redisClient;
     private final ObjectMapper objectMapper;
     private final List<AclRule> rules = new CopyOnWriteArrayList<>();
     private final boolean defaultAllow;
@@ -39,13 +38,7 @@ public class RedisAclProvider implements AclProvider {
         this.defaultAllow = config.isAclDefaultAllow();
         this.objectMapper = new ObjectMapper();
 
-        // Create Redis client
-        RedisOptions options = new RedisOptions()
-                .setConnectionString(config.getRedisConnectionString())
-                .setMaxPoolSize(config.getRedisMaxPoolSize());
-
-        Redis client = Redis.createClient(vertx, options);
-        this.redis = RedisAPI.api(client);
+        this.redisClient = ResilientRedisClient.getShared(vertx, config);
 
         // Initial load
         reload().onComplete(ar -> {
@@ -77,6 +70,10 @@ public class RedisAclProvider implements AclProvider {
 
     @Override
     public Future<Void> reload() {
+        RedisAPI redis = redisClient.api();
+        if (redis == null) {
+            return Future.succeededFuture();
+        }
         return redis.get(ACL_RULES_KEY)
                 .map(response -> {
                     if (response != null) {
@@ -125,6 +122,10 @@ public class RedisAclProvider implements AclProvider {
     }
 
     private Future<Void> saveRules() {
+        RedisAPI redis = redisClient.api();
+        if (redis == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
         try {
             String json = objectMapper.writeValueAsString(new ArrayList<>(rules));
             return redis.set(List.of(ACL_RULES_KEY, json)).mapEmpty();

@@ -2,11 +2,10 @@ package org.dynabot.auth;
 
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.redis.client.Redis;
 import io.vertx.redis.client.RedisAPI;
-import io.vertx.redis.client.RedisOptions;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
+import org.dynabot.session.ResilientRedisClient;
 
 import java.util.List;
 
@@ -20,23 +19,22 @@ public class RedisAuthProvider implements AuthProvider {
 
     private static final String USER_KEY_PREFIX = "dynamq:user:";
 
-    private final RedisAPI redis;
+    private final ResilientRedisClient redisClient;
 
     public RedisAuthProvider(Vertx vertx, AppConfig config) {
-        RedisOptions options = new RedisOptions()
-                .setConnectionString(config.getRedisConnectionString())
-                .setMaxPoolSize(config.getRedisMaxPoolSize());
-
-        Redis client = Redis.createClient(vertx, options);
-        this.redis = RedisAPI.api(client);
-
-        log.info("Redis auth provider initialized");
+        this.redisClient = ResilientRedisClient.getShared(vertx, config);
+        log.info("Redis auth provider initialized with shared client");
     }
 
     @Override
     public Future<AuthResult> authenticate(String clientId, String username, String password) {
         if (username == null || password == null) {
             return Future.succeededFuture(AuthResult.failed("Missing username or password"));
+        }
+
+        RedisAPI redis = redisClient.api();
+        if (redis == null) {
+            return Future.succeededFuture(AuthResult.failed("Authentication service unavailable"));
         }
 
         String key = USER_KEY_PREFIX + username;
@@ -74,6 +72,10 @@ public class RedisAuthProvider implements AuthProvider {
      * Add a user (utility method for admin)
      */
     public Future<Void> addUser(String username, String password) {
+        RedisAPI redis = redisClient.api();
+        if (redis == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
         String key = USER_KEY_PREFIX + username;
         return redis.set(List.of(key, password))
                 .mapEmpty();
@@ -83,6 +85,10 @@ public class RedisAuthProvider implements AuthProvider {
      * Remove a user
      */
     public Future<Void> removeUser(String username) {
+        RedisAPI redis = redisClient.api();
+        if (redis == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
         String key = USER_KEY_PREFIX + username;
         return redis.del(List.of(key))
                 .mapEmpty();

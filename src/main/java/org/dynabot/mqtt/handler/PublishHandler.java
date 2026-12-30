@@ -187,10 +187,11 @@ public class PublishHandler {
     /**
      * Close the Kafka publisher for resource cleanup.
      */
-    public void closeKafkaPublisher() {
+    public Future<Void> closeKafkaPublisher() {
         if (kafkaPublisher != null) {
-            kafkaPublisher.close();
-            log.info("Kafka publisher closed");
+            return kafkaPublisher.close()
+                    .onComplete(ar -> log.info("Kafka publisher closed"));
         }
+        return Future.succeededFuture();
     }
 }

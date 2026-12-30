@@ -7,13 +7,12 @@ import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.eventbus.DeliveryOptions;
 import io.vertx.core.json.JsonObject;
-import io.vertx.redis.client.Redis;
 import io.vertx.redis.client.RedisAPI;
 import io.vertx.redis.client.RedisConnection;
-import io.vertx.redis.client.RedisOptions;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
 import org.dynabot.session.ClientSession;
+import org.dynabot.session.ResilientRedisClient;
 import org.dynabot.session.SessionManager;
 import org.dynabot.util.JsonUtils;
 
@@ -42,8 +41,8 @@ public class ClusterMessageRouter {
     private final boolean clusterEnabled;
     private final boolean redisEnabled;
 
-    private RedisAPI redis;
-    private RedisConnection pubsubConnection;
+    private ResilientRedisClient redisClient;
+    private volatile RedisConnection pubsubConnection;
     private ObjectMapper objectMapper;
 
     public ClusterMessageRouter(Vertx vertx, SessionManager sessionManager, AppConfig config) {
@@ -70,17 +69,10 @@ public class ClusterMessageRouter {
      * Initialize Redis for PubSub
      */
     private void initializeRedis() {
-        RedisOptions options = new RedisOptions()
-                .setConnectionString(config.getRedisConnectionString())
-                .setMaxPoolSize(config.getRedisMaxPoolSize());
-
-        // Create Redis API client for publishing
-        Redis client = Redis.createClient(vertx, options);
-        this.redis = RedisAPI.api(client);
+        this.redisClient = ResilientRedisClient.getShared(vertx, config);
 
         // Create separate connection for PubSub subscription
-        Redis.createClient(vertx, options)
-                .connect()
+        redisClient.createPubSubConnection()
                 .onSuccess(conn -> {
                     this.pubsubConnection = conn;
                     setupPubSubHandler(conn);
@@ -258,7 +250,7 @@ public class ClusterMessageRouter {
      */
     private Future<Void> forwardToNode(String targetNode, String clientId, String topic,
             byte[] payload, int qos, boolean retain) {
-        if (redisEnabled && redis != null) {
+        if (redisEnabled && redisClient != null && redisClient.api() != null) {
             // Use Redis PubSub for cross-JVM communication
             return forwardViaRedis(targetNode, clientId, topic, payload, qos, retain);
         } else {
@@ -272,6 +264,10 @@ public class ClusterMessageRouter {
      */
     private Future<Void> forwardViaRedis(String targetNode, String clientId, String topic,
             byte[] payload, int qos, boolean retain) {
+        RedisAPI redis = redisClient != null ? redisClient.api() : null;
+        if (redis == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
         try {
             Map<String, Object> message = new HashMap<>();
             message.put("clientId", clientId);
@@ -322,7 +318,7 @@ public class ClusterMessageRouter {
             return Future.succeededFuture();
         }
 
-        if (redisEnabled && redis != null) {
+        if (redisEnabled && redisClient != null && redisClient.api() != null) {
             return broadcastViaRedis(topic, payload, qos, retain, excludeClientId);
         } else {
             broadcastViaEventBus(topic, payload, qos, retain, excludeClientId);
@@ -335,6 +331,10 @@ public class ClusterMessageRouter {
      */
     private Future<Void> broadcastViaRedis(String topic, byte[] payload, int qos, boolean retain,
             String excludeClientId) {
+        RedisAPI redis = redisClient != null ? redisClient.api() : null;
+        if (redis == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
         try {
             Map<String, Object> message = new HashMap<>();
             message.put("topic", topic);
