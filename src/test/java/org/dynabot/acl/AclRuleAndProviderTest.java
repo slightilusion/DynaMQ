@@ -2,6 +2,7 @@ package org.dynabot.acl;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vertx.core.Future;
+import io.vertx.core.Handler;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.json.JsonArray;
@@ -9,9 +10,13 @@ import io.vertx.core.json.JsonObject;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
 import io.vertx.redis.client.RedisAPI;
+import io.vertx.redis.client.RedisConnection;
 import io.vertx.redis.client.Response;
 import io.vertx.redis.client.impl.types.BulkType;
+import io.vertx.redis.client.impl.types.MultiType;
+import io.vertx.redis.client.impl.types.SimpleStringType;
 import org.dynabot.config.AppConfig;
+import org.dynabot.testutil.FakeRedisSupport;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
@@ -244,5 +249,73 @@ class AclRuleAndProviderTest {
         assertTrue(totalChecks.get() > 100, "Expected many concurrent permission checks");
         assertEquals(0, emptyRuleBypasses.get(),
                 "Concurrent reload() must NEVER expose an empty rule list to checkPermission()");
+    }
+
+    @Test
+    void redisAclProviderReloadsImmediatelyOnAclSyncPubSubMessage(Vertx vertx) throws Exception {
+        FakeRedisSupport.InMemoryRedis redis = new FakeRedisSupport.InMemoryRedis();
+        JsonObject cfg = new JsonObject().put("dynamq", new JsonObject()
+                .put("acl", new JsonObject()
+                        .put("enabled", true)
+                        .put("provider", "redis")
+                        .put("default-allow", false)));
+
+        RedisAclProvider provider = new RedisAclProvider(
+                vertx, redis.api(), new AppConfig(org.dynabot.TestConfigs.withTestSecurity(cfg)), false);
+
+        AtomicReference<Handler<Response>> messageHandler = new AtomicReference<>();
+        AtomicBoolean subscribed = new AtomicBoolean(false);
+        RedisConnection fakePubSub = (RedisConnection) Proxy.newProxyInstance(
+                RedisConnection.class.getClassLoader(),
+                new Class<?>[]{RedisConnection.class},
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "handler":
+                            @SuppressWarnings("unchecked")
+                            Handler<Response> h = (Handler<Response>) args[0];
+                            messageHandler.set(h);
+                            return proxy;
+                        case "send":
+                            subscribed.set(true);
+                            return Future.succeededFuture(SimpleStringType.OK);
+                        case "close":
+                            return Future.succeededFuture();
+                        default:
+                            return null;
+                    }
+                });
+
+        provider.attachPubSubConnection(fakePubSub);
+        assertTrue(subscribed.get(), "RedisAclProvider must subscribe to dynamq:acl:sync");
+        assertNotNull(messageHandler.get());
+
+        // Initially no rules -> default-allow=false denies publish
+        assertFalse(provider.checkPermission("c1", "u1", AclProvider.ACTION_PUBLISH, "devices/1/data")
+                .toCompletionStage().toCompletableFuture().get(2, TimeUnit.SECONDS));
+
+        // Write rule atomically into Redis Hash as AdminController does
+        AclRule allowRule = AclRule.builder()
+                .id("rule-sync-1")
+                .clientIdPattern("*")
+                .usernamePattern("*")
+                .action(AclProvider.ACTION_PUBLISH)
+                .topicPattern("devices/+/data")
+                .allow(true)
+                .priority(50)
+                .build();
+        ObjectMapper mapper = new ObjectMapper();
+        redis.api().hset(List.of(RedisAclProvider.ACL_RULES_HASH_KEY, allowRule.getId(), mapper.writeValueAsString(allowRule)));
+
+        // Simulate Redis PubSub push on dynamq:acl:sync
+        MultiType pubSubMsg = MultiType.create(3, false);
+        pubSubMsg.add(FakeRedisSupport.bulk("message"));
+        pubSubMsg.add(FakeRedisSupport.bulk(RedisAclProvider.ACL_SYNC_CHANNEL));
+        pubSubMsg.add(FakeRedisSupport.bulk("{\"action\":\"add\",\"ruleId\":\"rule-sync-1\"}"));
+        messageHandler.get().handle(pubSubMsg);
+
+        // Rule should be active immediately after PubSub invalidation
+        assertTrue(provider.checkPermission("c1", "u1", AclProvider.ACTION_PUBLISH, "devices/1/data")
+                .toCompletionStage().toCompletableFuture().get(2, TimeUnit.SECONDS));
+        provider.stop();
     }
 }

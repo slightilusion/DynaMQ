@@ -666,8 +666,8 @@ public class RedisSessionManager implements SessionManager {
                                     String clientId = cmd.getString("clientId");
                                     String connectionId = cmd.getString("connectionId");
 
-                                    // Only process if this command is for this node
-                                    if (nodeName.equals(targetNode)) {
+                                    // Process if this command targets this node or broadcasts to all nodes ("*")
+                                    if (nodeName.equals(targetNode) || "*".equals(targetNode)) {
                                         log.info("Received kick command for client {} (connectionId={}) from node {}",
                                                 clientId, connectionId, cmd.getString("sourceNode"));
                                         // Trigger local disconnect with epoch info

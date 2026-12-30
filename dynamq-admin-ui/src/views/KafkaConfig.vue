@@ -118,8 +118,7 @@
 import { ref, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Connection, Setting, Refresh, InfoFilled } from '@element-plus/icons-vue'
-import axios from 'axios'
-import { API_BASE } from '../config'
+import api from '../api'
 
 const config = ref({
   enabled: false,
@@ -141,7 +140,7 @@ const loadingStatus = ref(false)
 const fetchConfig = async () => {
   loadingConfig.value = true
   try {
-    const res = await axios.get(`${API_BASE}/api/admin/kafka/config`)
+    const res = await api.getKafkaConfig()
     config.value = res.data
   } catch (err) {
     ElMessage.error('获取 Kafka 配置失败')
@@ -153,7 +152,7 @@ const fetchConfig = async () => {
 const fetchStatus = async () => {
   loadingStatus.value = true
   try {
-    const res = await axios.get(`${API_BASE}/api/admin/kafka/status`)
+    const res = await api.getKafkaStatus()
     status.value = res.data
   } catch (err) {
     ElMessage.error('获取 Kafka 状态失败')

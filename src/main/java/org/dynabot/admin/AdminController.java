@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
+import io.vertx.core.json.DecodeException;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.RoutingContext;
@@ -11,6 +12,7 @@ import io.vertx.redis.client.RedisAPI;
 import io.vertx.redis.client.Response;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.acl.AclRule;
+import org.dynabot.acl.RedisAclProvider;
 import org.dynabot.config.AppConfig;
 import org.dynabot.health.HealthProbeService;
 import org.dynabot.metrics.MetricsVerticle;
@@ -73,9 +75,12 @@ public class AdminController {
 
     private static final String NODE_HEARTBEAT_KEY_PREFIX = "dynamq:node:";
     private static final String ACL_RULES_KEY = "dynamq:acl:rules";
+    private static final String ACL_RULES_HASH_KEY = RedisAclProvider.ACL_RULES_HASH_KEY;
+    private static final String ACL_SYNC_CHANNEL = RedisAclProvider.ACL_SYNC_CHANNEL;
     private static final String SUBSCRIPTION_KEY_PREFIX = "dynamq:subscriptions:";
     private static final int DEFAULT_SCAN_LIMIT = 100;
-    private static final int MAX_SCAN_LIMIT = 1000;
+    private static final int MAX_SCAN_LIMIT = 500;
+    private static final int MAX_SCAN_ITERATIONS = 10;
 
     private final Vertx vertx;
     private final ResilientRedisClient redisClient;
@@ -165,40 +170,64 @@ public class AdminController {
         String cursor = Optional.ofNullable(ctx.request().getParam("cursor")).filter(s -> !s.isBlank()).orElse("0");
         int limit = parseScanLimit(ctx.request().getParam("limit"));
 
-        // Non-blocking cursor-based SCAN for session keys
+        // Non-blocking cursor-based SCAN for session keys with batched MGET reads
         scanKeys(api, SESSION_KEY_PREFIX + "*", cursor, limit)
                 .onSuccess(scanResult -> {
+                    boolean hasMore = !"0".equals(scanResult.nextCursor);
                     if (scanResult.keys.isEmpty()) {
                         sendJson(ctx, new JsonObject()
                                 .put("clients", new JsonArray())
                                 .put("cursor", scanResult.nextCursor)
-                                .put("hasMore", !"0".equals(scanResult.nextCursor)));
+                                .put("nextCursor", scanResult.nextCursor)
+                                .put("limit", limit)
+                                .put("hasMore", hasMore));
                         return;
                     }
 
-                    List<Future<JsonObject>> clientFutures = new ArrayList<>();
+                    List<String> clientIds = new ArrayList<>(scanResult.keys.size());
+                    List<String> sessionKeys = new ArrayList<>(scanResult.keys.size());
+                    List<String> subKeys = new ArrayList<>(scanResult.keys.size());
+                    List<String> connKeys = new ArrayList<>(scanResult.keys.size());
                     for (String key : scanResult.keys) {
-                        String clientId = key.replace(SESSION_KEY_PREFIX, "");
-                        clientFutures.add(getClientInfo(clientId));
+                        String clientId = key.startsWith(SESSION_KEY_PREFIX)
+                                ? key.substring(SESSION_KEY_PREFIX.length())
+                                : key;
+                        clientIds.add(clientId);
+                        sessionKeys.add(SESSION_KEY_PREFIX + clientId);
+                        subKeys.add(SUBSCRIPTION_KEY_PREFIX + clientId);
+                        connKeys.add(CONNECTION_KEY_PREFIX + clientId);
                     }
 
-                    Future.all(clientFutures)
+                    Future<Response> sessionsFuture = api.mget(sessionKeys);
+                    Future<Response> subsFuture = api.mget(subKeys);
+                    Future<Response> connsFuture = api.mget(connKeys);
+
+                    Future.all(sessionsFuture, subsFuture, connsFuture)
                             .onSuccess(cf -> {
+                                Response sessionsResp = sessionsFuture.result();
+                                Response subsResp = subsFuture.result();
+                                Response connsResp = connsFuture.result();
+
                                 JsonArray clients = new JsonArray();
-                                for (Future<JsonObject> f : clientFutures) {
-                                    if (f.result() != null) {
-                                        JsonObject client = f.result();
-                                        // If onlineOnly filter is active, skip offline clients
-                                        if (onlineOnly && !client.getBoolean("online", false)) {
-                                            continue;
-                                        }
-                                        clients.add(client);
+                                for (int i = 0; i < clientIds.size(); i++) {
+                                    Response sessionItem = getMultiItem(sessionsResp, i);
+                                    if (sessionItem == null) {
+                                        continue;
                                     }
+                                    Response subItem = getMultiItem(subsResp, i);
+                                    Response connItem = getMultiItem(connsResp, i);
+                                    JsonObject client = buildClientInfo(clientIds.get(i), sessionItem, subItem, connItem);
+                                    if (onlineOnly && !client.getBoolean("online", false)) {
+                                        continue;
+                                    }
+                                    clients.add(client);
                                 }
                                 sendJson(ctx, new JsonObject()
                                         .put("clients", clients)
                                         .put("cursor", scanResult.nextCursor)
-                                        .put("hasMore", !"0".equals(scanResult.nextCursor)));
+                                        .put("nextCursor", scanResult.nextCursor)
+                                        .put("limit", limit)
+                                        .put("hasMore", hasMore));
                             })
                             .onFailure(err -> sendError(ctx, 500, err.getMessage()));
                 })
@@ -285,21 +314,14 @@ public class AdminController {
         vertx.eventBus().publish("mqtt.disconnect." + clientId, clientId);
         log.info("Kick command sent for client: {}", clientId);
 
-        // Also broadcast via Redis for cluster mode
-        api.smembers(ACTIVE_NODES_KEY)
-                .onSuccess(nodes -> {
-                    if (nodes != null && nodes.size() > 0) {
-                        for (int i = 0; i < nodes.size(); i++) {
-                            String targetNode = nodes.get(i).toString();
-                            JsonObject kickMessage = new JsonObject()
-                                    .put("action", "kick")
-                                    .put("clientId", clientId)
-                                    .put("targetNode", targetNode)
-                                    .put("sourceNode", "admin-api");
-                            api.publish("dynamq:cluster:kick", kickMessage.encode());
-                        }
-                    }
-                });
+        // Broadcast a single kick message via Redis PubSub for cluster mode
+        JsonObject kickMessage = new JsonObject()
+                .put("action", "kick")
+                .put("clientId", clientId)
+                .put("targetNode", "*")
+                .put("sourceNode", "admin-api");
+        api.publish("dynamq:cluster:kick", kickMessage.encode())
+                .onFailure(err -> log.warn("Failed to publish cluster kick for {}: {}", clientId, err.getMessage()));
 
         // Remove session, connection, subscriptions, and index set entries from Redis
         api.del(List.of(SESSION_KEY_PREFIX + clientId, CONNECTION_KEY_PREFIX + clientId, SUBSCRIPTION_KEY_PREFIX + clientId))
@@ -328,32 +350,34 @@ public class AdminController {
 
         scanKeys(api, SUBSCRIPTION_KEY_PREFIX + "*", cursor, limit)
                 .onSuccess(scanResult -> {
+                    boolean hasMore = !"0".equals(scanResult.nextCursor);
                     if (scanResult.keys.isEmpty()) {
                         sendJson(ctx, new JsonObject()
                                 .put("subscriptions", new JsonArray())
                                 .put("cursor", scanResult.nextCursor)
-                                .put("hasMore", !"0".equals(scanResult.nextCursor)));
+                                .put("nextCursor", scanResult.nextCursor)
+                                .put("limit", limit)
+                                .put("hasMore", hasMore));
                         return;
                     }
 
-                    List<Future<JsonObject>> subFutures = new ArrayList<>();
-                    for (String key : scanResult.keys) {
-                        String clientId = key.replace(SUBSCRIPTION_KEY_PREFIX, "");
-                        subFutures.add(getClientSubscriptions(clientId));
-                    }
-
-                    Future.all(subFutures)
-                            .onSuccess(cf -> {
+                    api.mget(scanResult.keys)
+                            .onSuccess(mgetResp -> {
                                 JsonArray subscriptions = new JsonArray();
-                                for (Future<JsonObject> f : subFutures) {
-                                    if (f.result() != null) {
-                                        subscriptions.add(f.result());
-                                    }
+                                for (int i = 0; i < scanResult.keys.size(); i++) {
+                                    String key = scanResult.keys.get(i);
+                                    String clientId = key.startsWith(SUBSCRIPTION_KEY_PREFIX)
+                                            ? key.substring(SUBSCRIPTION_KEY_PREFIX.length())
+                                            : key;
+                                    Response subItem = getMultiItem(mgetResp, i);
+                                    subscriptions.add(buildClientSubscriptions(clientId, subItem));
                                 }
                                 sendJson(ctx, new JsonObject()
                                         .put("subscriptions", subscriptions)
                                         .put("cursor", scanResult.nextCursor)
-                                        .put("hasMore", !"0".equals(scanResult.nextCursor)));
+                                        .put("nextCursor", scanResult.nextCursor)
+                                        .put("limit", limit)
+                                        .put("hasMore", hasMore));
                             })
                             .onFailure(err -> sendError(ctx, 500, err.getMessage()));
                 })
@@ -400,7 +424,7 @@ public class AdminController {
 
     /**
      * GET /api/admin/acl/rules
-     * Returns ACL rules
+     * Returns ACL rules from atomic Redis Hash (with legacy key fallback)
      */
     public void getAclRules(RoutingContext ctx) {
         RedisAPI api = redis();
@@ -408,37 +432,78 @@ public class AdminController {
             sendError(ctx, 503, "Redis unavailable");
             return;
         }
-        api.get(ACL_RULES_KEY)
-                .onSuccess(response -> {
-                    if (response == null) {
-                        sendJson(ctx, new JsonObject().put("rules", new JsonArray()));
-                        return;
-                    }
-
-                    try {
-                        List<AclRule> rules = objectMapper.readValue(
-                                response.toString(),
-                                new TypeReference<List<AclRule>>() {
-                                });
-
+        api.hgetall(ACL_RULES_HASH_KEY)
+                .onSuccess(hashResponse -> {
+                    if (hashResponse != null && hashResponse.size() > 0) {
+                        List<AclRule> rules = new ArrayList<>();
+                        for (String key : hashResponse.getKeys()) {
+                            Response value = hashResponse.get(key);
+                            if (value == null) {
+                                continue;
+                            }
+                            try {
+                                AclRule rule = objectMapper.readValue(value.toString(), AclRule.class);
+                                if (rule.getId() == null || rule.getId().isBlank()) {
+                                    rule.setId(key);
+                                }
+                                rules.add(rule);
+                            } catch (Exception e) {
+                                log.warn("Failed to parse ACL rule {}: {}", key, e.getMessage());
+                            }
+                        }
+                        rules.sort(Comparator.comparingInt(AclRule::getPriority).reversed());
                         JsonArray rulesArray = new JsonArray();
                         for (AclRule rule : rules) {
                             rulesArray.add(JsonObject.mapFrom(rule));
                         }
                         sendJson(ctx, new JsonObject().put("rules", rulesArray));
-                    } catch (Exception e) {
-                        sendError(ctx, 500, "Failed to parse ACL rules");
+                        return;
                     }
+
+                    // Fallback to legacy JSON array key if hash is empty
+                    api.get(ACL_RULES_KEY)
+                            .onSuccess(response -> {
+                                if (response == null) {
+                                    sendJson(ctx, new JsonObject().put("rules", new JsonArray()));
+                                    return;
+                                }
+
+                                try {
+                                    List<AclRule> rules = objectMapper.readValue(
+                                            response.toString(),
+                                            new TypeReference<List<AclRule>>() {
+                                            });
+                                    rules.sort(Comparator.comparingInt(AclRule::getPriority).reversed());
+                                    JsonArray rulesArray = new JsonArray();
+                                    for (AclRule rule : rules) {
+                                        rulesArray.add(JsonObject.mapFrom(rule));
+                                    }
+                                    sendJson(ctx, new JsonObject().put("rules", rulesArray));
+                                } catch (Exception e) {
+                                    sendError(ctx, 500, "Failed to parse ACL rules");
+                                }
+                            })
+                            .onFailure(err -> sendError(ctx, 500, err.getMessage()));
                 })
                 .onFailure(err -> sendError(ctx, 500, err.getMessage()));
     }
 
     /**
      * POST /api/admin/acl/rules
-     * Adds an ACL rule
+     * Atomically adds an ACL rule to Redis Hash and publishes cache invalidation
      */
     public void addAclRule(RoutingContext ctx) {
-        JsonObject body = ctx.body().asJsonObject();
+        JsonObject body = parseJsonBody(ctx);
+        if (body == null) {
+            sendError(ctx, 400, "Request body must be a valid JSON object");
+            return;
+        }
+
+        RedisAPI api = redis();
+        if (api == null) {
+            sendError(ctx, 503, "Redis unavailable");
+            return;
+        }
 
         AclRule newRule = new AclRule();
         newRule.setId(UUID.randomUUID().toString());
@@ -449,46 +514,22 @@ public class AdminController {
         newRule.setAllow(body.getBoolean("allow", true));
         newRule.setPriority(body.getInteger("priority", 0));
 
-        // Get existing rules, add new one, save
-        RedisAPI api = redis();
-        if (api == null) {
-            sendError(ctx, 503, "Redis unavailable");
-            return;
+        try {
+            String ruleJson = objectMapper.writeValueAsString(newRule);
+            api.hset(List.of(ACL_RULES_HASH_KEY, newRule.getId(), ruleJson))
+                    .compose(v -> publishAclSync(api, "add", newRule.getId()))
+                    .onSuccess(v -> sendJson(ctx, new JsonObject()
+                            .put("success", true)
+                            .put("rule", JsonObject.mapFrom(newRule))))
+                    .onFailure(err -> sendError(ctx, 500, err.getMessage()));
+        } catch (Exception e) {
+            sendError(ctx, 500, "Failed to save rule");
         }
-        api.get(ACL_RULES_KEY)
-                .onSuccess(response -> {
-                    List<AclRule> rules = new ArrayList<>();
-                    if (response != null) {
-                        try {
-                            rules = objectMapper.readValue(
-                                    response.toString(),
-                                    new TypeReference<List<AclRule>>() {
-                                    });
-                        } catch (Exception e) {
-                            log.error("Failed to parse existing rules", e);
-                        }
-                    }
-
-                    rules.add(newRule);
-                    rules.sort(Comparator.comparingInt(AclRule::getPriority).reversed());
-
-                    try {
-                        String json = objectMapper.writeValueAsString(rules);
-                        api.set(List.of(ACL_RULES_KEY, json))
-                                .onSuccess(v -> sendJson(ctx, new JsonObject()
-                                        .put("success", true)
-                                        .put("rule", JsonObject.mapFrom(newRule))))
-                                .onFailure(err -> sendError(ctx, 500, err.getMessage()));
-                    } catch (Exception e) {
-                        sendError(ctx, 500, "Failed to save rule");
-                    }
-                })
-                .onFailure(err -> sendError(ctx, 500, err.getMessage()));
     }
 
     /**
      * DELETE /api/admin/acl/rules/:ruleId
-     * Deletes an ACL rule
+     * Atomically deletes an ACL rule from Redis Hash and publishes cache invalidation
      */
     public void deleteAclRule(RoutingContext ctx) {
         RedisAPI api = redis();
@@ -497,37 +538,36 @@ public class AdminController {
             return;
         }
         String ruleId = ctx.pathParam("ruleId");
+        if (ruleId == null || ruleId.isBlank()) {
+            sendError(ctx, 400, "ruleId is required");
+            return;
+        }
 
-        api.get(ACL_RULES_KEY)
-                .onSuccess(response -> {
-                    if (response == null) {
+        api.hdel(List.of(ACL_RULES_HASH_KEY, ruleId))
+                .onSuccess(deletedCount -> {
+                    if (deletedCount == null || deletedCount.toLong() == 0) {
                         sendError(ctx, 404, "Rule not found");
                         return;
                     }
-
-                    try {
-                        List<AclRule> rules = objectMapper.readValue(
-                                response.toString(),
-                                new TypeReference<List<AclRule>>() {
-                                });
-
-                        boolean removed = rules.removeIf(r -> r.getId().equals(ruleId));
-                        if (!removed) {
-                            sendError(ctx, 404, "Rule not found");
-                            return;
-                        }
-
-                        String json = objectMapper.writeValueAsString(rules);
-                        api.set(List.of(ACL_RULES_KEY, json))
-                                .onSuccess(v -> sendJson(ctx, new JsonObject()
-                                        .put("success", true)
-                                        .put("message", "Rule deleted")))
-                                .onFailure(err -> sendError(ctx, 500, err.getMessage()));
-                    } catch (Exception e) {
-                        sendError(ctx, 500, "Failed to delete rule");
-                    }
+                    publishAclSync(api, "delete", ruleId)
+                            .onComplete(ar -> sendJson(ctx, new JsonObject()
+                                    .put("success", true)
+                                    .put("message", "Rule deleted")));
                 })
                 .onFailure(err -> sendError(ctx, 500, err.getMessage()));
+    }
+
+    private Future<Void> publishAclSync(RedisAPI api, String action, String ruleId) {
+        JsonObject syncEvent = new JsonObject()
+                .put("action", action)
+                .put("ruleId", ruleId)
+                .put("timestamp", System.currentTimeMillis());
+        return api.publish(ACL_SYNC_CHANNEL, syncEvent.encode())
+                .recover(err -> {
+                    log.warn("Failed to publish ACL sync event: {}", err.getMessage());
+                    return Future.succeededFuture();
+                })
+                .mapEmpty();
     }
 
     // ========== Data Routes API ==========
@@ -553,15 +593,54 @@ public class AdminController {
      * Adds a new data route
      */
     public void addRoute(RoutingContext ctx) {
-        JsonObject body = ctx.body().asJsonObject();
+        JsonObject body = parseJsonBody(ctx);
+        if (body == null) {
+            sendError(ctx, 400, "Request body must be a valid JSON object");
+            return;
+        }
+
+        String mqttTopicPattern = readOptionalString(body, "mqttTopicPattern");
+        if (mqttTopicPattern == null || mqttTopicPattern.isBlank()) {
+            sendError(ctx, 400, "mqttTopicPattern is required and must be a non-empty string");
+            return;
+        }
+
+        String kafkaTopic = readOptionalString(body, "kafkaTopic");
+        if (kafkaTopic == null || kafkaTopic.isBlank()) {
+            sendError(ctx, 400, "kafkaTopic is required and must be a non-empty string");
+            return;
+        }
+
+        Object enabledVal = body.getValue("enabled");
+        if (enabledVal != null && !(enabledVal instanceof Boolean)) {
+            sendError(ctx, 400, "enabled must be a boolean");
+            return;
+        }
+        boolean enabled = enabledVal == null || (Boolean) enabledVal;
+
+        DataRoute.TransformType transformType = DataRoute.TransformType.JSON_WRAP;
+        if (body.containsKey("transformType") && body.getValue("transformType") != null) {
+            transformType = parseTransformType(body.getValue("transformType"));
+            if (transformType == null) {
+                sendError(ctx, 400, "Invalid transformType. Allowed values: "
+                        + Arrays.toString(DataRoute.TransformType.values()));
+                return;
+            }
+        }
+
+        Object descVal = body.getValue("description");
+        if (descVal != null && !(descVal instanceof String)) {
+            sendError(ctx, 400, "description must be a string");
+            return;
+        }
+        String description = descVal != null ? (String) descVal : "";
 
         DataRoute route = DataRoute.builder()
-                .mqttTopicPattern(body.getString("mqttTopicPattern"))
-                .kafkaTopic(body.getString("kafkaTopic"))
-                .enabled(body.getBoolean("enabled", true))
-                .transformType(DataRoute.TransformType.valueOf(
-                        body.getString("transformType", "JSON_WRAP")))
-                .description(body.getString("description", ""))
+                .mqttTopicPattern(mqttTopicPattern.trim())
+                .kafkaTopic(kafkaTopic.trim())
+                .enabled(enabled)
+                .transformType(transformType)
+                .description(description)
                 .build();
 
         routeManager.saveRoute(route)
@@ -577,7 +656,11 @@ public class AdminController {
      */
     public void updateRoute(RoutingContext ctx) {
         String routeId = ctx.pathParam("routeId");
-        JsonObject body = ctx.body().asJsonObject();
+        JsonObject body = parseJsonBody(ctx);
+        if (body == null) {
+            sendError(ctx, 400, "Request body must be a valid JSON object");
+            return;
+        }
 
         DataRoute existing = routeManager.getRoute(routeId);
         if (existing == null) {
@@ -585,19 +668,95 @@ public class AdminController {
             return;
         }
 
-        existing.setMqttTopicPattern(body.getString("mqttTopicPattern", existing.getMqttTopicPattern()));
-        existing.setKafkaTopic(body.getString("kafkaTopic", existing.getKafkaTopic()));
-        existing.setEnabled(body.getBoolean("enabled", existing.isEnabled()));
-        if (body.containsKey("transformType")) {
-            existing.setTransformType(DataRoute.TransformType.valueOf(body.getString("transformType")));
+        String updatedMqttPattern = existing.getMqttTopicPattern();
+        if (body.containsKey("mqttTopicPattern")) {
+            String val = readOptionalString(body, "mqttTopicPattern");
+            if (val == null || val.isBlank()) {
+                sendError(ctx, 400, "mqttTopicPattern must be a non-empty string");
+                return;
+            }
+            updatedMqttPattern = val.trim();
         }
-        existing.setDescription(body.getString("description", existing.getDescription()));
+
+        String updatedKafkaTopic = existing.getKafkaTopic();
+        if (body.containsKey("kafkaTopic")) {
+            String val = readOptionalString(body, "kafkaTopic");
+            if (val == null || val.isBlank()) {
+                sendError(ctx, 400, "kafkaTopic must be a non-empty string");
+                return;
+            }
+            updatedKafkaTopic = val.trim();
+        }
+
+        boolean updatedEnabled = existing.isEnabled();
+        if (body.containsKey("enabled")) {
+            Object enabledVal = body.getValue("enabled");
+            if (!(enabledVal instanceof Boolean)) {
+                sendError(ctx, 400, "enabled must be a boolean");
+                return;
+            }
+            updatedEnabled = (Boolean) enabledVal;
+        }
+
+        DataRoute.TransformType updatedTransformType = existing.getTransformType();
+        if (body.containsKey("transformType")) {
+            DataRoute.TransformType parsed = parseTransformType(body.getValue("transformType"));
+            if (parsed == null) {
+                sendError(ctx, 400, "Invalid transformType. Allowed values: "
+                        + Arrays.toString(DataRoute.TransformType.values()));
+                return;
+            }
+            updatedTransformType = parsed;
+        }
+
+        String updatedDescription = existing.getDescription();
+        if (body.containsKey("description")) {
+            Object descVal = body.getValue("description");
+            if (descVal != null && !(descVal instanceof String)) {
+                sendError(ctx, 400, "description must be a string");
+                return;
+            }
+            updatedDescription = descVal != null ? (String) descVal : "";
+        }
+
+        existing.setMqttTopicPattern(updatedMqttPattern);
+        existing.setKafkaTopic(updatedKafkaTopic);
+        existing.setEnabled(updatedEnabled);
+        existing.setTransformType(updatedTransformType);
+        existing.setDescription(updatedDescription);
 
         routeManager.saveRoute(existing)
                 .onSuccess(saved -> sendJson(ctx, new JsonObject()
                         .put("success", true)
                         .put("route", JsonObject.mapFrom(saved))))
                 .onFailure(err -> sendError(ctx, 500, err.getMessage()));
+    }
+
+    private JsonObject parseJsonBody(RoutingContext ctx) {
+        if (ctx == null || ctx.body() == null) {
+            return null;
+        }
+        try {
+            return ctx.body().asJsonObject();
+        } catch (DecodeException | ClassCastException e) {
+            return null;
+        }
+    }
+
+    private String readOptionalString(JsonObject body, String field) {
+        Object val = body.getValue(field);
+        return val instanceof String ? (String) val : null;
+    }
+
+    private DataRoute.TransformType parseTransformType(Object rawValue) {
+        if (!(rawValue instanceof String str) || str.isBlank()) {
+            return null;
+        }
+        try {
+            return DataRoute.TransformType.valueOf(str.trim());
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
     }
 
     /**
@@ -884,13 +1043,13 @@ public class AdminController {
     }
 
     private Future<ScanResult> scanKeys(RedisAPI api, String pattern, String startCursor, int limit) {
-        return scanKeysRecursive(api, pattern, startCursor, limit, new LinkedHashSet<>());
+        return scanKeysRecursive(api, pattern, startCursor, limit, 0, new LinkedHashSet<>());
     }
 
     private Future<ScanResult> scanKeysRecursive(RedisAPI api, String pattern, String cursor, int limit,
-            Set<String> collected) {
+            int iteration, Set<String> collected) {
         int remaining = Math.max(1, limit - collected.size());
-        return api.scan(List.of(cursor, "MATCH", pattern, "COUNT", String.valueOf(Math.max(remaining, 50))))
+        return api.scan(List.of(cursor, "MATCH", pattern, "COUNT", String.valueOf(remaining)))
                 .compose(response -> {
                     if (response == null || response.size() < 2) {
                         return Future.succeededFuture(new ScanResult(new ArrayList<>(collected), "0"));
@@ -901,23 +1060,26 @@ public class AdminController {
                     if (batch != null) {
                         for (Response item : batch) {
                             collected.add(item.toString());
+                            if (collected.size() >= limit) {
+                                break;
+                            }
                         }
                     }
 
-                    if ("0".equals(nextCursor) || collected.size() >= limit) {
+                    if ("0".equals(nextCursor) || collected.size() >= limit || iteration + 1 >= MAX_SCAN_ITERATIONS) {
                         return Future.succeededFuture(new ScanResult(new ArrayList<>(collected), nextCursor));
                     }
 
-                    return scanKeysRecursive(api, pattern, nextCursor, limit, collected);
+                    return scanKeysRecursive(api, pattern, nextCursor, limit, iteration + 1, collected);
                 });
     }
 
     Future<Long> getClientCount() {
         RedisAPI api = redis();
         if (api == null) {
-            return Future.succeededFuture(0L);
+            return Future.succeededFuture(MetricsVerticle.getActiveConnections());
         }
-        return api.scard(RedisSessionManager.ACTIVE_SESSIONS_KEY)
+        return api.scard(RedisSessionManager.ACTIVE_CONNECTIONS_KEY)
                 .map(response -> response != null ? response.toLong() : 0L);
     }
 
@@ -932,89 +1094,70 @@ public class AdminController {
 
     private static final String CONNECTION_KEY_PREFIX = "dynamq:connection:";
 
-    private Future<JsonObject> getClientInfo(String clientId) {
-        RedisAPI api = redis();
-        if (api == null) {
-            return Future.failedFuture("Redis unavailable");
+    private Response getMultiItem(Response multiResponse, int index) {
+        if (multiResponse == null || index < 0 || index >= multiResponse.size()) {
+            return null;
         }
-        Future<io.vertx.redis.client.Response> sessionFuture = api.get(SESSION_KEY_PREFIX + clientId);
-        Future<io.vertx.redis.client.Response> subsFuture = api.get(SUBSCRIPTION_KEY_PREFIX + clientId);
-        Future<io.vertx.redis.client.Response> connectionFuture = api
-                .exists(java.util.List.of(CONNECTION_KEY_PREFIX + clientId));
-
-        return Future.all(sessionFuture, subsFuture, connectionFuture)
-                .map(cf -> {
-                    io.vertx.redis.client.Response sessionResponse = sessionFuture.result();
-                    io.vertx.redis.client.Response subsResponse = subsFuture.result();
-                    io.vertx.redis.client.Response connectionResponse = connectionFuture.result();
-
-                    if (sessionResponse == null)
-                        return null;
-
-                    // Check if client is online (connection key exists)
-                    boolean isOnline = connectionResponse != null && connectionResponse.toInteger() > 0;
-
-                    // Count subscriptions
-                    int subscriptionCount = 0;
-                    if (subsResponse != null) {
-                        try {
-                            Map<String, Integer> subs = objectMapper.readValue(
-                                    subsResponse.toString(),
-                                    new TypeReference<Map<String, Integer>>() {
-                                    });
-                            subscriptionCount = subs.size();
-                        } catch (Exception e) {
-                            // ignore
-                        }
-                    }
-
-                    try {
-                        JsonObject session = new JsonObject(sessionResponse.toString());
-
-                        return new JsonObject()
-                                .put("clientId", clientId)
-                                .put("username", session.getString("username", ""))
-                                .put("connectedAt", parseConnectedAt(session))
-                                .put("nodeId", session.getString("nodeId", ""))
-                                .put("cleanSession", session.getBoolean("cleanSession", true))
-                                .put("subscriptionCount", subscriptionCount)
-                                .put("online", isOnline);
-                    } catch (Exception e) {
-                        return new JsonObject().put("clientId", clientId).put("subscriptionCount", 0).put("online",
-                                false);
-                    }
-                });
+        return multiResponse.get(index);
     }
 
-    private Future<JsonObject> getClientSubscriptions(String clientId) {
-        RedisAPI api = redis();
-        if (api == null) {
-            return Future.failedFuture("Redis unavailable");
+    private JsonObject buildClientInfo(String clientId, Response sessionResponse,
+            Response subsResponse, Response connectionResponse) {
+        boolean isOnline = connectionResponse != null;
+
+        int subscriptionCount = 0;
+        if (subsResponse != null) {
+            try {
+                Map<String, Integer> subs = objectMapper.readValue(
+                        subsResponse.toString(),
+                        new TypeReference<Map<String, Integer>>() {
+                        });
+                subscriptionCount = subs.size();
+            } catch (Exception e) {
+                // ignore malformed subscription payload
+            }
         }
-        return api.get(SUBSCRIPTION_KEY_PREFIX + clientId)
-                .map(response -> {
-                    JsonObject result = new JsonObject().put("clientId", clientId);
-                    if (response != null) {
-                        try {
-                            Map<String, Integer> subs = objectMapper.readValue(
-                                    response.toString(),
-                                    new TypeReference<Map<String, Integer>>() {
-                                    });
-                            JsonArray topics = new JsonArray();
-                            for (Map.Entry<String, Integer> entry : subs.entrySet()) {
-                                topics.add(new JsonObject()
-                                        .put("topic", entry.getKey())
-                                        .put("qos", entry.getValue()));
-                            }
-                            result.put("topics", topics);
-                        } catch (Exception e) {
-                            result.put("topics", new JsonArray());
-                        }
-                    } else {
-                        result.put("topics", new JsonArray());
-                    }
-                    return result;
-                });
+
+        try {
+            JsonObject session = new JsonObject(sessionResponse.toString());
+            return new JsonObject()
+                    .put("clientId", clientId)
+                    .put("username", session.getString("username", ""))
+                    .put("connectedAt", parseConnectedAt(session))
+                    .put("nodeId", session.getString("nodeId", ""))
+                    .put("cleanSession", session.getBoolean("cleanSession", true))
+                    .put("subscriptionCount", subscriptionCount)
+                    .put("online", isOnline);
+        } catch (Exception e) {
+            return new JsonObject()
+                    .put("clientId", clientId)
+                    .put("subscriptionCount", subscriptionCount)
+                    .put("online", isOnline);
+        }
+    }
+
+    private JsonObject buildClientSubscriptions(String clientId, Response response) {
+        JsonObject result = new JsonObject().put("clientId", clientId);
+        if (response != null) {
+            try {
+                Map<String, Integer> subs = objectMapper.readValue(
+                        response.toString(),
+                        new TypeReference<Map<String, Integer>>() {
+                        });
+                JsonArray topics = new JsonArray();
+                for (Map.Entry<String, Integer> entry : subs.entrySet()) {
+                    topics.add(new JsonObject()
+                            .put("topic", entry.getKey())
+                            .put("qos", entry.getValue()));
+                }
+                result.put("topics", topics);
+            } catch (Exception e) {
+                result.put("topics", new JsonArray());
+            }
+        } else {
+            result.put("topics", new JsonArray());
+        }
+        return result;
     }
 
     private Future<JsonObject> getNodeInfo(String nodeId) {
@@ -1058,8 +1201,21 @@ public class AdminController {
     }
 
     private String getUptime() {
-        // This would be calculated from application start time
-        return "N/A";
+        long totalSeconds = Math.max(0L, MetricsVerticle.getUptimeSeconds());
+        long days = totalSeconds / 86400;
+        long hours = (totalSeconds % 86400) / 3600;
+        long minutes = (totalSeconds % 3600) / 60;
+        long seconds = totalSeconds % 60;
+        if (days > 0) {
+            return String.format("%dd %dh %dm %ds", days, hours, minutes, seconds);
+        }
+        if (hours > 0) {
+            return String.format("%dh %dm %ds", hours, minutes, seconds);
+        }
+        if (minutes > 0) {
+            return String.format("%dm %ds", minutes, seconds);
+        }
+        return String.format("%ds", seconds);
     }
 
     private void sendJson(RoutingContext ctx, JsonObject json) {
