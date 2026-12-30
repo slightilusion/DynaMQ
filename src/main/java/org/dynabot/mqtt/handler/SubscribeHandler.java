@@ -172,8 +172,8 @@ public class SubscribeHandler {
     /**
      * Validate topic filter
      */
-    private boolean isValidTopicFilter(String topicFilter) {
-        if (topicFilter == null || topicFilter.isEmpty()) {
+    boolean isValidTopicFilter(String topicFilter) {
+        if (topicFilter == null || topicFilter.isEmpty() || topicFilter.indexOf('\u0000') >= 0) {
             return false;
         }
 
