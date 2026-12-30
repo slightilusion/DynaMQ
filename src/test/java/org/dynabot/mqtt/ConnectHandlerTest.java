@@ -45,12 +45,17 @@ class ConnectHandlerTest {
     }
 
     private MqttEndpoint createStubEndpoint(String clientId, int keepAliveSeconds, StubEndpointState state) {
+        return createStubEndpoint(clientId, true, keepAliveSeconds, state);
+    }
+
+    private MqttEndpoint createStubEndpoint(String clientId, boolean cleanSession, int keepAliveSeconds,
+            StubEndpointState state) {
         return (MqttEndpoint) Proxy.newProxyInstance(
                 MqttEndpoint.class.getClassLoader(),
                 new Class<?>[]{MqttEndpoint.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "clientIdentifier" -> clientId;
-                    case "isCleanSession" -> true;
+                    case "isCleanSession" -> cleanSession;
                     case "keepAliveTimeSeconds" -> keepAliveSeconds;
                     case "auth" -> null;
                     case "will" -> null;
@@ -137,6 +142,53 @@ class ConnectHandlerTest {
                     assertNull(state.rejectedCode.get());
                     assertTrue(state.accepted.get());
                     assertEquals(0, session.getKeepAliveSeconds());
+                    testContext.completeNow();
+                })));
+    }
+
+    @Test
+    void rejectsNullClientIdWhenCleanSessionIsFalse(Vertx vertx, VertxTestContext testContext) {
+        ConnectHandler handler = createHandler(vertx, 300);
+        StubEndpointState state = new StubEndpointState();
+        MqttEndpoint endpoint = createStubEndpoint(null, false, 60, state);
+
+        handler.handle(endpoint, new ConcurrentHashMap<>())
+                .onComplete(testContext.failing(err -> testContext.verify(() -> {
+                    assertEquals(MqttConnectReturnCode.CONNECTION_REFUSED_IDENTIFIER_REJECTED, state.rejectedCode.get());
+                    assertFalse(state.accepted.get());
+                    testContext.completeNow();
+                })));
+    }
+
+    @Test
+    void rejectsEmptyClientIdWhenCleanSessionIsFalse(Vertx vertx, VertxTestContext testContext) {
+        ConnectHandler handler = createHandler(vertx, 300);
+        StubEndpointState state = new StubEndpointState();
+        MqttEndpoint endpoint = createStubEndpoint("", false, 60, state);
+
+        handler.handle(endpoint, new ConcurrentHashMap<>())
+                .onComplete(testContext.failing(err -> testContext.verify(() -> {
+                    assertEquals(MqttConnectReturnCode.CONNECTION_REFUSED_IDENTIFIER_REJECTED, state.rejectedCode.get());
+                    assertFalse(state.accepted.get());
+                    testContext.completeNow();
+                })));
+    }
+
+    @Test
+    void autoGeneratesClientIdWhenEmptyAndCleanSessionIsTrue(Vertx vertx, VertxTestContext testContext) {
+        ConnectHandler handler = createHandler(vertx, 300);
+        StubEndpointState state = new StubEndpointState();
+        MqttEndpoint endpoint = createStubEndpoint("", true, 60, state);
+        ConcurrentHashMap<String, ClientSession> localSessions = new ConcurrentHashMap<>();
+
+        handler.handle(endpoint, localSessions)
+                .onComplete(testContext.succeeding(session -> testContext.verify(() -> {
+                    assertNull(state.rejectedCode.get());
+                    assertTrue(state.accepted.get());
+                    assertNotNull(session.getClientId());
+                    assertTrue(session.getClientId().startsWith("dynamq-"),
+                            "Auto-generated ClientId should start with dynamq-: " + session.getClientId());
+                    assertTrue(localSessions.containsKey(session.getClientId()));
                     testContext.completeNow();
                 })));
     }

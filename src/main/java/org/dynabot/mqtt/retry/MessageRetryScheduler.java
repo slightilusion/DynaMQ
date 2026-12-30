@@ -166,6 +166,11 @@ public class MessageRetryScheduler {
                     messageId, session.getClientId());
             return;
         }
+        if (outboundDelivery != null && outboundDelivery.isBackpressured(session)) {
+            log.debug("Deferring retry of message {} - client {} is backpressured",
+                    messageId, session.getClientId());
+            return;
+        }
 
         // Update retry info
         pending.setSentAt(Instant.now());

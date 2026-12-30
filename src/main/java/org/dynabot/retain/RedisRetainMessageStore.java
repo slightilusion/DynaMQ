@@ -16,7 +16,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Redis-based implementation of RetainMessageStore.
@@ -37,22 +36,29 @@ public class RedisRetainMessageStore implements RetainMessageStore {
     private final RedisAPI directRedis;
     private final ObjectMapper objectMapper;
     private final String nodeId;
+    private final long retainTtlSeconds;
     private volatile RedisConnection pubSubConnection;
 
-    // Local cache for faster reads - high performance for million connections
-    private final ConcurrentHashMap<String, RetainedMessage> localCache = new ConcurrentHashMap<>();
+    // Bounded LRU local cache for faster reads - high performance for million connections
+    private final BoundedRetainCache localCache;
 
     public RedisRetainMessageStore(Vertx vertx, AppConfig config) {
         this.vertx = vertx;
         this.objectMapper = JsonUtils.getMapper();
         this.nodeId = config.getNodeName();
+        this.retainTtlSeconds = config.getRetainTtlSeconds();
+        this.localCache = new BoundedRetainCache(
+                config.getRetainMaxEntries(),
+                config.getRetainMaxPayloadBytes(),
+                config.getRetainTtlSeconds());
         this.redisClient = ResilientRedisClient.getShared(vertx, config);
         this.directRedis = null;
 
         // Subscribe to cache invalidation notifications
         subscribeToCacheSync();
 
-        log.info("Redis retain message store initialized with shared client and cluster sync");
+        log.info("Redis retain message store initialized with shared client, bounded cache (maxEntries={}, maxBytes={}, ttl={}s), and cluster sync",
+                config.getRetainMaxEntries(), config.getRetainMaxPayloadBytes(), retainTtlSeconds);
     }
 
     /**
@@ -64,6 +70,11 @@ public class RedisRetainMessageStore implements RetainMessageStore {
         this.directRedis = directRedis;
         this.objectMapper = new ObjectMapper();
         this.nodeId = nodeId;
+        this.retainTtlSeconds = 0L;
+        this.localCache = new BoundedRetainCache(
+                BoundedRetainCache.DEFAULT_MAX_ENTRIES,
+                BoundedRetainCache.DEFAULT_MAX_PAYLOAD_BYTES,
+                0L);
     }
 
     private RedisAPI redis() {
@@ -77,8 +88,21 @@ public class RedisRetainMessageStore implements RetainMessageStore {
         this.vertx = vertx;
         this.objectMapper = JsonUtils.getMapper();
         this.nodeId = config.getNodeName();
+        this.retainTtlSeconds = config.getRetainTtlSeconds();
+        this.localCache = new BoundedRetainCache(
+                config.getRetainMaxEntries(),
+                config.getRetainMaxPayloadBytes(),
+                config.getRetainTtlSeconds());
         this.redisClient = null;
         this.directRedis = redis;
+    }
+
+    int getLocalCacheSize() {
+        return localCache.size();
+    }
+
+    long getLocalCachePayloadBytes() {
+        return localCache.getCurrentPayloadBytes();
     }
 
     /**
@@ -183,12 +207,15 @@ public class RedisRetainMessageStore implements RetainMessageStore {
 
         try {
             String json = objectMapper.writeValueAsString(message);
-            return api.set(List.of(key, json))
+            Future<Response> writeFuture = retainTtlSeconds > 0
+                    ? api.setex(key, String.valueOf(retainTtlSeconds), json)
+                    : api.set(List.of(key, json));
+            return writeFuture
                     .onSuccess(v -> {
                         localCache.put(topic, message);
                         // Notify other nodes to invalidate their cache
                         publishCacheSync("store", topic);
-                        log.debug("Stored retain message in Redis for topic: {}", topic);
+                        log.debug("Stored retain message in Redis for topic: {} (ttl={}s)", topic, retainTtlSeconds);
                     })
                     .onFailure(err -> log.error("Failed to store retain message: {}", err.getMessage()))
                     .mapEmpty();

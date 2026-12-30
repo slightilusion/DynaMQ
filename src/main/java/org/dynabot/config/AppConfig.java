@@ -30,14 +30,23 @@ public class AppConfig {
     private final int maxConnections;
     private final int verticleInstances;
     private final boolean proxyProtocolEnabled;
+    private final int idleTimeoutSeconds;
+    private final boolean reusePort;
 
     // MQTT configuration
     private final int maxMessageSize;
+    private final int maxClientIdLength;
     private final int defaultQos;
     private final int keepAliveMax;
     private final int sessionExpiry;
     private final int maxInflightMessages;
     private final int maxQueuedMessages;
+    private final int maxSubscriptionsPerClient;
+    private final int outboundWriteQueueHighWaterMark;
+    private final int backpressureDisconnectThreshold;
+    private final int retainMaxEntries;
+    private final long retainMaxPayloadBytes;
+    private final long retainTtlSeconds;
     private final long retryIntervalMs;
     private final int maxRetries;
     private final int offlineQueueMaxSize;
@@ -140,15 +149,24 @@ public class AppConfig {
         this.verticleInstances = server.getInteger("verticle-instances",
                 Runtime.getRuntime().availableProcessors());
         this.proxyProtocolEnabled = server.getBoolean("proxy-protocol-enabled", false);
+        this.idleTimeoutSeconds = Math.max(0, server.getInteger("idle-timeout-seconds", 450));
+        this.reusePort = server.getBoolean("reuse-port", true);
 
         // MQTT
         JsonObject mqtt = dynamq.getJsonObject("mqtt", new JsonObject());
         this.maxMessageSize = mqtt.getInteger("max-message-size", 65536);
+        this.maxClientIdLength = Math.max(23, mqtt.getInteger("max-client-id-length", 128));
         this.defaultQos = mqtt.getInteger("default-qos", 1);
         this.keepAliveMax = mqtt.getInteger("keep-alive-max", 300);
         this.sessionExpiry = mqtt.getInteger("session-expiry", 86400);
         this.maxInflightMessages = mqtt.getInteger("max-inflight-messages", 20);
         this.maxQueuedMessages = mqtt.getInteger("max-queued-messages", 1000);
+        this.maxSubscriptionsPerClient = Math.max(0, mqtt.getInteger("max-subscriptions-per-client", 1000));
+        this.outboundWriteQueueHighWaterMark = Math.max(1, mqtt.getInteger("outbound-write-queue-high-water-mark", 256));
+        this.backpressureDisconnectThreshold = Math.max(0, mqtt.getInteger("backpressure-disconnect-threshold", 100));
+        this.retainMaxEntries = Math.max(1, mqtt.getInteger("retain-max-entries", 10000));
+        this.retainMaxPayloadBytes = Math.max(1024L, mqtt.getLong("retain-max-payload-bytes", 64L * 1024L * 1024L));
+        this.retainTtlSeconds = Math.max(0L, mqtt.getLong("retain-ttl-seconds", 86400L));
         this.retryIntervalMs = mqtt.getLong("retry-interval-ms", 10000L);
         this.maxRetries = mqtt.getInteger("max-retries", 3);
         this.offlineQueueMaxSize = mqtt.getInteger("offline-queue-max-size", 1000);

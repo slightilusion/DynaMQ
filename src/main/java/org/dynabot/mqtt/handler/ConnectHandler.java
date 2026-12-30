@@ -76,7 +76,9 @@ public class ConnectHandler {
         this.config = config;
         this.authProvider = authProvider;
         this.aclProvider = aclProvider != null ? aclProvider : new NoOpAclProvider();
-        this.outboundDelivery = outboundDelivery;
+        this.outboundDelivery = outboundDelivery != null
+                ? outboundDelivery
+                : new OutboundMessageDelivery(sessionManager, config);
         this.offlineMessageStore = offlineMessageStore;
     }
 
@@ -129,8 +131,17 @@ public class ConnectHandler {
                     "Invalid keep-alive: " + keepAliveSeconds + "s (max allowed: " + keepAliveMax + "s)");
         }
 
-        // Validate client ID
+        // Validate client ID per MQTT 3.1.1 [MQTT-3.1.3-7] and [MQTT-3.1.3-8]
         if (clientId == null || clientId.isEmpty()) {
+            if (!cleanSession) {
+                log.warn("Rejecting CONNECT with empty clientId and cleanSession=false ([MQTT-3.1.3-8])");
+                try {
+                    endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_IDENTIFIER_REJECTED);
+                } catch (IllegalStateException e) {
+                    log.debug("Endpoint already closed for empty clientId");
+                }
+                return Future.failedFuture("Empty clientId is not allowed when cleanSession=false");
+            }
             clientId = generateClientId();
             log.debug("Generated client ID: {}", clientId);
         }
@@ -265,14 +276,22 @@ public class ConnectHandler {
                                     .forEach((topic, qos) -> subscriptionManager.addSubscription(clientId, topic, qos));
                         }
 
-                        // Replay pending outbound QoS 1/2 packets if session was restored
-                        if (sessionPresent && outboundDelivery != null) {
-                            vertx.runOnContext(v -> outboundDelivery.replaySession(session));
-                        }
-
-                        // Drain any queued offline QoS 1/2 messages in FIFO order
-                        if (offlineMessageStore != null) {
-                            drainOfflineMessages(endpoint, session);
+                        // Replay pending outbound QoS 1/2 packets BEFORE draining offline messages
+                        // so freshly drained offline packets are not replayed a second time.
+                        boolean shouldReplay = sessionPresent && outboundDelivery != null;
+                        boolean shouldDrainOffline = offlineMessageStore != null;
+                        if (shouldReplay || shouldDrainOffline) {
+                            vertx.runOnContext(v -> {
+                                if (!session.isConnected() || session.getEndpoint() != endpoint) {
+                                    return;
+                                }
+                                if (shouldReplay) {
+                                    outboundDelivery.replaySession(session);
+                                }
+                                if (shouldDrainOffline) {
+                                    drainOfflineMessages(endpoint, session);
+                                }
+                            });
                         }
                     }
 
@@ -296,6 +315,9 @@ public class ConnectHandler {
     }
 
     private void drainOfflineMessages(MqttEndpoint endpoint, ClientSession session) {
+        if (!session.isConnected() || session.getEndpoint() != endpoint) {
+            return;
+        }
         String clientId = session.getClientId();
         offlineMessageStore.drain(clientId)
                 .onSuccess(messages -> {
@@ -304,19 +326,16 @@ public class ConnectHandler {
                     }
                     log.info("Draining {} offline messages for reconnected client {}", messages.size(), clientId);
                     for (OfflineMessage msg : messages) {
-                        if (!endpoint.isConnected()) {
+                        if (!session.isConnected() || session.getEndpoint() != endpoint) {
                             log.debug("Endpoint closed while draining offline messages for {}", clientId);
                             break;
                         }
-                        int qos = msg.getQos();
-                        int messageId = qos > 0 ? session.nextMessageId() : 0;
-                        endpoint.publish(
+                        outboundDelivery.deliver(
+                                session,
                                 msg.getTopic(),
                                 msg.getPayloadAsBuffer(),
-                                MqttQoS.valueOf(qos),
-                                false,
-                                msg.isRetain(),
-                                messageId);
+                                msg.getQos(),
+                                msg.isRetain());
                     }
                 })
                 .onFailure(err -> log.warn("Failed to drain offline messages for {}: {}", clientId, err.getMessage()));

@@ -142,4 +142,74 @@ class KafkaHardeningTest {
 
         assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));
     }
+
+    @Test
+    void commandConsumerEnforcesOutboundBackpressureForLocalSession(Vertx vertx, VertxTestContext testContext)
+            throws Throwable {
+        MetricsVerticle.resetInMemoryMetrics();
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("cluster", new JsonObject().put("enabled", false).put("node-name", "node-1"))
+                        .put("redis", new JsonObject().put("enabled", false))
+                        .put("kafka", new JsonObject().put("enabled", true))
+                        .put("mqtt", new JsonObject()
+                                .put("max-inflight-messages", 1)
+                                .put("max-queued-messages", 1)))));
+
+        SessionManager sessionManager = SessionManager.create(vertx, config);
+        java.util.List<String> published = new java.util.concurrent.CopyOnWriteArrayList<>();
+        io.vertx.mqtt.MqttEndpoint endpoint = (io.vertx.mqtt.MqttEndpoint) Proxy.newProxyInstance(
+                io.vertx.mqtt.MqttEndpoint.class.getClassLoader(),
+                new Class<?>[] { io.vertx.mqtt.MqttEndpoint.class },
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "clientIdentifier" -> "local-dev";
+                    case "isConnected" -> true;
+                    case "publish" -> {
+                        published.add((String) args[0]);
+                        yield Future.succeededFuture(1);
+                    }
+                    default -> null;
+                });
+
+        org.dynabot.session.ClientSession session = org.dynabot.session.ClientSession.builder()
+                .clientId("local-dev")
+                .cleanSession(true)
+                .endpoint(endpoint)
+                .context(vertx.getOrCreateContext())
+                .build();
+        session.ensureInitialized();
+        sessionManager.updateSession(session);
+
+        KafkaCommandConsumer consumer = new KafkaCommandConsumer(vertx, config, sessionManager, null);
+
+        for (int i = 1; i <= 3; i++) {
+            JsonObject cmd = new JsonObject()
+                    .put("clientId", "local-dev")
+                    .put("topic", "cmd/" + i)
+                    .put("payload", java.util.Base64.getEncoder().encodeToString(("p" + i).getBytes(StandardCharsets.UTF_8)))
+                    .put("qos", 1);
+            @SuppressWarnings("unchecked")
+            KafkaConsumerRecord<String, String> rec = (KafkaConsumerRecord<String, String>) Proxy.newProxyInstance(
+                    KafkaConsumerRecord.class.getClassLoader(),
+                    new Class<?>[] { KafkaConsumerRecord.class },
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "topic" -> "dynamq.commands";
+                        case "key" -> "local-dev";
+                        case "value" -> cmd.encode();
+                        case "partition" -> 0;
+                        case "offset" -> 1L;
+                        default -> null;
+                    });
+            consumer.handleMessage(rec);
+        }
+
+        vertx.setTimer(150, id -> testContext.verify(() -> {
+            assertEquals(1, published.size(), "Inflight cap=1 should allow only 1 immediate QoS 1 publish");
+            assertEquals(1, session.getPendingQueue().size(), "Second QoS 1 message should be queued");
+            assertEquals(1L, MetricsVerticle.getMessagesDropped(), "Third QoS 1 message should be dropped when queue full");
+            testContext.completeNow();
+        }));
+
+        assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));
+    }
 }

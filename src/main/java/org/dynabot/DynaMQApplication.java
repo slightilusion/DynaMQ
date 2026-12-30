@@ -27,6 +27,8 @@ import org.dynabot.config.AppConfig;
 import org.dynabot.kafka.KafkaCommandConsumer;
 import org.dynabot.metrics.MetricsVerticle;
 import org.dynabot.mqtt.MqttBrokerVerticle;
+import org.dynabot.retain.RedisRetainMessageStore;
+import org.dynabot.retain.RetainMessageStore;
 import org.dynabot.session.RedisSessionManager;
 import org.dynabot.session.ResilientRedisClient;
 import org.dynabot.session.SessionManager;
@@ -49,6 +51,7 @@ public class DynaMQApplication {
     private static SessionManager sharedSessionManager;
     private static SubscriptionManager sharedSubscriptionManager;
     private static ClusterMessageRouter sharedClusterRouter;
+    private static RetainMessageStore sharedRetainMessageStore;
     private static KafkaCommandConsumer kafkaCommandConsumer;
     private static String metricsDeploymentId;
     private static String mqttDeploymentId;
@@ -126,6 +129,9 @@ public class DynaMQApplication {
         }
         if (sharedClusterRouter != null) {
             sharedClusterRouter.stop();
+        }
+        if (sharedRetainMessageStore instanceof RedisRetainMessageStore) {
+            ((RedisRetainMessageStore) sharedRetainMessageStore).stop();
         }
         return shutdownAsync(vertx, kafkaCommandConsumer, nodeHealthMonitor, sharedSessionManager, deploymentIds);
     }
@@ -285,12 +291,13 @@ public class DynaMQApplication {
         sharedSubscriptionManager = createSharedSubscriptionManager(vertx, appConfig);
         sharedClusterRouter = new ClusterMessageRouter(
                 vertx, sharedSessionManager, sharedSubscriptionManager, appConfig);
+        sharedRetainMessageStore = RetainMessageStore.create(vertx, appConfig);
 
-        log.info("Initialized node-shared SessionManager, SubscriptionManager, and ClusterMessageRouter");
+        log.info("Initialized node-shared SessionManager, SubscriptionManager, ClusterMessageRouter, and RetainMessageStore");
     }
 
     public static SubscriptionManager createSharedSubscriptionManager(Vertx vertx, AppConfig config) {
-        SubscriptionManager subscriptionManager = SubscriptionManager.create(vertx);
+        SubscriptionManager subscriptionManager = SubscriptionManager.create(vertx, config);
         if (config.isRedisEnabled()) {
             try {
                 subscriptionManager.setRedisClient(ResilientRedisClient.getShared(vertx, config));
@@ -318,7 +325,8 @@ public class DynaMQApplication {
                 .setConfig(appConfig.getConfig());
 
         return vertx.deployVerticle(
-                () -> new MqttBrokerVerticle(sharedSessionManager, sharedSubscriptionManager, sharedClusterRouter),
+                () -> new MqttBrokerVerticle(sharedSessionManager, sharedSubscriptionManager, sharedClusterRouter,
+                        sharedRetainMessageStore),
                 options);
     }
 

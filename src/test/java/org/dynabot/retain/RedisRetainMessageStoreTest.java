@@ -83,4 +83,41 @@ class RedisRetainMessageStoreTest {
 
         assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));
     }
+
+    @Test
+    void persistsWithTtlAndBoundsLocalCacheWithEvictionMetrics(Vertx vertx, VertxTestContext ctx) {
+        org.dynabot.metrics.MetricsVerticle.resetInMemoryMetrics();
+        InMemoryRedisAPI redis = new InMemoryRedisAPI();
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("cluster", new JsonObject().put("node-name", "node-1"))
+                        .put("redis", new JsonObject().put("enabled", true))
+                        .put("mqtt", new JsonObject()
+                                .put("retain-max-entries", 2)
+                                .put("retain-max-payload-bytes", 1024)
+                                .put("retain-ttl-seconds", 60)))));
+
+        RedisRetainMessageStore store = new RedisRetainMessageStore(vertx, config, redis.api());
+
+        store.store("t/1", Buffer.buffer("one"), 0)
+                .compose(v -> store.store("t/2", Buffer.buffer("two"), 0))
+                .compose(v -> store.store("t/3", Buffer.buffer("three"), 0))
+                .compose(v -> {
+                    ctx.verify(() -> {
+                        assertEquals(2, store.getLocalCacheSize(), "Local cache must stay bounded to retainMaxEntries=2");
+                        assertTrue(org.dynabot.metrics.MetricsVerticle.getRetainEvictions() >= 1,
+                                "Eviction counter should increment when local cache evicts LRU entry");
+                    });
+                    // Advance Redis fake clock past 60s TTL and evict local cache to verify Redis expiry
+                    store.evictLocalCache("t/2");
+                    store.evictLocalCache("t/3");
+                    redis.advanceClockMillis(61_000L);
+                    return store.get("t/3");
+                })
+                .onComplete(ctx.succeeding(opt -> {
+                    ctx.verify(() -> assertTrue(opt.isEmpty(),
+                            "Retained message in Redis must expire after configured retainTtlSeconds"));
+                    ctx.completeNow();
+                }));
+    }
 }

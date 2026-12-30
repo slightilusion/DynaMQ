@@ -15,10 +15,12 @@ import org.dynabot.retain.RetainMessageStore;
 import org.dynabot.retain.RetainedMessage;
 import org.dynabot.session.ClientSession;
 import org.dynabot.session.SessionManager;
+import org.dynabot.subscription.SharedSubscription;
 import org.dynabot.subscription.SubscriptionManager;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Handles MQTT SUBSCRIBE and UNSUBSCRIBE messages.
@@ -70,9 +72,12 @@ public class SubscribeHandler {
                     // Send SUBACK
                     endpoint.subscribeAcknowledge(message.messageId(), grantedQosLevels);
 
-                    // Send retained messages for successful subscriptions
+                    // Send retained messages for successful non-shared subscriptions
+                    // (MQTT 5.0 Section 4.8.2: never send retained messages for shared subscriptions)
                     for (String topicFilter : successfulTopicFilters) {
-                        sendRetainedMessages(endpoint, session, topicFilter);
+                        if (!SharedSubscription.isSharedFilter(topicFilter)) {
+                            sendRetainedMessages(endpoint, session, topicFilter);
+                        }
                     }
 
                     // Update session
@@ -92,33 +97,45 @@ public class SubscribeHandler {
         String topicFilter = subscription.topicName();
         MqttQoS requestedQos = subscription.qualityOfService();
 
-        // Validate topic filter
+        // Validate topic filter (including $share/{group}/{filter} syntax)
         if (!isValidTopicFilter(topicFilter)) {
             log.warn("Invalid topic filter from {}: {}", session.getClientId(), topicFilter);
+            MetricsVerticle.incrementRejectedSubscriptions();
             grantedQosLevels.add(MqttQoS.FAILURE);
             return processSubscriptions(endpoint, session, subscriptions, index + 1, grantedQosLevels,
                     successfulTopicFilters);
         }
 
+        // For shared subscriptions, check ACL against the underlying topic filter
+        String aclTopicFilter = SharedSubscription.parse(topicFilter)
+                .map(SharedSubscription::getTopicFilter)
+                .orElse(topicFilter);
+
         // Check ACL permission for subscribe
         return aclProvider.checkPermission(session.getClientId(), session.getUsername(),
-                AclProvider.ACTION_SUBSCRIBE, topicFilter)
+                AclProvider.ACTION_SUBSCRIBE, aclTopicFilter)
                 .compose(allowed -> {
                     if (!allowed) {
                         log.warn("ACL denied SUBSCRIBE: client={}, topic={}", session.getClientId(), topicFilter);
+                        MetricsVerticle.incrementRejectedSubscriptions();
                         grantedQosLevels.add(MqttQoS.FAILURE);
                     } else {
-                        // Grant the requested QoS
                         MqttQoS grantedQos = requestedQos;
-                        grantedQosLevels.add(grantedQos);
+                        if (!subscriptionManager.tryAddSubscription(
+                                session.getClientId(), topicFilter, grantedQos.value())) {
+                            log.warn("Subscription cap exceeded for client {} on topic={} (max={})",
+                                    session.getClientId(), topicFilter,
+                                    subscriptionManager.getMaxSubscriptionsPerClient());
+                            MetricsVerticle.incrementRejectedSubscriptions();
+                            grantedQosLevels.add(MqttQoS.FAILURE);
+                        } else {
+                            grantedQosLevels.add(grantedQos);
+                            session.addSubscription(topicFilter, grantedQos.value());
+                            successfulTopicFilters.add(topicFilter);
 
-                        // Add subscription
-                        subscriptionManager.addSubscription(session.getClientId(), topicFilter, grantedQos.value());
-                        session.addSubscription(topicFilter, grantedQos.value());
-                        successfulTopicFilters.add(topicFilter);
-
-                        log.debug("Subscription added: client={}, topic={}, qos={}",
-                                session.getClientId(), topicFilter, grantedQos);
+                            log.debug("Subscription added: client={}, topic={}, qos={}",
+                                    session.getClientId(), topicFilter, grantedQos);
+                        }
                     }
                     return processSubscriptions(endpoint, session, subscriptions, index + 1, grantedQosLevels,
                             successfulTopicFilters);
@@ -201,31 +218,13 @@ public class SubscribeHandler {
     }
 
     /**
-     * Validate topic filter
+     * Validate topic filter (standard MQTT 3.1.1 filter or MQTT 5.0 {@code $share/{group}/{filter}}).
      */
     boolean isValidTopicFilter(String topicFilter) {
-        if (topicFilter == null || topicFilter.isEmpty() || topicFilter.indexOf('\u0000') >= 0) {
-            return false;
+        if (SharedSubscription.isSharedFilter(topicFilter)) {
+            Optional<SharedSubscription> parsed = SharedSubscription.parse(topicFilter);
+            return parsed.isPresent();
         }
-
-        // Check for invalid wildcard usage
-        String[] levels = topicFilter.split("/", -1);
-        for (int i = 0; i < levels.length; i++) {
-            String level = levels[i];
-
-            // # must be last level
-            if (level.contains("#")) {
-                if (!level.equals("#") || i != levels.length - 1) {
-                    return false;
-                }
-            }
-
-            // + must occupy entire level
-            if (level.contains("+") && !level.equals("+")) {
-                return false;
-            }
-        }
-
-        return true;
+        return SharedSubscription.isValidStandardTopicFilter(topicFilter);
     }
 }

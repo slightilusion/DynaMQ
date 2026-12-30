@@ -58,6 +58,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     // Unique identifier per verticle instance (deploymentID() is shared across instances)
     private final String verticleId = UUID.randomUUID().toString();
     private final boolean ownsSharedManagers;
+    private final boolean ownsRetainStore;
 
     // Local session storage (connections owned by this verticle instance)
     private final ConcurrentHashMap<String, ClientSession> localSessions = new ConcurrentHashMap<>();
@@ -88,17 +89,25 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     private final AtomicLong activeConnections = new AtomicLong(0);
     private final AtomicLong totalMessagesReceived = new AtomicLong(0);
     private final AtomicLong totalMessagesSent = new AtomicLong(0);
+    private Long idleSweepTimerId;
 
     public MqttBrokerVerticle() {
-        this(null, null, null);
+        this(null, null, null, null);
     }
 
     public MqttBrokerVerticle(SessionManager sessionManager, SubscriptionManager subscriptionManager,
             ClusterMessageRouter clusterRouter) {
+        this(sessionManager, subscriptionManager, clusterRouter, null);
+    }
+
+    public MqttBrokerVerticle(SessionManager sessionManager, SubscriptionManager subscriptionManager,
+            ClusterMessageRouter clusterRouter, RetainMessageStore retainMessageStore) {
         this.sessionManager = sessionManager;
         this.subscriptionManager = subscriptionManager;
         this.clusterRouter = clusterRouter;
+        this.retainMessageStore = retainMessageStore;
         this.ownsSharedManagers = (sessionManager == null && subscriptionManager == null && clusterRouter == null);
+        this.ownsRetainStore = (retainMessageStore == null);
     }
 
     @Override
@@ -117,6 +126,34 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
         // Start MQTT servers
         startMqttServers(startPromise);
+
+        // Enforce configured idleTimeoutSeconds on connected sessions
+        startIdleSweepTimer();
+    }
+
+    private void startIdleSweepTimer() {
+        int idleTimeoutSeconds = appConfig.getIdleTimeoutSeconds();
+        if (idleTimeoutSeconds <= 0) {
+            return;
+        }
+        long intervalMs = Math.max(1000L, Math.min(30_000L, idleTimeoutSeconds * 500L));
+        this.idleSweepTimerId = vertx.setPeriodic(intervalMs, id -> sweepIdleSessions(idleTimeoutSeconds));
+    }
+
+    void sweepIdleSessions(int idleTimeoutSeconds) {
+        if (idleTimeoutSeconds <= 0) {
+            return;
+        }
+        java.time.Instant cutoff = java.time.Instant.now().minusSeconds(idleTimeoutSeconds);
+        localSessions.values().forEach(session -> {
+            java.time.Instant lastActivity = session.getLastActivityAt();
+            MqttEndpoint ep = session.getEndpoint();
+            if (lastActivity != null && lastActivity.isBefore(cutoff) && ep != null && ep.isConnected()) {
+                log.warn("Closing idle MQTT connection for client {} (lastActivity={})",
+                        session.getClientId(), lastActivity);
+                ep.close();
+            }
+        });
     }
 
     private void startMqttServers(Promise<Void> startPromise) {
@@ -159,12 +196,53 @@ public class MqttBrokerVerticle extends AbstractVerticle {
                 });
     }
 
+    private MqttServerOptions createBaseServerOptions(int port) {
+        MqttServerOptions options = new MqttServerOptions();
+        options.setPort(port);
+        options.setMaxMessageSize(appConfig.getMaxMessageSize());
+        options.setMaxClientIdLength(appConfig.getMaxClientIdLength());
+        options.setReusePort(appConfig.isReusePort());
+        // Note: In Vert.x 4.5.11, NetServerImpl adds an IdleStateHandler named "idle" when
+        // NetServerOptions.idleTimeout > 0, and MqttServerImpl.initChannel() unconditionally
+        // adds another IdleStateHandler also named "idle" for timeoutOnConnect, causing
+        // IllegalArgumentException: Duplicate handler name: idle on every connection.
+        // We therefore configure timeoutOnConnect here and enforce idleTimeoutSeconds on
+        // connected sessions via MqttBrokerVerticle's periodic idle sweep.
+        int connectTimeout = appConfig.getIdleTimeoutSeconds() > 0
+                ? Math.min(10, appConfig.getIdleTimeoutSeconds())
+                : 10;
+        options.setTimeoutOnConnect(connectTimeout);
+        return options;
+    }
+
+    MqttServerOptions buildPlaintextServerOptions() {
+        MqttServerOptions options = createBaseServerOptions(appConfig.getServerPort());
+        options.setUseProxyProtocol(appConfig.isProxyProtocolEnabled());
+        return options;
+    }
+
+    MqttServerOptions buildWebSocketServerOptions() {
+        MqttServerOptions options = createBaseServerOptions(appConfig.getWebsocketPort());
+        options.setUseWebSocket(true);
+        return options;
+    }
+
+    MqttServerOptions buildWssServerOptions() {
+        MqttServerOptions wssOptions = createBaseServerOptions(appConfig.getWssPort());
+        wssOptions.setUseWebSocket(true);
+        SslConfigHelper.configureTls(wssOptions, appConfig);
+        return wssOptions;
+    }
+
+    MqttServerOptions buildSslServerOptions() {
+        MqttServerOptions sslOptions = createBaseServerOptions(appConfig.getSslPort());
+        sslOptions.setUseProxyProtocol(appConfig.isProxyProtocolEnabled());
+        SslConfigHelper.configureTls(sslOptions, appConfig);
+        return sslOptions;
+    }
+
     private io.vertx.core.Future<Void> startPlaintextServer() {
-        MqttServerOptions options = new MqttServerOptions()
-                .setPort(appConfig.getServerPort())
-                .setMaxMessageSize(appConfig.getMaxMessageSize())
-                .setTimeoutOnConnect(10)
-                .setUseProxyProtocol(appConfig.isProxyProtocolEnabled());
+        MqttServerOptions options = buildPlaintextServerOptions();
 
         mqttServer = MqttServer.create(vertx, options);
         mqttServer.endpointHandler(this::handleEndpoint);
@@ -180,11 +258,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
     private io.vertx.core.Future<Void> startWebSocketServer() {
         try {
-            MqttServerOptions wsOptions = new MqttServerOptions()
-                    .setPort(appConfig.getWebsocketPort())
-                    .setMaxMessageSize(appConfig.getMaxMessageSize())
-                    .setTimeoutOnConnect(10)
-                    .setUseWebSocket(true);
+            MqttServerOptions wsOptions = buildWebSocketServerOptions();
 
             this.wsServer = MqttServer.create(vertx, wsOptions);
             this.wsServer.endpointHandler(this::handleEndpoint);
@@ -204,13 +278,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
     private io.vertx.core.Future<Void> startWssServer() {
         try {
-            MqttServerOptions wssOptions = new MqttServerOptions()
-                    .setPort(appConfig.getWssPort())
-                    .setMaxMessageSize(appConfig.getMaxMessageSize())
-                    .setTimeoutOnConnect(10)
-                    .setUseWebSocket(true);
-
-            SslConfigHelper.configureTls(wssOptions, appConfig);
+            MqttServerOptions wssOptions = buildWssServerOptions();
 
             MqttServer wssServer = MqttServer.create(vertx, wssOptions);
             wssServer.endpointHandler(this::handleEndpoint);
@@ -230,13 +298,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
     private io.vertx.core.Future<Void> startSslServer() {
         try {
-            MqttServerOptions sslOptions = new MqttServerOptions()
-                    .setPort(appConfig.getSslPort())
-                    .setMaxMessageSize(appConfig.getMaxMessageSize())
-                    .setTimeoutOnConnect(10)
-                    .setUseProxyProtocol(appConfig.isProxyProtocolEnabled());
-
-            SslConfigHelper.configureTls(sslOptions, appConfig);
+            MqttServerOptions sslOptions = buildSslServerOptions();
 
             this.sslServer = MqttServer.create(vertx, sslOptions);
             this.sslServer.endpointHandler(this::handleEndpoint);
@@ -270,7 +332,11 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     public void stop(Promise<Void> stopPromise) {
         log.info("Stopping MqttBrokerVerticle: {}", deploymentID());
 
-        // Stop retry scheduler
+        // Stop idle sweep timer and retry scheduler
+        if (idleSweepTimerId != null) {
+            vertx.cancelTimer(idleSweepTimerId);
+            idleSweepTimerId = null;
+        }
         if (retryScheduler != null) {
             retryScheduler.stop();
         }
@@ -322,7 +388,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         if (aclProvider instanceof RedisAclProvider) {
             ((RedisAclProvider) aclProvider).stop();
         }
-        if (retainMessageStore instanceof RedisRetainMessageStore) {
+        if (ownsRetainStore && retainMessageStore instanceof RedisRetainMessageStore) {
             ((RedisRetainMessageStore) retainMessageStore).stop();
         }
 
@@ -353,6 +419,14 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         return wsServer;
     }
 
+    RetainMessageStore getRetainMessageStore() {
+        return retainMessageStore;
+    }
+
+    void setAppConfigForTest(AppConfig config) {
+        this.appConfig = config;
+    }
+
     void setServersForTest(MqttServer mqttServer, MqttServer sslServer, MqttServer wsServer) {
         this.mqttServer = mqttServer;
         this.sslServer = sslServer;
@@ -369,15 +443,17 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         }
 
         if (subscriptionManager == null) {
-            subscriptionManager = SubscriptionManager.create(vertx);
+            subscriptionManager = SubscriptionManager.create(vertx, appConfig);
             if (appConfig.isRedisEnabled()) {
                 subscriptionManager.setRedisClient(ResilientRedisClient.getShared(vertx, appConfig));
                 log.info("SubscriptionManager configured with shared ResilientRedisClient");
             }
         }
 
-        // Initialize retain message store
-        retainMessageStore = RetainMessageStore.create(vertx, appConfig);
+        // Use injected node-shared retain message store when provided; fall back to local creation if standalone
+        if (retainMessageStore == null) {
+            retainMessageStore = RetainMessageStore.create(vertx, appConfig);
+        }
 
         // Initialize shared outbound delivery helper
         outboundDelivery = new OutboundMessageDelivery(sessionManager, appConfig);

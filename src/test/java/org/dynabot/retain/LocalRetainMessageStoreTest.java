@@ -1,11 +1,13 @@
 package org.dynabot.retain;
 
 import io.vertx.core.buffer.Buffer;
+import org.dynabot.metrics.MetricsVerticle;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -15,6 +17,7 @@ class LocalRetainMessageStoreTest {
 
     @BeforeEach
     void setUp() {
+        MetricsVerticle.resetInMemoryMetrics();
         store = new LocalRetainMessageStore();
     }
 
@@ -64,5 +67,58 @@ class LocalRetainMessageStoreTest {
         List<RetainedMessage> exact = store.getMatching("office/floor1/temp").result();
         assertEquals(1, exact.size());
         assertEquals("22", exact.get(0).getPayloadAsBuffer().toString());
+    }
+
+    @Test
+    void evictsLeastRecentlyUsedEntriesWhenMaxEntriesExceeded() {
+        LocalRetainMessageStore bounded = new LocalRetainMessageStore(2, 1024L, 0L);
+        bounded.store("a/1", Buffer.buffer("v1"), 0);
+        bounded.store("a/2", Buffer.buffer("v2"), 0);
+
+        // Touch a/1 so a/2 becomes LRU
+        assertTrue(bounded.get("a/1").result().isPresent());
+
+        bounded.store("a/3", Buffer.buffer("v3"), 0);
+
+        assertEquals(2, bounded.getRetainCount());
+        assertTrue(bounded.get("a/1").result().isPresent());
+        assertTrue(bounded.get("a/2").result().isEmpty(), "LRU entry a/2 should be evicted");
+        assertTrue(bounded.get("a/3").result().isPresent());
+        assertEquals(1L, MetricsVerticle.getRetainEvictions());
+    }
+
+    @Test
+    void evictsEntriesWhenPayloadByteBudgetExceededAndRejectsOversizedPayload() {
+        LocalRetainMessageStore bounded = new LocalRetainMessageStore(10, 10L, 0L);
+        bounded.store("b/1", Buffer.buffer("12345"), 0);
+        bounded.store("b/2", Buffer.buffer("67890"), 0);
+        assertEquals(2, bounded.getRetainCount());
+
+        // Storing 6 bytes must evict b/1 (5 bytes) and b/2 (5 bytes) to fit <= 10 bytes
+        bounded.store("b/3", Buffer.buffer("abcdef"), 0);
+        assertTrue(bounded.get("b/3").result().isPresent());
+        assertTrue(bounded.get("b/1").result().isEmpty());
+        assertTrue(MetricsVerticle.getRetainEvictions() >= 1);
+
+        long evictionsBeforeOversize = MetricsVerticle.getRetainEvictions();
+        bounded.store("b/oversize", Buffer.buffer("0123456789ABCDEF"), 0);
+        assertTrue(bounded.get("b/oversize").result().isEmpty(),
+                "Single payload exceeding maxPayloadBytes must not be stored");
+        assertEquals(evictionsBeforeOversize + 1, MetricsVerticle.getRetainEvictions());
+    }
+
+    @Test
+    void expiresRetainedMessagesAfterTtl() {
+        AtomicLong now = new AtomicLong(1_000_000L);
+        LocalRetainMessageStore ttlStore = new LocalRetainMessageStore(10, 1024L, 10L, now::get);
+
+        ttlStore.store("ttl/topic", Buffer.buffer("hello"), 1);
+        assertTrue(ttlStore.get("ttl/topic").result().isPresent());
+        assertEquals(1, ttlStore.getMatching("ttl/#").result().size());
+
+        now.addAndGet(11_000L);
+        assertTrue(ttlStore.get("ttl/topic").result().isEmpty(), "Expired entry should not be returned by get");
+        assertTrue(ttlStore.getMatching("ttl/#").result().isEmpty(), "Expired entry should not be returned by getMatching");
+        assertTrue(MetricsVerticle.getRetainEvictions() >= 1);
     }
 }

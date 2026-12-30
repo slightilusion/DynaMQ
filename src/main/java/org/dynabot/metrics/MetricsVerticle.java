@@ -48,6 +48,10 @@ public class MetricsVerticle extends AbstractVerticle {
     private static volatile Counter messagesQos2Counter;
     private static volatile Counter kafkaPublishSuccessCounter;
     private static volatile Counter kafkaPublishFailedCounter;
+    private static volatile Counter messagesDroppedCounter;
+    private static volatile Counter backpressureDisconnectsCounter;
+    private static volatile Counter retainEvictionsCounter;
+    private static volatile Counter rejectedSubscriptionsCounter;
 
     // Micrometer Timers for latency histograms
     private static volatile Timer mqttPublishLatencyTimer;
@@ -81,6 +85,10 @@ public class MetricsVerticle extends AbstractVerticle {
     private static final AtomicLong kafkaPublishSuccess = new AtomicLong(0);
     private static final AtomicLong kafkaPublishFailed = new AtomicLong(0);
     private static final AtomicLong kafkaBackpressureRejected = new AtomicLong(0);
+    private static final AtomicLong messagesDropped = new AtomicLong(0);
+    private static final AtomicLong backpressureDisconnects = new AtomicLong(0);
+    private static final AtomicLong retainEvictions = new AtomicLong(0);
+    private static final AtomicLong rejectedSubscriptions = new AtomicLong(0);
 
     // Rate calculation (ephemeral)
     private static final AtomicLong lastMessagesReceived = new AtomicLong(0);
@@ -276,6 +284,18 @@ public class MetricsVerticle extends AbstractVerticle {
         Gauge.builder("dynamq.kafka.publish.backpressure.rejected", kafkaBackpressureRejected, AtomicLong::get)
                 .description("Kafka publishes rejected due to producer write queue backpressure")
                 .register(registry);
+        messagesDroppedCounter = Counter.builder("dynamq.messages.dropped.total")
+                .description("Total number of outbound MQTT messages dropped due to backpressure or full queues")
+                .register(registry);
+        backpressureDisconnectsCounter = Counter.builder("dynamq.connections.backpressure.disconnects")
+                .description("Total number of clients disconnected due to sustained outbound backpressure")
+                .register(registry);
+        retainEvictionsCounter = Counter.builder("dynamq.retain.evictions.total")
+                .description("Total number of retained messages evicted due to capacity, byte budget, or TTL")
+                .register(registry);
+        rejectedSubscriptionsCounter = Counter.builder("dynamq.subscriptions.rejected.total")
+                .description("Total number of subscriptions rejected due to cap, ACL, or invalid filter")
+                .register(registry);
 
         // Latency histogram timers
         mqttPublishLatencyTimer = Timer.builder("dynamq.mqtt.publish.latency")
@@ -444,6 +464,26 @@ public class MetricsVerticle extends AbstractVerticle {
         incrementAndPersist(kafkaBackpressureRejected, "kafkaBackpressureRejected");
     }
 
+    public static void incrementMessagesDropped() {
+        incrementAndPersist(messagesDropped, "messagesDropped");
+        incrementCounter(messagesDroppedCounter);
+    }
+
+    public static void incrementBackpressureDisconnects() {
+        incrementAndPersist(backpressureDisconnects, "backpressureDisconnects");
+        incrementCounter(backpressureDisconnectsCounter);
+    }
+
+    public static void incrementRetainEvictions() {
+        incrementAndPersist(retainEvictions, "retainEvictions");
+        incrementCounter(retainEvictionsCounter);
+    }
+
+    public static void incrementRejectedSubscriptions() {
+        incrementAndPersist(rejectedSubscriptions, "rejectedSubscriptions");
+        incrementCounter(rejectedSubscriptionsCounter);
+    }
+
     public static void incrementSubscriptions(int count) {
         if (count <= 0) {
             return;
@@ -491,6 +531,10 @@ public class MetricsVerticle extends AbstractVerticle {
         kafkaPublishSuccess.set(0);
         kafkaPublishFailed.set(0);
         kafkaBackpressureRejected.set(0);
+        messagesDropped.set(0);
+        backpressureDisconnects.set(0);
+        retainEvictions.set(0);
+        rejectedSubscriptions.set(0);
         pendingDeltas.clear();
     }
 
@@ -541,6 +585,22 @@ public class MetricsVerticle extends AbstractVerticle {
 
     public static long getKafkaBackpressureRejected() {
         return kafkaBackpressureRejected.get();
+    }
+
+    public static long getMessagesDropped() {
+        return messagesDropped.get();
+    }
+
+    public static long getBackpressureDisconnects() {
+        return backpressureDisconnects.get();
+    }
+
+    public static long getRetainEvictions() {
+        return retainEvictions.get();
+    }
+
+    public static long getRejectedSubscriptions() {
+        return rejectedSubscriptions.get();
     }
 
     public static double getReceiveRate() {

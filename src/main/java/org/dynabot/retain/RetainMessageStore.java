@@ -21,7 +21,7 @@ public interface RetainMessageStore {
         if (config.isRedisEnabled()) {
             return new RedisRetainMessageStore(vertx, config);
         } else {
-            return new LocalRetainMessageStore();
+            return new LocalRetainMessageStore(config);
         }
     }
 
