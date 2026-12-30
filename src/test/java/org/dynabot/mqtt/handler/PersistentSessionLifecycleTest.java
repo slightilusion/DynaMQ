@@ -424,4 +424,58 @@ class PersistentSessionLifecycleTest {
                     });
                 }));
     }
+
+    @Test
+    void replayRestoredInflightBeforeDrainingOfflineMessagesWithoutDuplicates(Vertx vertx, VertxTestContext ctx) {
+        AppConfig config = createConfig("local-node", false, false);
+        LocalSessionManager sessionManager = new LocalSessionManager();
+        LocalOfflineMessageStore offlineStore = new LocalOfflineMessageStore(10);
+        SubscriptionManager subscriptionManager = SubscriptionManager.create(vertx);
+
+        PublishHandler publishHandler = new PublishHandler(
+                vertx, sessionManager, subscriptionManager, config,
+                new LocalRetainMessageStore(), null, new NoOpAclProvider(), null, offlineStore);
+        DisconnectHandler disconnectHandler = new DisconnectHandler(
+                vertx, sessionManager, subscriptionManager, publishHandler);
+        ConnectHandler connectHandler = new ConnectHandler(
+                vertx, sessionManager, subscriptionManager, config, new NoOpAuthProvider(), offlineStore);
+
+        ConcurrentHashMap<String, ClientSession> localSessions = new ConcurrentHashMap<>();
+        FakeEndpoint ep1 = new FakeEndpoint("replay-order-client", false, null);
+        FakeEndpoint ep2 = new FakeEndpoint("replay-order-client", false, null);
+
+        connectHandler.handle(ep1.proxy, localSessions)
+                .compose(s1 -> {
+                    subscriptionManager.addSubscription("replay-order-client", "orders/+", 1);
+                    s1.addSubscription("orders/+", 1);
+                    s1.getPendingQoS1().put(1, ClientSession.PendingMessage.builder()
+                            .messageId(1)
+                            .topic("orders/1")
+                            .payload("inflight-1".getBytes(StandardCharsets.UTF_8))
+                            .qos(1)
+                            .retain(false)
+                            .state(ClientSession.DeliveryState.WAIT_PUBACK)
+                            .sequence(s1.nextSequence())
+                            .build());
+                    return disconnectHandler.handle(ep1.proxy, s1, false);
+                })
+                .compose(v -> publishHandler.publishInternal("pub", "orders/2", Buffer.buffer("offline-2"),
+                        MqttQoS.AT_LEAST_ONCE, false))
+                .compose(v -> connectHandler.handle(ep2.proxy, localSessions))
+                .onComplete(ctx.succeeding(s2 -> {
+                    vertx.setTimer(50, id -> {
+                        ctx.verify(() -> {
+                            assertTrue(ep2.lastSessionPresent.get());
+                            assertEquals(2, ep2.received.size(),
+                                    "Expected 1 replayed inflight message + 1 drained offline message without duplicates, got: "
+                                            + ep2.received.stream().map(r -> r.payload).toList());
+                            assertEquals("inflight-1", ep2.received.get(0).payload,
+                                    "Restored inflight message must be replayed first");
+                            assertEquals("offline-2", ep2.received.get(1).payload,
+                                    "Offline message must be drained after replay without being replayed again");
+                        });
+                        ctx.completeNow();
+                    });
+                }));
+    }
 }

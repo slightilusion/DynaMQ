@@ -276,14 +276,22 @@ public class ConnectHandler {
                                     .forEach((topic, qos) -> subscriptionManager.addSubscription(clientId, topic, qos));
                         }
 
-                        // Replay pending outbound QoS 1/2 packets if session was restored
-                        if (sessionPresent && outboundDelivery != null) {
-                            vertx.runOnContext(v -> outboundDelivery.replaySession(session));
-                        }
-
-                        // Drain any queued offline QoS 1/2 messages in FIFO order
-                        if (offlineMessageStore != null) {
-                            drainOfflineMessages(endpoint, session);
+                        // Replay pending outbound QoS 1/2 packets BEFORE draining offline messages
+                        // so freshly drained offline packets are not replayed a second time.
+                        boolean shouldReplay = sessionPresent && outboundDelivery != null;
+                        boolean shouldDrainOffline = offlineMessageStore != null;
+                        if (shouldReplay || shouldDrainOffline) {
+                            vertx.runOnContext(v -> {
+                                if (!session.isConnected() || session.getEndpoint() != endpoint) {
+                                    return;
+                                }
+                                if (shouldReplay) {
+                                    outboundDelivery.replaySession(session);
+                                }
+                                if (shouldDrainOffline) {
+                                    drainOfflineMessages(endpoint, session);
+                                }
+                            });
                         }
                     }
 
@@ -307,6 +315,9 @@ public class ConnectHandler {
     }
 
     private void drainOfflineMessages(MqttEndpoint endpoint, ClientSession session) {
+        if (!session.isConnected() || session.getEndpoint() != endpoint) {
+            return;
+        }
         String clientId = session.getClientId();
         offlineMessageStore.drain(clientId)
                 .onSuccess(messages -> {
@@ -315,7 +326,7 @@ public class ConnectHandler {
                     }
                     log.info("Draining {} offline messages for reconnected client {}", messages.size(), clientId);
                     for (OfflineMessage msg : messages) {
-                        if (!endpoint.isConnected()) {
+                        if (!session.isConnected() || session.getEndpoint() != endpoint) {
                             log.debug("Endpoint closed while draining offline messages for {}", clientId);
                             break;
                         }
