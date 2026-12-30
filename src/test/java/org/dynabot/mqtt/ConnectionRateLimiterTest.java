@@ -45,7 +45,7 @@ class ConnectionRateLimiterTest {
                 .put("dynamq", new JsonObject()
                         .put("server", server)
                         .put("admin", new JsonObject()
-                                .put("auth", new JsonObject().put("api-key", "test-key"))
+                                .put("auth", new JsonObject().put("api-key", "test-admin-key-0123456789abcdef0123"))
                                 .put("rate-limit", rateLimit)));
         return new AppConfig(root);
     }
@@ -177,7 +177,7 @@ class ConnectionRateLimiterTest {
     void appConfigParsesProxyProtocolAndTrustedProxies() {
         AppConfig defaults = new AppConfig(new JsonObject().put("dynamq", new JsonObject()
                 .put("admin", new JsonObject()
-                        .put("auth", new JsonObject().put("api-key", "test-key")))));
+                        .put("auth", new JsonObject().put("api-key", "test-admin-key-0123456789abcdef0123")))));
         assertFalse(defaults.isProxyProtocolEnabled());
         assertTrue(defaults.getTrustedProxies().isEmpty());
 

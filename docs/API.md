@@ -6,10 +6,11 @@ Base URL (default): `http://localhost:8080` (configurable via `dynamq.admin.port
 
 All `/api/admin/*` endpoints are protected by `AdminAuthHandler` when `dynamq.admin.auth.enabled` is `true` (enabled by default in `application.yml`).
 
-Supply the API key configured via `dynamq.admin.auth.api-key` (or `ADMIN_API_KEY`) using either:
+Supply the API key configured via `dynamq.admin.auth.api-key` (or `ADMIN_API_KEY`, minimum 32 characters) using the `X-API-Key` HTTP header:
 
-- **HTTP Header (recommended)**: `X-API-Key: <your-api-key>`
-- **Query Parameter**: `?api-key=<your-api-key>`
+- **HTTP Header**: `X-API-Key: <your-api-key>`
+
+Query-parameter authentication (`?api-key=...`) is rejected with `401 Unauthorized` to prevent secrets from leaking into URLs, browser history, or access logs.
 
 `GET /health` does **not** require authentication.
 

@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.*;
 @ExtendWith(VertxExtension.class)
 class AdminAuthHandlerTest {
 
-    private static final String VALID_API_KEY = "test-admin-api-key-987654";
+    private static final String VALID_API_KEY = "test-admin-api-key-0123456789abcdef";
 
     private HttpServer server;
     private int port;
@@ -86,8 +86,8 @@ class AdminAuthHandlerTest {
 
     @Test
     void enforcesRbacRolesAndAttachesActorMetadata(Vertx vertx, VertxTestContext testContext) {
-        String adminKey = "rbac-admin-secret-123";
-        String viewerKey = "rbac-viewer-secret-456";
+        String adminKey = "rbac-admin-secret-123-0123456789abcd";
+        String viewerKey = "rbac-viewer-secret-456-0123456789abc";
         JsonObject rawConfig = new JsonObject()
                 .put("dynamq", new JsonObject()
                         .put("admin", new JsonObject()

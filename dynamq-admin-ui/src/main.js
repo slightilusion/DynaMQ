@@ -6,7 +6,7 @@ import * as ElementPlusIconsVue from '@element-plus/icons-vue'
 import axios from 'axios'
 import App from './App.vue'
 import router from './router'
-import { getAdminApiKey } from './api'
+import { getAdminApiKey, notifyAuthRequired } from './api'
 
 // Attach runtime operator API key from sessionStorage or runtime config if configured
 // (otherwise rely on a reverse proxy to inject X-API-Key server-side)
@@ -25,6 +25,7 @@ axios.interceptors.response.use(
     error => {
         if (error.response?.status === 401 || error.response?.status === 403) {
             console.error('API Authentication failed. Check API key.')
+            notifyAuthRequired(error.response.status)
         }
         return Promise.reject(error)
     }

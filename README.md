@@ -142,7 +142,7 @@ dynamq:
     path: /metrics
 ```
 
-Runtime environment overrides supported by `AppConfig`: `NODE_NAME`, `HOSTNAME`, `MQTT_PORT`, `ADMIN_PORT`, `REDIS_HOST`, `REDIS_PORT`, `ADMIN_API_KEY`, `SSL_CERT_PATH`, `SSL_KEY_PATH`, and `SSL_KEY_PASSWORD`.
+Runtime environment overrides supported by `AppConfig`: `NODE_NAME`, `HOSTNAME`, `MQTT_PORT`, `ADMIN_PORT`, `REDIS_HOST`, `REDIS_PORT`, `ADMIN_API_KEY` (minimum 32 characters when admin auth is enabled), `ADMIN_CORS_ALLOWED_ORIGINS`, `ADMIN_CORS_ORIGINS`, `SSL_CERT_PATH`, `SSL_KEY_PATH`, and `SSL_KEY_PASSWORD`.
 
 ## 📊 Monitoring
 
