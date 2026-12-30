@@ -6,6 +6,7 @@ import io.vertx.core.json.Json;
 import io.vertx.redis.client.*;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
+import org.dynabot.session.ResilientRedisClient;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -14,7 +15,7 @@ import java.util.stream.Collectors;
 /**
  * Manages data routing rules for MQTT to Kafka forwarding.
  * Routes are stored in Redis for persistence and cluster sharing.
- * Uses Redis PubSub for cross-node cache synchronization.
+ * Uses Redis PubSub for cross-node and same-node verticle cache synchronization.
  */
 @Slf4j
 public class RouteManager {
@@ -25,45 +26,62 @@ public class RouteManager {
     private final Vertx vertx;
     private final AppConfig config;
     private final String nodeId;
-    private final ConcurrentHashMap<String, DataRoute> routeCache = new ConcurrentHashMap<>();
-    private RedisAPI redisAPI;
-    private boolean redisEnabled;
+    private final String instanceId = UUID.randomUUID().toString();
+    private volatile Map<String, DataRoute> routeCache = new ConcurrentHashMap<>();
+    private final ResilientRedisClient redisClient;
+    private final RedisAPI directRedis;
+    private volatile RedisConnection pubSubConnection;
+    private final boolean redisEnabled;
 
     public RouteManager(Vertx vertx, AppConfig config) {
         this.vertx = vertx;
         this.config = config;
         this.nodeId = config.getNodeName();
         this.redisEnabled = config.isRedisEnabled();
+        this.directRedis = null;
 
         if (redisEnabled) {
-            initRedis();
+            this.redisClient = ResilientRedisClient.getShared(vertx, config);
+            loadRoutes();
+            subscribeToRouteSync();
+        } else {
+            this.redisClient = null;
         }
 
-        log.info("RouteManager initialized (redis={})", redisEnabled);
-    }
-
-    private void initRedis() {
-        RedisOptions options = new RedisOptions()
-                .setConnectionString(config.getRedisConnectionString());
-        Redis redis = Redis.createClient(vertx, options);
-        this.redisAPI = RedisAPI.api(redis);
-
-        // Load routes from Redis on startup
-        loadRoutes();
-
-        // Subscribe to route sync channel
-        subscribeToRouteSync();
+        log.info("RouteManager initialized (redis={}, instanceId={})", redisEnabled, instanceId);
     }
 
     /**
-     * Subscribe to route sync notifications from other nodes
+     * Package-private constructor for unit testing with an injected RedisAPI.
+     */
+    RouteManager(Vertx vertx, AppConfig config, RedisAPI directRedis) {
+        this.vertx = vertx;
+        this.config = config;
+        this.nodeId = config.getNodeName();
+        this.redisEnabled = directRedis != null;
+        this.redisClient = null;
+        this.directRedis = directRedis;
+    }
+
+    private RedisAPI redis() {
+        return directRedis != null ? directRedis : (redisClient != null ? redisClient.api() : null);
+    }
+
+    public String getInstanceId() {
+        return instanceId;
+    }
+
+    /**
+     * Subscribe to route sync notifications from other verticles and nodes
      */
     private void subscribeToRouteSync() {
-        RedisOptions options = new RedisOptions()
-                .setConnectionString(config.getRedisConnectionString());
+        if (redisClient == null) {
+            return;
+        }
 
-        Redis.createClient(vertx, options).connect()
+        redisClient.createPubSubConnection()
                 .onSuccess(conn -> {
+                    this.pubSubConnection = conn;
                     conn.handler(message -> {
                         if (message != null && message.size() >= 3) {
                             String type = message.get(0).toString();
@@ -75,27 +93,30 @@ public class RouteManager {
                     });
 
                     RedisAPI.api(conn).subscribe(List.of(ROUTES_SYNC_CHANNEL))
-                            .onSuccess(v -> log.info("Subscribed to route sync channel"))
+                            .onSuccess(v -> log.info("Subscribed to route sync channel (instance={})", instanceId))
                             .onFailure(err -> log.error("Failed to subscribe to route sync", err));
                 })
                 .onFailure(err -> log.error("Failed to connect for route sync", err));
     }
 
     /**
-     * Handle route sync message from another node
+     * Handle route sync message from another instance (same node or remote node).
+     * Ignores only messages originating from this exact RouteManager instance.
      */
-    private void handleSyncMessage(String payload) {
+    void handleSyncMessage(String payload) {
         try {
             io.vertx.core.json.JsonObject msg = new io.vertx.core.json.JsonObject(payload);
+            String sourceInstance = msg.getString("sourceInstance");
             String sourceNode = msg.getString("sourceNode");
 
-            // Ignore messages from self
-            if (nodeId.equals(sourceNode)) {
+            // Ignore messages from this exact RouteManager instance only
+            if (sourceInstance != null && instanceId.equals(sourceInstance)) {
                 return;
             }
 
             String action = msg.getString("action");
-            log.debug("Received route sync: action={}, from={}", action, sourceNode);
+            log.debug("Received route sync: action={}, fromNode={}, fromInstance={}",
+                    action, sourceNode, sourceInstance);
 
             // Reload routes from Redis to get the latest data
             loadRoutes();
@@ -105,10 +126,11 @@ public class RouteManager {
     }
 
     /**
-     * Publish route sync notification to other nodes
+     * Publish route sync notification to other verticles and nodes
      */
     private void publishRouteSync(String action, String routeId) {
-        if (!redisEnabled || redisAPI == null) {
+        RedisAPI api = redis();
+        if (!redisEnabled || api == null) {
             return;
         }
 
@@ -116,36 +138,40 @@ public class RouteManager {
                 .put("action", action)
                 .put("routeId", routeId)
                 .put("sourceNode", nodeId)
+                .put("sourceInstance", instanceId)
                 .put("timestamp", System.currentTimeMillis());
 
-        redisAPI.publish(ROUTES_SYNC_CHANNEL, msg.encode())
+        api.publish(ROUTES_SYNC_CHANNEL, msg.encode())
                 .onSuccess(v -> log.debug("Published route sync: action={}, routeId={}", action, routeId))
                 .onFailure(err -> log.error("Failed to publish route sync", err));
     }
 
     /**
-     * Load all routes from Redis into cache
+     * Load all routes from Redis into a new map and swap the cache reference atomically,
+     * so concurrent readers never observe an empty cache mid-reload.
      */
     public Future<Void> loadRoutes() {
-        if (!redisEnabled || redisAPI == null) {
+        RedisAPI api = redis();
+        if (!redisEnabled || api == null) {
             return Future.succeededFuture();
         }
 
-        return redisAPI.hgetall(ROUTES_KEY)
+        return api.hgetall(ROUTES_KEY)
                 .onSuccess(response -> {
-                    routeCache.clear();
+                    ConcurrentHashMap<String, DataRoute> newCache = new ConcurrentHashMap<>();
                     if (response != null && response.size() > 0) {
                         for (String key : response.getKeys()) {
                             try {
                                 String json = response.get(key).toString();
                                 DataRoute route = Json.decodeValue(json, DataRoute.class);
-                                routeCache.put(route.getId(), route);
+                                newCache.put(route.getId(), route);
                             } catch (Exception e) {
                                 log.warn("Failed to parse route {}: {}", key, e.getMessage());
                             }
                         }
                     }
-                    log.info("Loaded {} routes from Redis", routeCache.size());
+                    this.routeCache = newCache;
+                    log.info("Loaded {} routes from Redis (instance={})", newCache.size(), instanceId);
                 })
                 .onFailure(err -> log.error("Failed to load routes: {}", err.getMessage()))
                 .mapEmpty();
@@ -176,11 +202,12 @@ public class RouteManager {
 
         routeCache.put(route.getId(), route);
 
-        if (redisEnabled && redisAPI != null) {
+        RedisAPI api = redis();
+        if (redisEnabled && api != null) {
             String json = Json.encode(route);
-            return redisAPI.hset(Arrays.asList(ROUTES_KEY, route.getId(), json))
+            return api.hset(Arrays.asList(ROUTES_KEY, route.getId(), json))
                     .map(r -> {
-                        // Notify other nodes
+                        // Notify other instances and nodes
                         publishRouteSync("save", route.getId());
                         return route;
                     })
@@ -196,10 +223,11 @@ public class RouteManager {
     public Future<Boolean> deleteRoute(String id) {
         DataRoute removed = routeCache.remove(id);
 
-        if (redisEnabled && redisAPI != null) {
-            return redisAPI.hdel(Arrays.asList(ROUTES_KEY, id))
+        RedisAPI api = redis();
+        if (redisEnabled && api != null) {
+            return api.hdel(Arrays.asList(ROUTES_KEY, id))
                     .map(r -> {
-                        // Notify other nodes
+                        // Notify other instances and nodes
                         publishRouteSync("delete", id);
                         return removed != null;
                     })
@@ -260,5 +288,20 @@ public class RouteManager {
         return (int) routeCache.values().stream()
                 .filter(DataRoute::isEnabled)
                 .count();
+    }
+
+    /**
+     * Close the dedicated Pub/Sub connection for route sync.
+     */
+    public void stop() {
+        RedisConnection conn = pubSubConnection;
+        pubSubConnection = null;
+        if (conn != null) {
+            try {
+                conn.close();
+            } catch (Exception e) {
+                log.debug("Error closing route sync connection: {}", e.getMessage());
+            }
+        }
     }
 }

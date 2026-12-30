@@ -2,11 +2,10 @@ package org.dynabot.auth;
 
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.redis.client.Redis;
 import io.vertx.redis.client.RedisAPI;
-import io.vertx.redis.client.RedisOptions;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
+import org.dynabot.session.ResilientRedisClient;
 
 import java.util.List;
 
@@ -21,28 +20,30 @@ public class RedisAuthProvider implements AuthProvider {
     private static final String USER_KEY_PREFIX = "dynamq:user:";
 
     private final Vertx vertx;
-    private final RedisAPI redis;
+    private final ResilientRedisClient redisClient;
+    private final RedisAPI directRedis;
     private final PasswordHasher passwordHasher;
     private final boolean allowLegacyPlaintext;
 
     public RedisAuthProvider(Vertx vertx, AppConfig config) {
-        this(vertx, createRedisApi(vertx, config), config);
+        this(vertx, ResilientRedisClient.getShared(vertx, config), null, config);
     }
 
     public RedisAuthProvider(Vertx vertx, RedisAPI redis, AppConfig config) {
+        this(vertx, null, redis, config);
+    }
+
+    private RedisAuthProvider(Vertx vertx, ResilientRedisClient redisClient, RedisAPI directRedis, AppConfig config) {
         this.vertx = vertx;
-        this.redis = redis;
+        this.redisClient = redisClient;
+        this.directRedis = directRedis;
         this.passwordHasher = new PasswordHasher(config.getAuthBcryptCost());
         this.allowLegacyPlaintext = config.isAuthAllowLegacyPlaintext();
         log.info("Redis auth provider initialized (allowLegacyPlaintext={})", allowLegacyPlaintext);
     }
 
-    private static RedisAPI createRedisApi(Vertx vertx, AppConfig config) {
-        RedisOptions options = new RedisOptions()
-                .setConnectionString(config.getRedisConnectionString())
-                .setMaxPoolSize(config.getRedisMaxPoolSize());
-        Redis client = Redis.createClient(vertx, options);
-        return RedisAPI.api(client);
+    private RedisAPI getRedis() {
+        return directRedis != null ? directRedis : (redisClient != null ? redisClient.api() : null);
     }
 
     private record VerificationOutcome(AuthResult result, String migratedHash) {
@@ -52,6 +53,11 @@ public class RedisAuthProvider implements AuthProvider {
     public Future<AuthResult> authenticate(String clientId, String username, String password) {
         if (username == null || password == null) {
             return Future.succeededFuture(AuthResult.failed("Missing username or password"));
+        }
+
+        RedisAPI redis = getRedis();
+        if (redis == null) {
+            return Future.succeededFuture(AuthResult.failed("Authentication service unavailable"));
         }
 
         String key = USER_KEY_PREFIX + username;
@@ -121,6 +127,10 @@ public class RedisAuthProvider implements AuthProvider {
         if (username == null || username.isEmpty() || password == null) {
             return Future.failedFuture(new IllegalArgumentException("Username and password must not be null/empty"));
         }
+        RedisAPI redis = getRedis();
+        if (redis == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
         String key = USER_KEY_PREFIX + username;
         return vertx.executeBlocking(() -> passwordHasher.hashIfNeeded(password), false)
                 .compose(hashed -> redis.set(List.of(key, hashed)).mapEmpty());
@@ -130,6 +140,10 @@ public class RedisAuthProvider implements AuthProvider {
      * Remove a user
      */
     public Future<Void> removeUser(String username) {
+        RedisAPI redis = getRedis();
+        if (redis == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
         String key = USER_KEY_PREFIX + username;
         return redis.del(List.of(key))
                 .mapEmpty();

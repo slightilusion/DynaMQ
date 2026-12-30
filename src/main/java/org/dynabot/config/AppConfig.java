@@ -56,6 +56,8 @@ public class AppConfig {
     private final String kafkaBootstrapServers;
     private final String kafkaTopicPrefix;
     private final String kafkaProducerAcks;
+    private final boolean kafkaProducerEnableIdempotence;
+    private final int kafkaProducerMaxInFlightRequests;
     private final int kafkaProducerRetries;
     private final int kafkaProducerBatchSize;
     private final int kafkaProducerLingerMs;
@@ -168,7 +170,9 @@ public class AppConfig {
         this.kafkaTopicPrefix = kafka.getString("topic-prefix", "dynamq.");
 
         JsonObject producer = kafka.getJsonObject("producer", new JsonObject());
-        this.kafkaProducerAcks = producer.getString("acks", "1");
+        this.kafkaProducerAcks = producer.getString("acks", "all");
+        this.kafkaProducerEnableIdempotence = producer.getBoolean("enable-idempotence", true);
+        this.kafkaProducerMaxInFlightRequests = producer.getInteger("max-in-flight-requests", 5);
         this.kafkaProducerRetries = producer.getInteger("retries", 3);
         this.kafkaProducerBatchSize = producer.getInteger("batch-size", 16384);
         this.kafkaProducerLingerMs = producer.getInteger("linger-ms", 5);

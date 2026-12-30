@@ -4,11 +4,10 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.redis.client.Redis;
 import io.vertx.redis.client.RedisAPI;
-import io.vertx.redis.client.RedisOptions;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
+import org.dynabot.session.ResilientRedisClient;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -27,7 +26,8 @@ public class RedisAclProvider implements AclProvider {
     private static final long REFRESH_INTERVAL_MS = 30000; // 30 seconds
 
     private final Vertx vertx;
-    private final RedisAPI redis;
+    private final ResilientRedisClient redisClient;
+    private final RedisAPI directRedis;
     private final ObjectMapper objectMapper;
     private final AtomicReference<List<AclRule>> rulesRef = new AtomicReference<>(List.of());
     private final boolean defaultAllow;
@@ -35,12 +35,18 @@ public class RedisAclProvider implements AclProvider {
     private Long refreshTimerId;
 
     public RedisAclProvider(Vertx vertx, AppConfig config) {
-        this(vertx, createRedisApi(vertx, config), config, true);
+        this(vertx, ResilientRedisClient.getShared(vertx, config), null, config, true);
     }
 
     public RedisAclProvider(Vertx vertx, RedisAPI redis, AppConfig config, boolean startPeriodicRefresh) {
+        this(vertx, null, redis, config, startPeriodicRefresh);
+    }
+
+    private RedisAclProvider(Vertx vertx, ResilientRedisClient redisClient, RedisAPI directRedis,
+            AppConfig config, boolean startPeriodicRefresh) {
         this.vertx = vertx;
-        this.redis = redis;
+        this.redisClient = redisClient;
+        this.directRedis = directRedis;
         this.defaultAllow = config.isAclDefaultAllow();
         this.objectMapper = new ObjectMapper();
 
@@ -59,12 +65,8 @@ public class RedisAclProvider implements AclProvider {
         }
     }
 
-    private static RedisAPI createRedisApi(Vertx vertx, AppConfig config) {
-        RedisOptions options = new RedisOptions()
-                .setConnectionString(config.getRedisConnectionString())
-                .setMaxPoolSize(config.getRedisMaxPoolSize());
-        Redis client = Redis.createClient(vertx, options);
-        return RedisAPI.api(client);
+    private RedisAPI getRedis() {
+        return directRedis != null ? directRedis : (redisClient != null ? redisClient.api() : null);
     }
 
     @Override
@@ -85,6 +87,10 @@ public class RedisAclProvider implements AclProvider {
 
     @Override
     public Future<Void> reload() {
+        RedisAPI redis = getRedis();
+        if (redis == null) {
+            return Future.succeededFuture();
+        }
         return redis.get(ACL_RULES_KEY)
                 .map(response -> {
                     if (response != null) {
@@ -139,6 +145,10 @@ public class RedisAclProvider implements AclProvider {
     }
 
     private Future<Void> saveRules(List<AclRule> snapshot) {
+        RedisAPI redis = getRedis();
+        if (redis == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
         try {
             String json = objectMapper.writeValueAsString(snapshot);
             return redis.set(List.of(ACL_RULES_KEY, json)).mapEmpty();

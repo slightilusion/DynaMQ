@@ -10,12 +10,11 @@ import io.vertx.core.Promise;
 import io.vertx.core.http.HttpServer;
 import io.vertx.ext.web.Router;
 import io.vertx.micrometer.backends.BackendRegistries;
-import io.vertx.redis.client.Redis;
 import io.vertx.redis.client.RedisAPI;
-import io.vertx.redis.client.RedisOptions;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
 import org.dynabot.health.HealthProbeService;
+import org.dynabot.session.ResilientRedisClient;
 import org.slf4j.MDC;
 
 import java.util.List;
@@ -36,7 +35,7 @@ public class MetricsVerticle extends AbstractVerticle {
     private HttpServer httpServer;
     private AppConfig appConfig;
     private HealthProbeService healthProbeService;
-    private static RedisAPI redis;
+    private static volatile ResilientRedisClient redisClient;
     private static long startTime = System.currentTimeMillis();
 
     // Micrometer Counters for monotonic cumulative totals
@@ -81,6 +80,7 @@ public class MetricsVerticle extends AbstractVerticle {
     private static final AtomicLong messagesQos2 = new AtomicLong(0);
     private static final AtomicLong kafkaPublishSuccess = new AtomicLong(0);
     private static final AtomicLong kafkaPublishFailed = new AtomicLong(0);
+    private static final AtomicLong kafkaBackpressureRejected = new AtomicLong(0);
 
     // Rate calculation (ephemeral)
     private static final AtomicLong lastMessagesReceived = new AtomicLong(0);
@@ -177,19 +177,16 @@ public class MetricsVerticle extends AbstractVerticle {
                 });
     }
 
+    private static RedisAPI redis() {
+        return redisClient != null ? redisClient.api() : null;
+    }
+
     private void initRedis() {
         try {
-            RedisOptions options = new RedisOptions()
-                    .setConnectionString(appConfig.getRedisConnectionString());
-            Redis.createClient(vertx, options)
-                    .connect()
-                    .onSuccess(conn -> {
-                        redis = RedisAPI.api(conn);
-                        log.info("MetricsVerticle connected to Redis - loading persisted metrics");
-                        loadMetricsFromRedis();
-                        registerClusterStartTime();
-                    })
-                    .onFailure(err -> log.warn("Failed to connect MetricsVerticle to Redis: {}", err.getMessage()));
+            redisClient = ResilientRedisClient.getShared(vertx, appConfig);
+            log.info("MetricsVerticle connected to shared ResilientRedisClient - loading persisted metrics");
+            loadMetricsFromRedis();
+            registerClusterStartTime();
         } catch (Exception e) {
             log.warn("Failed to initialize Redis for metrics: {}", e.getMessage());
         }
@@ -209,9 +206,10 @@ public class MetricsVerticle extends AbstractVerticle {
     }
 
     private void loadMetric(String name, AtomicLong target) {
-        if (redis == null)
+        RedisAPI api = redis();
+        if (api == null)
             return;
-        redis.get(METRICS_KEY_PREFIX + name)
+        api.get(METRICS_KEY_PREFIX + name)
                 .onSuccess(response -> {
                     if (response != null) {
                         try {
@@ -247,7 +245,6 @@ public class MetricsVerticle extends AbstractVerticle {
         Gauge.builder("dynamq.subscriptions.count", subscriptionCount, AtomicLong::get)
                 .description("Current number of active subscriptions")
                 .register(registry);
-
         // Monotonic cumulative counters
         totalConnectionsCounter = Counter.builder("dynamq.connections.total")
                 .description("Total number of MQTT connections since startup")
@@ -276,6 +273,9 @@ public class MetricsVerticle extends AbstractVerticle {
         kafkaPublishFailedCounter = Counter.builder("dynamq.kafka.publish.failed")
                 .description("Total failed Kafka publishes")
                 .register(registry);
+        Gauge.builder("dynamq.kafka.publish.backpressure.rejected", kafkaBackpressureRejected, AtomicLong::get)
+                .description("Kafka publishes rejected due to producer write queue backpressure")
+                .register(registry);
 
         // Latency histogram timers
         mqttPublishLatencyTimer = Timer.builder("dynamq.mqtt.publish.latency")
@@ -300,8 +300,9 @@ public class MetricsVerticle extends AbstractVerticle {
         lastMessagesSent.set(currentSent);
 
         // Cluster-wide rates (from Redis)
-        if (redis != null) {
-            redis.mget(List.of(
+        RedisAPI api = redis();
+        if (api != null) {
+            api.mget(List.of(
                     METRICS_KEY_PREFIX + "messagesReceived",
                     METRICS_KEY_PREFIX + "messagesSent")).onSuccess(response -> {
                         if (response != null && response.size() >= 2) {
@@ -331,9 +332,10 @@ public class MetricsVerticle extends AbstractVerticle {
      * This ensures the earliest node's start time is preserved.
      */
     private void registerClusterStartTime() {
-        if (redis == null)
+        RedisAPI api = redis();
+        if (api == null)
             return;
-        redis.setnx(CLUSTER_START_TIME_KEY, String.valueOf(startTime))
+        api.setnx(CLUSTER_START_TIME_KEY, String.valueOf(startTime))
                 .onSuccess(result -> {
                     if (result.toInteger() == 1) {
                         log.info("Registered cluster start time: {}", startTime);
@@ -349,26 +351,27 @@ public class MetricsVerticle extends AbstractVerticle {
     // Helper to increment and persist
     private static void incrementAndPersist(AtomicLong counter, String name) {
         counter.incrementAndGet();
-        if (redis != null) {
+        if (redis() != null) {
             pendingDeltas.computeIfAbsent(name, k -> new AtomicLong(0)).incrementAndGet();
         }
     }
 
     private static void addAndPersist(AtomicLong counter, String name, long delta) {
         counter.addAndGet(delta);
-        if (redis != null) {
+        if (redis() != null) {
             pendingDeltas.computeIfAbsent(name, k -> new AtomicLong(0)).addAndGet(delta);
         }
     }
 
     private static void flushMetrics() {
-        if (redis == null)
+        RedisAPI api = redis();
+        if (api == null)
             return;
 
         for (java.util.Map.Entry<String, AtomicLong> entry : pendingDeltas.entrySet()) {
             long delta = entry.getValue().getAndSet(0);
             if (delta != 0) {
-                redis.incrby(METRICS_KEY_PREFIX + entry.getKey(), String.valueOf(delta))
+                api.incrby(METRICS_KEY_PREFIX + entry.getKey(), String.valueOf(delta))
                         .onFailure(err -> log.warn("Failed to flush metric {} to Redis: {}", entry.getKey(),
                                 err.getMessage()));
             }
@@ -437,6 +440,10 @@ public class MetricsVerticle extends AbstractVerticle {
         incrementCounter(kafkaPublishFailedCounter);
     }
 
+    public static void incrementKafkaBackpressureRejected() {
+        incrementAndPersist(kafkaBackpressureRejected, "kafkaBackpressureRejected");
+    }
+
     public static void incrementSubscriptions(int count) {
         if (count <= 0) {
             return;
@@ -449,7 +456,7 @@ public class MetricsVerticle extends AbstractVerticle {
             return;
         }
         subscriptionCount.updateAndGet(v -> Math.max(0, v - count));
-        if (redis != null) {
+        if (redis() != null) {
             pendingDeltas.computeIfAbsent("subscriptionCount", k -> new AtomicLong(0)).addAndGet(-count);
         }
     }
@@ -483,6 +490,7 @@ public class MetricsVerticle extends AbstractVerticle {
         messagesQos2.set(0);
         kafkaPublishSuccess.set(0);
         kafkaPublishFailed.set(0);
+        kafkaBackpressureRejected.set(0);
         pendingDeltas.clear();
     }
 
@@ -529,6 +537,10 @@ public class MetricsVerticle extends AbstractVerticle {
 
     public static long getKafkaPublishFailed() {
         return kafkaPublishFailed.get();
+    }
+
+    public static long getKafkaBackpressureRejected() {
+        return kafkaBackpressureRejected.get();
     }
 
     public static double getReceiveRate() {

@@ -2,6 +2,7 @@ package org.dynabot.mqtt;
 
 import io.netty.handler.codec.mqtt.MqttConnectReturnCode;
 import io.vertx.core.AbstractVerticle;
+import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.mqtt.MqttEndpoint;
 import io.vertx.mqtt.MqttServer;
@@ -11,6 +12,7 @@ import io.vertx.mqtt.messages.MqttSubscribeMessage;
 import io.vertx.mqtt.messages.MqttUnsubscribeMessage;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.acl.AclProvider;
+import org.dynabot.acl.RedisAclProvider;
 import org.dynabot.auth.AuthProvider;
 import org.dynabot.cluster.ClusterMessageRouter;
 import org.dynabot.config.AppConfig;
@@ -20,9 +22,13 @@ import org.dynabot.mqtt.handler.DisconnectHandler;
 import org.dynabot.mqtt.handler.PublishHandler;
 import org.dynabot.mqtt.handler.SubscribeHandler;
 import org.dynabot.mqtt.retry.MessageRetryScheduler;
+import org.dynabot.retain.RedisRetainMessageStore;
 import org.dynabot.retain.RetainMessageStore;
+import org.dynabot.routing.RouteManager;
 import org.dynabot.session.ClientSession;
 import org.dynabot.session.OfflineMessageStore;
+import org.dynabot.session.RedisSessionManager;
+import org.dynabot.session.ResilientRedisClient;
 import org.dynabot.session.SessionManager;
 import org.dynabot.subscription.SubscriptionManager;
 import org.slf4j.MDC;
@@ -44,6 +50,8 @@ import java.util.concurrent.atomic.AtomicLong;
 public class MqttBrokerVerticle extends AbstractVerticle {
 
     private MqttServer mqttServer;
+    private MqttServer sslServer;
+    private MqttServer wsServer;
     private final List<MqttServer> startedServers = new ArrayList<>();
     private AppConfig appConfig;
 
@@ -73,6 +81,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     private AuthProvider authProvider;
     private ClusterMessageRouter clusterRouter;
     private AclProvider aclProvider;
+    private RouteManager routeManager;
     private ConnectionRateLimiter rateLimiter;
 
     // Metrics
@@ -177,10 +186,10 @@ public class MqttBrokerVerticle extends AbstractVerticle {
                     .setTimeoutOnConnect(10)
                     .setUseWebSocket(true);
 
-            MqttServer wsServer = MqttServer.create(vertx, wsOptions);
-            wsServer.endpointHandler(this::handleEndpoint);
+            this.wsServer = MqttServer.create(vertx, wsOptions);
+            this.wsServer.endpointHandler(this::handleEndpoint);
 
-            return wsServer.listen()
+            return this.wsServer.listen()
                     .map(server -> {
                         startedServers.add(server);
                         log.info("MQTT WebSocket Server started on port {} (verticle: {})",
@@ -229,10 +238,10 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
             SslConfigHelper.configureTls(sslOptions, appConfig);
 
-            MqttServer sslServer = MqttServer.create(vertx, sslOptions);
-            sslServer.endpointHandler(this::handleEndpoint);
+            this.sslServer = MqttServer.create(vertx, sslOptions);
+            this.sslServer.endpointHandler(this::handleEndpoint);
 
-            return sslServer.listen()
+            return this.sslServer.listen()
                     .map(server -> {
                         startedServers.add(server);
                         log.info("MQTT SSL Server started on port {} (verticle: {})",
@@ -266,21 +275,6 @@ public class MqttBrokerVerticle extends AbstractVerticle {
             retryScheduler.stop();
         }
 
-        // Close Kafka publisher (via PublishHandler)
-        if (publishHandler != null) {
-            publishHandler.closeKafkaPublisher();
-        }
-
-        // Close cluster router and kick subscriber only if owned by this verticle
-        if (ownsSharedManagers) {
-            if (clusterRouter != null) {
-                clusterRouter.stop();
-            }
-            if (sessionManager instanceof org.dynabot.session.RedisSessionManager) {
-                ((org.dynabot.session.RedisSessionManager) sessionManager).stop();
-            }
-        }
-
         // Close all client connections gracefully and release any remaining rate limiter slots
         localSessions.values().forEach(session -> {
             if (session.getEndpoint() != null && session.getEndpoint().isConnected()) {
@@ -291,12 +285,78 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         activeReleaseCallbacks.forEach(Runnable::run);
         activeReleaseCallbacks.clear();
 
-        // Stop all started MQTT servers
-        closeStartedServers()
-                .onComplete(ar -> {
-                    log.info("MQTT Server(s) stopped for verticle: {}", deploymentID());
-                    stopPromise.complete();
-                });
+        // Close all listeners (TCP, SSL, WebSocket, WSS) and Kafka publisher
+        List<Future<?>> closeFutures = new ArrayList<>();
+        Set<MqttServer> serversToClose = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        serversToClose.addAll(startedServers);
+        startedServers.clear();
+        if (mqttServer != null) {
+            serversToClose.add(mqttServer);
+        }
+        if (sslServer != null) {
+            serversToClose.add(sslServer);
+        }
+        if (wsServer != null) {
+            serversToClose.add(wsServer);
+        }
+        for (MqttServer server : serversToClose) {
+            closeFutures.add(server.close()
+                    .onComplete(ar -> log.info("MQTT Server stopped for verticle: {}", deploymentID())));
+        }
+        if (publishHandler != null) {
+            closeFutures.add(publishHandler.closeKafkaPublisher());
+        }
+
+        // Close Pub/Sub connections and local manager resources
+        if (ownsSharedManagers) {
+            if (clusterRouter != null) {
+                clusterRouter.stop();
+            }
+            if (sessionManager instanceof RedisSessionManager) {
+                ((RedisSessionManager) sessionManager).stop();
+            }
+        }
+        if (routeManager != null) {
+            routeManager.stop();
+        }
+        if (aclProvider instanceof RedisAclProvider) {
+            ((RedisAclProvider) aclProvider).stop();
+        }
+        if (retainMessageStore instanceof RedisRetainMessageStore) {
+            ((RedisRetainMessageStore) retainMessageStore).stop();
+        }
+
+        if (closeFutures.isEmpty()) {
+            stopPromise.complete();
+        } else {
+            Future.join(closeFutures)
+                    .onComplete(ar -> {
+                        if (ar.failed()) {
+                            log.warn("Some resources encountered errors during MqttBrokerVerticle stop: {}",
+                                    ar.cause().getMessage());
+                        }
+                        stopPromise.complete();
+                    });
+        }
+    }
+
+    // Package-private accessors for testing
+    MqttServer getMqttServer() {
+        return mqttServer;
+    }
+
+    MqttServer getSslServer() {
+        return sslServer;
+    }
+
+    MqttServer getWsServer() {
+        return wsServer;
+    }
+
+    void setServersForTest(MqttServer mqttServer, MqttServer sslServer, MqttServer wsServer) {
+        this.mqttServer = mqttServer;
+        this.sslServer = sslServer;
+        this.wsServer = wsServer;
     }
 
     private void initializeManagers() {
@@ -311,17 +371,8 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         if (subscriptionManager == null) {
             subscriptionManager = SubscriptionManager.create(vertx);
             if (appConfig.isRedisEnabled()) {
-                try {
-                    io.vertx.redis.client.RedisOptions options = new io.vertx.redis.client.RedisOptions()
-                            .setConnectionString(appConfig.getRedisConnectionString())
-                            .setMaxPoolSize(appConfig.getRedisMaxPoolSize())
-                            .setMaxWaitingHandlers(appConfig.getRedisMaxWaitingHandlers());
-                    io.vertx.redis.client.Redis subRedisClient = io.vertx.redis.client.Redis.createClient(vertx, options);
-                    subscriptionManager.setRedis(io.vertx.redis.client.RedisAPI.api(subRedisClient));
-                    log.info("SubscriptionManager connected to Redis for persistence");
-                } catch (Exception e) {
-                    log.warn("Failed to setup Redis for SubscriptionManager: {}", e.getMessage());
-                }
+                subscriptionManager.setRedisClient(ResilientRedisClient.getShared(vertx, appConfig));
+                log.info("SubscriptionManager configured with shared ResilientRedisClient");
             }
         }
 
@@ -358,15 +409,15 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
     private void initializeHandlers() {
         // Initialize route manager for Kafka routing
-        org.dynabot.routing.RouteManager routeManager = null;
+        this.routeManager = null;
         if (appConfig.isRedisEnabled() && appConfig.isKafkaEnabled()) {
-            routeManager = new org.dynabot.routing.RouteManager(vertx, appConfig);
+            this.routeManager = new RouteManager(vertx, appConfig);
         }
 
         connectHandler = new ConnectHandler(vertx, sessionManager, subscriptionManager, appConfig, authProvider,
                 aclProvider, outboundDelivery, offlineMessageStore);
         publishHandler = new PublishHandler(vertx, sessionManager, subscriptionManager, appConfig, retainMessageStore,
-                clusterRouter, aclProvider, routeManager, outboundDelivery, offlineMessageStore);
+                clusterRouter, aclProvider, this.routeManager, outboundDelivery, offlineMessageStore);
         subscribeHandler = new SubscribeHandler(vertx, sessionManager, subscriptionManager, retainMessageStore,
                 aclProvider, outboundDelivery);
         disconnectHandler = new DisconnectHandler(vertx, sessionManager, subscriptionManager, publishHandler);

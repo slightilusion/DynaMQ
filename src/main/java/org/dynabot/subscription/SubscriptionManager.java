@@ -8,6 +8,7 @@ import io.vertx.core.Vertx;
 import io.vertx.redis.client.RedisAPI;
 import io.vertx.redis.client.Response;
 import lombok.extern.slf4j.Slf4j;
+import org.dynabot.session.ResilientRedisClient;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -28,6 +29,7 @@ public class SubscriptionManager {
     // In-memory fallback for persisted subscriptions of offline clients when Redis is disabled
     private final ConcurrentHashMap<String, Map<String, Integer>> persistedLocalSubscriptions = new ConcurrentHashMap<>();
     private RedisAPI redis;
+    private ResilientRedisClient redisClient;
     private ObjectMapper objectMapper = org.dynabot.util.JsonUtils.getMapper();
 
     public static SubscriptionManager create(Vertx vertx) {
@@ -46,6 +48,21 @@ public class SubscriptionManager {
     public void setRedis(RedisAPI redis) {
         this.redis = redis;
         log.info("SubscriptionManager Redis persistence enabled");
+    }
+
+    /**
+     * Set shared ResilientRedisClient for persistence
+     */
+    public void setRedisClient(ResilientRedisClient redisClient) {
+        this.redisClient = redisClient;
+        log.info("SubscriptionManager shared ResilientRedisClient persistence enabled");
+    }
+
+    private RedisAPI resolveRedis() {
+        if (redis != null) {
+            return redis;
+        }
+        return redisClient != null ? redisClient.api() : null;
     }
 
     /**
@@ -120,7 +137,7 @@ public class SubscriptionManager {
             for (String topicFilter : topics.keySet()) {
                 subscriptionTree.removeSubscription(clientId, topicFilter);
             }
-            if (!removeFromRedis && redis == null && !topics.isEmpty()) {
+            if (!removeFromRedis && resolveRedis() == null && !topics.isEmpty()) {
                 persistedLocalSubscriptions.put(clientId, new ConcurrentHashMap<>(topics));
             }
             log.debug("Removed {} subscriptions for client: {} ({} topics)",
@@ -129,9 +146,10 @@ public class SubscriptionManager {
 
         if (removeFromRedis) {
             persistedLocalSubscriptions.remove(clientId);
-            if (redis != null) {
+            RedisAPI api = resolveRedis();
+            if (api != null) {
                 String redisKey = SUBSCRIPTION_KEY_PREFIX + clientId;
-                redis.del(List.of(redisKey))
+                api.del(List.of(redisKey))
                         .onFailure(err -> log.error("Failed to delete subscriptions from Redis: {}", err.getMessage()));
             }
         }
@@ -151,7 +169,8 @@ public class SubscriptionManager {
      * Used to enqueue QoS 1/2 messages for disconnected persistent subscribers.
      */
     public Future<Map<String, Integer>> findPersistedMatchingSubscribers(String topic) {
-        if (redis == null) {
+        RedisAPI api = resolveRedis();
+        if (api == null) {
             Map<String, Integer> matches = new HashMap<>();
             for (Map.Entry<String, Map<String, Integer>> clientEntry : persistedLocalSubscriptions.entrySet()) {
                 String clientId = clientEntry.getKey();
@@ -164,7 +183,7 @@ public class SubscriptionManager {
             return Future.succeededFuture(matches);
         }
 
-        return redis.keys(SUBSCRIPTION_KEY_PREFIX + "*")
+        return api.keys(SUBSCRIPTION_KEY_PREFIX + "*")
                 .compose(keysResponse -> {
                     if (keysResponse == null || keysResponse.size() == 0) {
                         return Future.succeededFuture(Collections.<String, Integer>emptyMap());
@@ -175,7 +194,7 @@ public class SubscriptionManager {
                         keys.add(key.toString());
                     }
 
-                    return redis.mget(keys).map(valuesResponse -> {
+                    return api.mget(keys).map(valuesResponse -> {
                         Map<String, Integer> matches = new HashMap<>();
                         if (valuesResponse == null) {
                             return matches;
@@ -231,21 +250,22 @@ public class SubscriptionManager {
      * Save client subscriptions to Redis
      */
     private void saveToRedis(String clientId) {
-        if (redis == null)
+        RedisAPI api = resolveRedis();
+        if (api == null)
             return;
 
         String redisKey = SUBSCRIPTION_KEY_PREFIX + clientId;
         Map<String, Integer> subs = clientSubscriptions.get(clientId);
 
         if (subs == null || subs.isEmpty()) {
-            redis.del(List.of(redisKey))
+            api.del(List.of(redisKey))
                     .onFailure(err -> log.error("Failed to delete subscriptions from Redis: {}", err.getMessage()));
             return;
         }
 
         try {
             String json = objectMapper.writeValueAsString(subs);
-            redis.set(List.of(redisKey, json))
+            api.set(List.of(redisKey, json))
                     .onFailure(err -> log.error("Failed to save subscriptions to Redis: {}", err.getMessage()));
         } catch (JsonProcessingException e) {
             log.error("Failed to serialize subscriptions", e);

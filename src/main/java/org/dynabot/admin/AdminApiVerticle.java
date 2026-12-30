@@ -72,6 +72,9 @@ public class AdminApiVerticle extends AbstractVerticle {
 
     @Override
     public void stop(Promise<Void> stopPromise) {
+        if (adminController != null) {
+            adminController.stop();
+        }
         if (httpServer != null) {
             httpServer.close()
                     .onComplete(ar -> {

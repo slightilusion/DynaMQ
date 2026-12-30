@@ -1,0 +1,145 @@
+package org.dynabot.kafka;
+
+import io.vertx.core.Future;
+import io.vertx.core.Vertx;
+import io.vertx.core.buffer.Buffer;
+import io.vertx.core.json.JsonObject;
+import io.vertx.junit5.VertxExtension;
+import io.vertx.junit5.VertxTestContext;
+import io.vertx.kafka.client.consumer.KafkaConsumerRecord;
+import io.vertx.kafka.client.producer.KafkaProducer;
+import org.dynabot.config.AppConfig;
+import org.dynabot.metrics.MetricsVerticle;
+import org.dynabot.session.SessionManager;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+@ExtendWith(VertxExtension.class)
+class KafkaHardeningTest {
+
+    @Test
+    void producerDefaultsEnforceAcksAllIdempotenceAndInFlightLimit() {
+        AppConfig config = new AppConfig(new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("kafka", new JsonObject()
+                                .put("enabled", true)
+                                .put("bootstrap-servers", "localhost:9092"))));
+
+        assertEquals("all", config.getKafkaProducerAcks());
+        assertTrue(config.isKafkaProducerEnableIdempotence());
+        assertEquals(5, config.getKafkaProducerMaxInFlightRequests());
+
+        Map<String, String> producerConfig = KafkaPublisher.buildProducerConfig(config);
+        assertEquals("all", producerConfig.get("acks"));
+        assertEquals("true", producerConfig.get("enable.idempotence"));
+        assertEquals("5", producerConfig.get("max.in.flight.requests.per.connection"));
+    }
+
+    @Test
+    void publisherRejectsWithBackpressureMetricsWhenWriteQueueFull(Vertx vertx, VertxTestContext testContext)
+            throws Throwable {
+        AtomicBoolean writeQueueFull = new AtomicBoolean(true);
+        AtomicBoolean sendCalled = new AtomicBoolean(false);
+
+        @SuppressWarnings("unchecked")
+        KafkaProducer<String, String> fakeProducer = (KafkaProducer<String, String>) Proxy.newProxyInstance(
+                KafkaProducer.class.getClassLoader(),
+                new Class<?>[] { KafkaProducer.class },
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "writeQueueFull":
+                            return writeQueueFull.get();
+                        case "send":
+                            sendCalled.set(true);
+                            return Future.succeededFuture(null);
+                        case "flush":
+                        case "close":
+                            return Future.succeededFuture();
+                        default:
+                            return null;
+                    }
+                });
+
+        AppConfig config = new AppConfig(new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("kafka", new JsonObject().put("enabled", true))));
+
+        long beforeGlobalMetric = MetricsVerticle.getKafkaBackpressureRejected();
+        KafkaPublisher publisher = new KafkaPublisher(vertx, config, null, fakeProducer);
+
+        publisher.publish("client-1", "sensors/temp", Buffer.buffer("42"))
+                .onComplete(ar -> testContext.verify(() -> {
+                    assertTrue(ar.failed(), "Publish must fail when writeQueueFull() is true");
+                    assertTrue(ar.cause().getMessage().contains("backpressure"));
+                    assertFalse(sendCalled.get(), "Producer send() must not be called when writeQueueFull() is true");
+                    assertEquals(1L, publisher.getBackpressureRejectedCount());
+                    assertEquals(beforeGlobalMetric + 1L, MetricsVerticle.getKafkaBackpressureRejected());
+                    testContext.completeNow();
+                }));
+
+        assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void commandConsumerDeliversCommandToOnlineClientViaEventBus(Vertx vertx, VertxTestContext testContext)
+            throws Throwable {
+        AppConfig config = new AppConfig(new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("cluster", new JsonObject().put("node-name", "node-1"))
+                        .put("redis", new JsonObject().put("enabled", false))
+                        .put("kafka", new JsonObject().put("enabled", true))));
+
+        SessionManager sessionManager = SessionManager.create(vertx, config);
+
+        // Register listener simulating MqttBrokerVerticle's mqtt.deliver.<nodeId> consumer
+        vertx.eventBus().<JsonObject>consumer("mqtt.deliver.node-1", msg -> testContext.verify(() -> {
+            JsonObject body = msg.body();
+            assertEquals("device-42", body.getString("clientId"));
+            assertEquals("devices/device-42/cmd", body.getString("topic"));
+            assertEquals("reboot", new String(body.getBinary("payload"), StandardCharsets.UTF_8));
+            assertEquals(1, body.getInteger("qos"));
+            testContext.completeNow();
+        }));
+
+        KafkaCommandConsumer consumer = new KafkaCommandConsumer(vertx, config, sessionManager, null);
+
+        JsonObject command = new JsonObject()
+                .put("clientId", "device-42")
+                .put("topic", "devices/device-42/cmd")
+                .put("payload", java.util.Base64.getEncoder().encodeToString("reboot".getBytes(StandardCharsets.UTF_8)))
+                .put("qos", 1);
+
+        @SuppressWarnings("unchecked")
+        KafkaConsumerRecord<String, String> record = (KafkaConsumerRecord<String, String>) Proxy.newProxyInstance(
+                KafkaConsumerRecord.class.getClassLoader(),
+                new Class<?>[] { KafkaConsumerRecord.class },
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "topic":
+                            return "dynamq.commands";
+                        case "key":
+                            return "device-42";
+                        case "value":
+                            return command.encode();
+                        case "partition":
+                            return 0;
+                        case "offset":
+                            return 1L;
+                        default:
+                            return null;
+                    }
+                });
+
+        consumer.handleMessage(record);
+
+        assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));
+    }
+}
