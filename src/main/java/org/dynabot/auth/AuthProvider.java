@@ -20,7 +20,7 @@ public interface AuthProvider {
 
         String provider = config.getAuthProvider();
         return switch (provider) {
-            case "simple" -> new SimpleAuthProvider(config);
+            case "simple" -> new SimpleAuthProvider(vertx, config);
             case "redis" -> new RedisAuthProvider(vertx, config);
             default -> {
                 throw new IllegalArgumentException("Unknown auth provider: " + provider);

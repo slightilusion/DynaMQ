@@ -137,6 +137,13 @@
             <version>${logback.version}</version>
         </dependency>
 
+        <!-- Password Hashing (BCrypt) -->
+        <dependency>
+            <groupId>at.favre.lib</groupId>
+            <artifactId>bcrypt</artifactId>
+            <version>0.10.2</version>
+        </dependency>
+
         <!-- Testing -->
         <dependency>
             <groupId>io.vertx</groupId>

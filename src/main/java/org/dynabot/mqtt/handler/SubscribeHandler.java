@@ -126,24 +126,39 @@ public class SubscribeHandler {
         retainMessageStore.getMatching(topicFilter)
                 .onSuccess(retainedMessages -> {
                     for (RetainedMessage retained : retainedMessages) {
-                        // Calculate effective QoS
-                        Integer subscriberQos = session.getSubscriptions().get(topicFilter);
-                        int effectiveQos = subscriberQos != null
-                                ? Math.min(retained.getQos(), subscriberQos)
-                                : retained.getQos();
+                        aclProvider.checkPermission(session.getClientId(), session.getUsername(),
+                                        AclProvider.ACTION_SUBSCRIBE, retained.getTopic())
+                                .onSuccess(allowed -> {
+                                    if (!Boolean.TRUE.equals(allowed)) {
+                                        log.debug("ACL denied retained message delivery to {}: topic={}",
+                                                session.getClientId(), retained.getTopic());
+                                        return;
+                                    }
+                                    if (!endpoint.isConnected()) {
+                                        return;
+                                    }
 
-                        int messageId = effectiveQos > 0 ? session.nextMessageId() : 0;
+                                    // Calculate effective QoS
+                                    Integer subscriberQos = session.getSubscriptions().get(topicFilter);
+                                    int effectiveQos = subscriberQos != null
+                                            ? Math.min(retained.getQos(), subscriberQos)
+                                            : retained.getQos();
 
-                        endpoint.publish(
-                                retained.getTopic(),
-                                retained.getPayloadAsBuffer(),
-                                MqttQoS.valueOf(effectiveQos),
-                                false, // dup
-                                true, // retain flag for delivered retained messages
-                                messageId);
+                                    int messageId = effectiveQos > 0 ? session.nextMessageId() : 0;
 
-                        log.debug("Sent retained message to {}: topic={}, qos={}",
-                                session.getClientId(), retained.getTopic(), effectiveQos);
+                                    endpoint.publish(
+                                            retained.getTopic(),
+                                            retained.getPayloadAsBuffer(),
+                                            MqttQoS.valueOf(effectiveQos),
+                                            false, // dup
+                                            true, // retain flag for delivered retained messages
+                                            messageId);
+
+                                    log.debug("Sent retained message to {}: topic={}, qos={}",
+                                            session.getClientId(), retained.getTopic(), effectiveQos);
+                                })
+                                .onFailure(err -> log.warn("ACL check failed for retained message to {}: {}",
+                                        session.getClientId(), err.getMessage()));
                     }
                 })
                 .onFailure(err -> log.error("Failed to get retained messages for filter {}: {}",
