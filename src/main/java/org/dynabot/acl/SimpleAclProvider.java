@@ -9,15 +9,16 @@ import org.dynabot.config.AppConfig;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Simple in-memory ACL provider using config file rules.
+ * Uses an atomic immutable snapshot reference so concurrent permission checks never observe partial updates.
  */
 @Slf4j
 public class SimpleAclProvider implements AclProvider {
 
-    private final List<AclRule> rules = new CopyOnWriteArrayList<>();
+    private final AtomicReference<List<AclRule>> rulesRef = new AtomicReference<>(List.of());
     private final boolean defaultAllow;
 
     public SimpleAclProvider(AppConfig config) {
@@ -45,18 +46,18 @@ public class SimpleAclProvider implements AclProvider {
             loadedRules.add(rule);
         }
 
-        // Sort by priority (descending)
+        // Sort by priority (descending) and publish atomically as an immutable snapshot
         loadedRules.sort(Comparator.comparingInt(AclRule::getPriority).reversed());
+        List<AclRule> snapshot = List.copyOf(loadedRules);
+        rulesRef.set(snapshot);
 
-        rules.clear();
-        rules.addAll(loadedRules);
-
-        log.info("Loaded {} ACL rules from configuration, defaultAllow={}", rules.size(), defaultAllow);
+        log.info("Loaded {} ACL rules from configuration, defaultAllow={}", snapshot.size(), defaultAllow);
     }
 
     @Override
     public Future<Boolean> checkPermission(String clientId, String username, String action, String topic) {
-        for (AclRule rule : rules) {
+        List<AclRule> snapshot = rulesRef.get();
+        for (AclRule rule : snapshot) {
             if (rule.matches(clientId, username, action, topic)) {
                 log.debug("ACL matched rule {}: client={}, action={}, topic={}, allow={}",
                         rule.getId(), clientId, action, topic, rule.isAllow());
@@ -78,16 +79,26 @@ public class SimpleAclProvider implements AclProvider {
 
     @Override
     public Future<Void> addRule(AclRule rule) {
-        rules.add(rule);
-        rules.sort(Comparator.comparingInt(AclRule::getPriority).reversed());
+        rulesRef.updateAndGet(current -> {
+            List<AclRule> updated = new ArrayList<>(current);
+            updated.add(rule);
+            updated.sort(Comparator.comparingInt(AclRule::getPriority).reversed());
+            return List.copyOf(updated);
+        });
         log.info("Added ACL rule: {}", rule.getId());
         return Future.succeededFuture();
     }
 
     @Override
     public Future<Void> removeRule(String ruleId) {
-        rules.removeIf(r -> r.getId().equals(ruleId));
+        rulesRef.updateAndGet(current -> current.stream()
+                .filter(r -> !r.getId().equals(ruleId))
+                .toList());
         log.info("Removed ACL rule: {}", ruleId);
         return Future.succeededFuture();
+    }
+
+    public List<AclRule> getRulesSnapshot() {
+        return rulesRef.get();
     }
 }

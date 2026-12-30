@@ -10,6 +10,8 @@ import io.vertx.ext.web.handler.BodyHandler;
 import io.vertx.ext.web.handler.CorsHandler;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
+import org.dynabot.health.HealthProbeService;
+import org.slf4j.MDC;
 
 import java.util.HashSet;
 import java.util.Set;
@@ -24,15 +26,27 @@ public class AdminApiVerticle extends AbstractVerticle {
     private HttpServer httpServer;
     private AppConfig appConfig;
     private AdminController adminController;
+    private HealthProbeService healthProbeService;
+
+    public AdminApiVerticle() {
+    }
+
+    public AdminApiVerticle(HealthProbeService healthProbeService) {
+        this.healthProbeService = healthProbeService;
+    }
 
     @Override
     public void start(Promise<Void> startPromise) {
         appConfig = new AppConfig(config());
+        MDC.put("nodeId", appConfig.getNodeName());
 
-        int port = config().getInteger("admin.port", 8080);
+        if (healthProbeService == null) {
+            healthProbeService = HealthProbeService.getShared(vertx, appConfig);
+        }
+        int port = config().getInteger("admin.port", appConfig.getAdminPort());
 
         // Create admin controller
-        adminController = new AdminController(vertx, appConfig);
+        adminController = new AdminController(vertx, appConfig, healthProbeService);
 
         // Create router
         Router router = createRouter();
@@ -58,6 +72,9 @@ public class AdminApiVerticle extends AbstractVerticle {
 
     @Override
     public void stop(Promise<Void> stopPromise) {
+        if (adminController != null) {
+            adminController.stop();
+        }
         if (httpServer != null) {
             httpServer.close()
                     .onComplete(ar -> {
@@ -69,33 +86,43 @@ public class AdminApiVerticle extends AbstractVerticle {
         }
     }
 
-    private Router createRouter() {
+    public int getActualPort() {
+        return httpServer != null ? httpServer.actualPort() : -1;
+    }
+
+    Router createRouter() {
         Router router = Router.router(vertx);
 
-        // CORS handler
-        Set<String> allowedHeaders = new HashSet<>();
-        allowedHeaders.add("Content-Type");
-        allowedHeaders.add("Authorization");
-        allowedHeaders.add("X-Requested-With");
-        allowedHeaders.add("X-API-Key"); // For admin API authentication
+        // CORS handler with configured origin allowlist (fail-closed: omit handler when empty
+        // because Vert.x CorsHandler.create() with no origins defaults to wildcard "*")
+        if (!appConfig.getAdminCorsAllowedOrigins().isEmpty()) {
+            Set<String> allowedHeaders = new HashSet<>();
+            allowedHeaders.add("Content-Type");
+            allowedHeaders.add("Authorization");
+            allowedHeaders.add("X-Requested-With");
+            allowedHeaders.add("X-API-Key"); // For admin API authentication
 
-        Set<HttpMethod> allowedMethods = new HashSet<>();
-        allowedMethods.add(HttpMethod.GET);
-        allowedMethods.add(HttpMethod.POST);
-        allowedMethods.add(HttpMethod.PUT);
-        allowedMethods.add(HttpMethod.DELETE);
-        allowedMethods.add(HttpMethod.OPTIONS);
+            Set<HttpMethod> allowedMethods = new HashSet<>();
+            allowedMethods.add(HttpMethod.GET);
+            allowedMethods.add(HttpMethod.POST);
+            allowedMethods.add(HttpMethod.PUT);
+            allowedMethods.add(HttpMethod.DELETE);
+            allowedMethods.add(HttpMethod.OPTIONS);
 
-        router.route().handler(CorsHandler.create()
-                .addOrigin("*")
-                .allowedHeaders(allowedHeaders)
-                .allowedMethods(allowedMethods));
+            CorsHandler corsHandler = CorsHandler.create()
+                    .allowedHeaders(allowedHeaders)
+                    .allowedMethods(allowedMethods);
+            for (String origin : appConfig.getAdminCorsAllowedOrigins()) {
+                corsHandler.addOrigin(origin);
+            }
+            router.route().handler(corsHandler);
+        }
 
-        // Body handler for JSON parsing
-        router.route().handler(BodyHandler.create());
+        // Body handler for JSON parsing with configured size limit
+        router.route().handler(BodyHandler.create().setBodyLimit(appConfig.getAdminMaxBodySize()));
 
-        // Health check (no auth required)
-        router.get("/health").handler(ctx -> ctx.response().end("{\"status\":\"UP\"}"));
+        // Health check (no auth required, dependency-aware)
+        router.get("/health").handler(adminController::getHealthStatus);
 
         // Admin API authentication handler
         AdminAuthHandler authHandler = new AdminAuthHandler(appConfig);
@@ -110,7 +137,9 @@ public class AdminApiVerticle extends AbstractVerticle {
                 statusCode = 500;
             }
 
-            String message = failure != null ? failure.getMessage() : "Unknown error";
+            String message = (failure != null && failure.getMessage() != null)
+                    ? failure.getMessage()
+                    : (statusCode == 413 ? "Request entity too large" : "Unknown error");
             log.error("API error: {} - {}", statusCode, message, failure);
 
             ctx.response()

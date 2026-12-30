@@ -1,31 +1,59 @@
 dynamq:
   server:
     port: 1883
+    plaintext-enabled: true
     ssl-port: 8883
     websocket-port: 8083
     max-connections: 150000
     verticle-instances: 8
+    proxy-protocol-enabled: false
     
   mqtt:
     max-message-size: 65536
     default-qos: 1
     keep-alive-max: 300
     session-expiry: 86400
+    max-inflight-messages: 20
+    max-queued-messages: 1000
+    retry-interval-ms: 10000
+    max-retries: 3
+    offline-queue-max-size: 1000
     
   ssl:
     enabled: false
     cert-path: ${SSL_CERT_PATH:certs/server.crt}
     key-path: ${SSL_KEY_PATH:certs/server.key}
     key-password: ${SSL_KEY_PASSWORD:}
+    keystore-path: ${SSL_KEYSTORE_PATH:}
+    keystore-type: ${SSL_KEYSTORE_TYPE:PKCS12}
+    truststore-path: ${SSL_TRUSTSTORE_PATH:}
+    truststore-type: ${SSL_TRUSTSTORE_TYPE:PEM}
+    truststore-password: ${SSL_TRUSTSTORE_PASSWORD:}
+    ca-cert-path: ${SSL_CA_CERT_PATH:}
     client-auth: none
+    protocols:
+      - TLSv1.2
+      - TLSv1.3
     
   websocket:
     enabled: false
     path: /mqtt
+    wss-enabled: false
+    wss-port: 8084
     
   auth:
-    enabled: false
+    enabled: true
     provider: simple
+    allow-legacy-plaintext: false
+    bcrypt-cost: 12
+
+  acl:
+    enabled: true
+    provider: simple
+    default-allow: false
+
+  security:
+    allow-insecure-defaults: false
     
   cluster:
     enabled: true
@@ -34,27 +62,33 @@ dynamq:
     
   admin:
     port: 8080
+    max-body-size: 1048576
+    cors:
+      allowed-origins: ${ADMIN_CORS_ALLOWED_ORIGINS:}
     auth:
       enabled: true
-      api-key: ${ADMIN_API_KEY:dynamq-admin-secret-key}
+      api-key: ${ADMIN_API_KEY:}
     rate-limit:
       enabled: true
       max-connections-per-ip: 10000
       connect-rate-per-second: 1000
+      trusted-proxies: []
     
   redis:
     enabled: true
-    connection-string: redis://:cqmygysdss@host.docker.internal:6379
+    connection-string: ${REDIS_URL:redis://localhost:6379}
     max-pool-size: 512
     max-waiting-handlers: 2048
     password: 
     
   kafka:
     enabled: true
-    bootstrap-servers: yelc.eu.org:9092
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
     topic-prefix: dynamq.
     producer:
-      acks: "0"
+      acks: "all"
+      enable-idempotence: true
+      max-in-flight-requests: 5
       retries: 3
       batch-size: 32768
       linger-ms: 10
@@ -71,5 +105,5 @@ dynamq:
 logging:
   level:
     root: INFO
-    org.dynabot: DEBUG
+    org.dynabot: INFO
     io.vertx: INFO

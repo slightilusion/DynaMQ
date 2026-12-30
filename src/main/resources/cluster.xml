@@ -4,28 +4,55 @@
            xsi:schemaLocation="http://www.hazelcast.com/schema/config
            http://www.hazelcast.com/schema/config/hazelcast-config-5.3.xsd">
 
-    <cluster-name>dynamq-cluster</cluster-name>
+    <cluster-name>${dynamq.hazelcast.cluster.name}</cluster-name>
 
     <network>
-        <port auto-increment="true" port-count="100">5701</port>
+        <port auto-increment="true" port-count="100">${dynamq.hazelcast.port}</port>
         <join>
-            <!-- Disable multicast, use TCP/IP for Docker -->
+            <!-- Disable multicast; use environment-driven TCP/IP or Kubernetes discovery -->
             <multicast enabled="false"/>
-            <tcp-ip enabled="true">
-                <!-- Docker container names for discovery -->
-                <member>dynamq-1</member>
-                <member>dynamq-2</member>
-                <member>dynamq-3</member>
+            <tcp-ip enabled="${dynamq.hazelcast.tcpip.enabled}">
+                <!-- Defaults to dynamq-1,dynamq-2,dynamq-3 for Docker Compose compatibility -->
+                <member-list>
+                    <member>${dynamq.hazelcast.members}</member>
+                </member-list>
             </tcp-ip>
+            <kubernetes enabled="${dynamq.hazelcast.kubernetes.enabled}">
+                <namespace>${dynamq.hazelcast.kubernetes.namespace}</namespace>
+                <service-name>${dynamq.hazelcast.kubernetes.service}</service-name>
+            </kubernetes>
         </join>
+
+        <!-- TLS encryption and optional mutual authentication between cluster members -->
+        <ssl enabled="${dynamq.hazelcast.ssl.enabled}">
+            <factory-class-name>com.hazelcast.nio.ssl.BasicSSLContextFactory</factory-class-name>
+            <properties>
+                <property name="protocol">${dynamq.hazelcast.ssl.protocol}</property>
+                <property name="keyStore">${dynamq.hazelcast.ssl.keystore}</property>
+                <property name="keyStorePassword">${dynamq.hazelcast.ssl.keystore.password}</property>
+                <property name="trustStore">${dynamq.hazelcast.ssl.truststore}</property>
+                <property name="trustStorePassword">${dynamq.hazelcast.ssl.truststore.password}</property>
+                <property name="mutualAuthentication">${dynamq.hazelcast.ssl.mutual.auth}</property>
+            </properties>
+        </ssl>
     </network>
+
+    <!-- Split-brain protection with configurable quorum -->
+    <split-brain-protection name="dynamq-quorum" enabled="${dynamq.hazelcast.splitbrain.enabled}">
+        <minimum-cluster-size>${dynamq.hazelcast.quorum.size}</minimum-cluster-size>
+        <protect-on>READ_WRITE</protect-on>
+    </split-brain-protection>
+
+    <map name="default">
+        <split-brain-protection-ref>dynamq-quorum</split-brain-protection-ref>
+    </map>
 
     <!-- Partition group for better data distribution -->
     <partition-group enabled="false"/>
 
-    <!-- CP Subsystem disabled for better performance -->
+    <!-- CP Subsystem (configurable; defaults to 0 for performance) -->
     <cp-subsystem>
-        <cp-member-count>0</cp-member-count>
+        <cp-member-count>${dynamq.hazelcast.cp.member.count}</cp-member-count>
     </cp-subsystem>
 
 </hazelcast>

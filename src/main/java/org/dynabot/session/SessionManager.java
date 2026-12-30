@@ -4,6 +4,7 @@ import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import org.dynabot.config.AppConfig;
 
+import java.util.Collection;
 import java.util.Optional;
 
 /**
@@ -49,6 +50,41 @@ public interface SessionManager {
     Future<Void> updateSession(ClientSession session);
 
     /**
+     * Persist disconnected session state and release the active connection key
+     * (guarded by the session's connectionId epoch token).
+     *
+     * @param session Session being disconnected
+     * @return Future completing when disconnect persistence is done
+     */
+    default Future<Void> disconnectSession(ClientSession session) {
+        session.setEndpoint(null);
+        return updateSession(session);
+    }
+
+    /**
+     * Release the active connection key in the store only if it still belongs
+     * to the given connectionId epoch token.
+     *
+     * @param clientId     Client identifier
+     * @param connectionId Connection epoch token
+     * @return Future completing when release attempt is done
+     */
+    default Future<Void> releaseConnection(String clientId, String connectionId) {
+        return Future.succeededFuture();
+    }
+
+    /**
+     * Asynchronously refresh the active connection TTL for a live session
+     * (throttled to avoid saturating the backing store).
+     *
+     * @param session Active client session
+     * @return Future completing when refresh finishes or is skipped by throttling
+     */
+    default Future<Void> refreshConnectionTtl(ClientSession session) {
+        return Future.succeededFuture();
+    }
+
+    /**
      * Remove a session
      * 
      * @param clientId  Client identifier
@@ -87,4 +123,39 @@ public interface SessionManager {
      * @return Future containing session count
      */
     Future<Long> getSessionCount();
+
+    /**
+     * Persist an outbound QoS 1/2 pending message asynchronously.
+     */
+    default Future<Void> savePendingMessage(String clientId, ClientSession.PendingMessage message) {
+        return Future.succeededFuture();
+    }
+
+    /**
+     * Remove an outbound QoS 1/2 pending message asynchronously.
+     */
+    default Future<Void> removePendingMessage(String clientId, int qos, int messageId) {
+        return Future.succeededFuture();
+    }
+
+    /**
+     * Persist an inbound QoS 2 packet ID asynchronously.
+     */
+    default Future<Void> saveInboundQoS2(String clientId, int messageId) {
+        return Future.succeededFuture();
+    }
+
+    /**
+     * Remove an inbound QoS 2 packet ID asynchronously.
+     */
+    default Future<Void> removeInboundQoS2(String clientId, int messageId) {
+        return Future.succeededFuture();
+    }
+
+    /**
+     * Persist queued outbound QoS 1/2 messages asynchronously.
+     */
+    default Future<Void> saveQueuedMessages(String clientId, Collection<ClientSession.QueuedMessage> queuedMessages) {
+        return Future.succeededFuture();
+    }
 }

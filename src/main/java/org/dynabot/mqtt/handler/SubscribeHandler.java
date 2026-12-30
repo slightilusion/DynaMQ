@@ -10,6 +10,7 @@ import io.vertx.mqtt.messages.MqttUnsubscribeMessage;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.acl.AclProvider;
 import org.dynabot.metrics.MetricsVerticle;
+import org.dynabot.mqtt.delivery.OutboundMessageDelivery;
 import org.dynabot.retain.RetainMessageStore;
 import org.dynabot.retain.RetainedMessage;
 import org.dynabot.session.ClientSession;
@@ -30,15 +31,24 @@ public class SubscribeHandler {
     private final SubscriptionManager subscriptionManager;
     private final RetainMessageStore retainMessageStore;
     private final AclProvider aclProvider;
+    private final OutboundMessageDelivery outboundDelivery;
 
     public SubscribeHandler(Vertx vertx, SessionManager sessionManager,
             SubscriptionManager subscriptionManager, RetainMessageStore retainMessageStore,
             AclProvider aclProvider) {
+        this(vertx, sessionManager, subscriptionManager, retainMessageStore, aclProvider,
+                new OutboundMessageDelivery(sessionManager, 20, 1000));
+    }
+
+    public SubscribeHandler(Vertx vertx, SessionManager sessionManager,
+            SubscriptionManager subscriptionManager, RetainMessageStore retainMessageStore,
+            AclProvider aclProvider, OutboundMessageDelivery outboundDelivery) {
         this.vertx = vertx;
         this.sessionManager = sessionManager;
         this.subscriptionManager = subscriptionManager;
         this.retainMessageStore = retainMessageStore;
         this.aclProvider = aclProvider;
+        this.outboundDelivery = outboundDelivery;
     }
 
     /**
@@ -126,24 +136,37 @@ public class SubscribeHandler {
         retainMessageStore.getMatching(topicFilter)
                 .onSuccess(retainedMessages -> {
                     for (RetainedMessage retained : retainedMessages) {
-                        // Calculate effective QoS
-                        Integer subscriberQos = session.getSubscriptions().get(topicFilter);
-                        int effectiveQos = subscriberQos != null
-                                ? Math.min(retained.getQos(), subscriberQos)
-                                : retained.getQos();
+                        aclProvider.checkPermission(session.getClientId(), session.getUsername(),
+                                        AclProvider.ACTION_SUBSCRIBE, retained.getTopic())
+                                .onSuccess(allowed -> {
+                                    if (!Boolean.TRUE.equals(allowed)) {
+                                        log.debug("ACL denied retained message delivery to {}: topic={}",
+                                                session.getClientId(), retained.getTopic());
+                                        return;
+                                    }
+                                    if (!endpoint.isConnected()) {
+                                        return;
+                                    }
 
-                        int messageId = effectiveQos > 0 ? session.nextMessageId() : 0;
+                                    // Calculate effective QoS
+                                    Integer subscriberQos = session.getSubscriptions().get(topicFilter);
+                                    int effectiveQos = subscriberQos != null
+                                            ? Math.min(retained.getQos(), subscriberQos)
+                                            : retained.getQos();
 
-                        endpoint.publish(
-                                retained.getTopic(),
-                                retained.getPayloadAsBuffer(),
-                                MqttQoS.valueOf(effectiveQos),
-                                false, // dup
-                                true, // retain flag for delivered retained messages
-                                messageId);
+                                    // Deliver retained message via shared QoS delivery helper with retain=true
+                                    outboundDelivery.deliver(
+                                            session,
+                                            retained.getTopic(),
+                                            retained.getPayloadAsBuffer(),
+                                            effectiveQos,
+                                            true);
 
-                        log.debug("Sent retained message to {}: topic={}, qos={}",
-                                session.getClientId(), retained.getTopic(), effectiveQos);
+                                    log.debug("Sent retained message to {}: topic={}, qos={}",
+                                            session.getClientId(), retained.getTopic(), effectiveQos);
+                                })
+                                .onFailure(err -> log.warn("ACL check failed for retained message to {}: {}",
+                                        session.getClientId(), err.getMessage()));
                     }
                 })
                 .onFailure(err -> log.error("Failed to get retained messages for filter {}: {}",
@@ -155,11 +178,19 @@ public class SubscribeHandler {
      */
     public Future<Void> handleUnsubscribe(MqttEndpoint endpoint, ClientSession session,
             MqttUnsubscribeMessage message) {
+        int removedCount = 0;
         for (String topicFilter : message.topics()) {
-            subscriptionManager.removeSubscription(session.getClientId(), topicFilter);
-            session.removeSubscription(topicFilter);
+            boolean removedFromManager = subscriptionManager.removeSubscription(session.getClientId(), topicFilter);
+            boolean removedFromSession = session.removeSubscription(topicFilter);
+            if (removedFromManager || removedFromSession) {
+                removedCount++;
+            }
 
             log.debug("Subscription removed: client={}, topic={}", session.getClientId(), topicFilter);
+        }
+
+        if (removedCount > 0) {
+            MetricsVerticle.decrementSubscriptions(removedCount);
         }
 
         // Send UNSUBACK
@@ -172,8 +203,8 @@ public class SubscribeHandler {
     /**
      * Validate topic filter
      */
-    private boolean isValidTopicFilter(String topicFilter) {
-        if (topicFilter == null || topicFilter.isEmpty()) {
+    boolean isValidTopicFilter(String topicFilter) {
+        if (topicFilter == null || topicFilter.isEmpty() || topicFilter.indexOf('\u0000') >= 0) {
             return false;
         }
 

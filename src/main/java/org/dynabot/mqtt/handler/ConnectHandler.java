@@ -1,13 +1,19 @@
 package org.dynabot.mqtt.handler;
 
 import io.netty.handler.codec.mqtt.MqttConnectReturnCode;
+import io.netty.handler.codec.mqtt.MqttQoS;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.mqtt.MqttEndpoint;
 import lombok.extern.slf4j.Slf4j;
+import org.dynabot.acl.AclProvider;
+import org.dynabot.acl.NoOpAclProvider;
 import org.dynabot.auth.AuthProvider;
 import org.dynabot.config.AppConfig;
+import org.dynabot.mqtt.delivery.OutboundMessageDelivery;
 import org.dynabot.session.ClientSession;
+import org.dynabot.session.OfflineMessage;
+import org.dynabot.session.OfflineMessageStore;
 import org.dynabot.session.SessionManager;
 import org.dynabot.subscription.SubscriptionManager;
 
@@ -25,14 +31,53 @@ public class ConnectHandler {
     private final SubscriptionManager subscriptionManager;
     private final AppConfig config;
     private final AuthProvider authProvider;
+    private final AclProvider aclProvider;
+    private final OutboundMessageDelivery outboundDelivery;
+    private final OfflineMessageStore offlineMessageStore;
 
     public ConnectHandler(Vertx vertx, SessionManager sessionManager,
             SubscriptionManager subscriptionManager, AppConfig config, AuthProvider authProvider) {
+        this(vertx, sessionManager, subscriptionManager, config, authProvider, new NoOpAclProvider(), null, null);
+    }
+
+    public ConnectHandler(Vertx vertx, SessionManager sessionManager,
+            SubscriptionManager subscriptionManager, AppConfig config,
+            AuthProvider authProvider, AclProvider aclProvider) {
+        this(vertx, sessionManager, subscriptionManager, config, authProvider, aclProvider, null, null);
+    }
+
+    public ConnectHandler(Vertx vertx, SessionManager sessionManager,
+            SubscriptionManager subscriptionManager, AppConfig config, AuthProvider authProvider,
+            OutboundMessageDelivery outboundDelivery) {
+        this(vertx, sessionManager, subscriptionManager, config, authProvider, new NoOpAclProvider(), outboundDelivery, null);
+    }
+
+    public ConnectHandler(Vertx vertx, SessionManager sessionManager,
+            SubscriptionManager subscriptionManager, AppConfig config, AuthProvider authProvider,
+            OfflineMessageStore offlineMessageStore) {
+        this(vertx, sessionManager, subscriptionManager, config, authProvider, new NoOpAclProvider(), null, offlineMessageStore);
+    }
+
+    public ConnectHandler(Vertx vertx, SessionManager sessionManager,
+            SubscriptionManager subscriptionManager, AppConfig config,
+            AuthProvider authProvider, AclProvider aclProvider,
+            OutboundMessageDelivery outboundDelivery) {
+        this(vertx, sessionManager, subscriptionManager, config, authProvider, aclProvider, outboundDelivery, null);
+    }
+
+    public ConnectHandler(Vertx vertx, SessionManager sessionManager,
+            SubscriptionManager subscriptionManager, AppConfig config,
+            AuthProvider authProvider, AclProvider aclProvider,
+            OutboundMessageDelivery outboundDelivery,
+            OfflineMessageStore offlineMessageStore) {
         this.vertx = vertx;
         this.sessionManager = sessionManager;
         this.subscriptionManager = subscriptionManager;
         this.config = config;
         this.authProvider = authProvider;
+        this.aclProvider = aclProvider != null ? aclProvider : new NoOpAclProvider();
+        this.outboundDelivery = outboundDelivery;
+        this.offlineMessageStore = offlineMessageStore;
     }
 
     /**
@@ -44,6 +89,20 @@ public class ConnectHandler {
      */
     public Future<ClientSession> handle(MqttEndpoint endpoint,
             ConcurrentHashMap<String, ClientSession> localSessions) {
+        return handle(endpoint, localSessions, null);
+    }
+
+    /**
+     * Handle a new MQTT connection
+     * 
+     * @param endpoint      The MQTT endpoint
+     * @param localSessions Local session storage
+     * @param verticleId    Unique identifier of the owning verticle instance
+     * @return Future containing the client session
+     */
+    public Future<ClientSession> handle(MqttEndpoint endpoint,
+            ConcurrentHashMap<String, ClientSession> localSessions,
+            String verticleId) {
         String clientId = endpoint.clientIdentifier();
         boolean cleanSession = endpoint.isCleanSession();
 
@@ -53,6 +112,22 @@ public class ConnectHandler {
 
         log.debug("CONNECT: clientId={}, cleanSession={}, username={}",
                 clientId, cleanSession, username);
+
+        // Validate keep-alive against configured maximum
+        int keepAliveSeconds = endpoint.keepAliveTimeSeconds();
+        int keepAliveMax = config.getKeepAliveMax();
+        if (keepAliveSeconds < 0
+                || (keepAliveMax > 0 && (keepAliveSeconds == 0 || keepAliveSeconds > keepAliveMax))) {
+            log.warn("Invalid keep-alive {}s for client {} (max allowed: {}s)",
+                    keepAliveSeconds, clientId, keepAliveMax);
+            try {
+                endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE);
+            } catch (IllegalStateException e) {
+                log.debug("Endpoint already closed for {}", clientId);
+            }
+            return Future.failedFuture(
+                    "Invalid keep-alive: " + keepAliveSeconds + "s (max allowed: " + keepAliveMax + "s)");
+        }
 
         // Validate client ID
         if (clientId == null || clientId.isEmpty()) {
@@ -71,31 +146,85 @@ public class ConnectHandler {
                         return Future.failedFuture("Authentication failed: " + authResult.getErrorMessage());
                     }
 
-                    log.debug("Authentication successful for {} as {}", finalClientId, authResult.getPrincipal());
+                    String effectiveUsername = username != null ? username : authResult.getPrincipal();
+                    log.debug("Authentication successful for {} as {}", finalClientId, effectiveUsername);
 
-                    // Check for existing connection
-                    return sessionManager.isClientConnected(finalClientId)
-                            .compose(isConnected -> {
-                                if (isConnected) {
-                                    log.info("Client {} already connected, disconnecting existing", finalClientId);
-                                    return sessionManager.forceDisconnect(finalClientId)
-                                            .compose(v -> createSession(endpoint, finalClientId, cleanSession,
-                                                    authResult.getPrincipal(), localSessions));
-                                } else {
-                                    return createSession(endpoint, finalClientId, cleanSession,
-                                            authResult.getPrincipal(), localSessions);
+                    // Enforce ACTION_CONNECT ACL check before session creation
+                    return aclProvider.checkPermission(finalClientId, effectiveUsername,
+                                    AclProvider.ACTION_CONNECT, null)
+                            .compose(connectAllowed -> {
+                                if (!Boolean.TRUE.equals(connectAllowed)) {
+                                    log.warn("ACL denied CONNECT for client={} user={}",
+                                            finalClientId, effectiveUsername);
+                                    endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_NOT_AUTHORIZED);
+                                    return Future.failedFuture("Not authorized to connect: " + finalClientId);
                                 }
+
+                                // If CONNECT declares a Will message, enforce ACTION_PUBLISH on the Will topic
+                                if (endpoint.will() != null && endpoint.will().isWillFlag()) {
+                                    String willTopic = endpoint.will().getWillTopic();
+                                    if (willTopic == null || willTopic.isEmpty()) {
+                                        log.warn("ACL denied CONNECT for client={}: empty Will topic", finalClientId);
+                                        endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_NOT_AUTHORIZED);
+                                        return Future.failedFuture("Invalid Will topic");
+                                    }
+                                    return aclProvider.checkPermission(finalClientId, effectiveUsername,
+                                                    AclProvider.ACTION_PUBLISH, willTopic)
+                                            .compose(willAllowed -> {
+                                                if (!Boolean.TRUE.equals(willAllowed)) {
+                                                    log.warn("ACL denied Will PUBLISH for client={} user={} topic={}",
+                                                            finalClientId, effectiveUsername, willTopic);
+                                                    endpoint.reject(
+                                                            MqttConnectReturnCode.CONNECTION_REFUSED_NOT_AUTHORIZED);
+                                                    return Future.failedFuture(
+                                                            "Not authorized to publish Will topic: " + willTopic);
+                                                }
+                                                return proceedToSession(endpoint, finalClientId, cleanSession,
+                                                        effectiveUsername, localSessions, verticleId);
+                                            });
+                                }
+
+                                return proceedToSession(endpoint, finalClientId, cleanSession,
+                                        effectiveUsername, localSessions, verticleId);
                             });
+                });
+    }
+
+    private Future<ClientSession> proceedToSession(MqttEndpoint endpoint, String finalClientId,
+            boolean cleanSession, String effectiveUsername,
+            ConcurrentHashMap<String, ClientSession> localSessions,
+            String verticleId) {
+        // Check for existing connection
+        return sessionManager.isClientConnected(finalClientId)
+                .compose(isConnected -> {
+                    if (isConnected) {
+                        log.info("Client {} already connected, disconnecting existing", finalClientId);
+                        return sessionManager.forceDisconnect(finalClientId)
+                                .compose(v -> createSession(endpoint, finalClientId, cleanSession,
+                                        effectiveUsername, localSessions, verticleId));
+                    } else {
+                        return createSession(endpoint, finalClientId, cleanSession,
+                                effectiveUsername, localSessions, verticleId);
+                    }
                 });
     }
 
     private Future<ClientSession> createSession(MqttEndpoint endpoint, String clientId,
             boolean cleanSession, String username,
-            ConcurrentHashMap<String, ClientSession> localSessions) {
+            ConcurrentHashMap<String, ClientSession> localSessions,
+            String verticleId) {
         return sessionManager.createSession(clientId, cleanSession)
                 .compose(session -> {
-                    // Update session with connection details
+                    // Clear any stale subscriptions from a prior connection before accepting a clean session
+                    if (cleanSession) {
+                        subscriptionManager.removeAllSubscriptions(clientId);
+                    }
+
+                    // Update session with connection details, owning verticle, and event loop context
                     session.setEndpoint(endpoint);
+                    session.setContext(vertx.getOrCreateContext());
+                    session.setVerticleId(verticleId);
+                    session.setNodeId(config.getNodeName());
                     session.setConnectedAt(Instant.now());
                     session.setKeepAliveSeconds(endpoint.keepAliveTimeSeconds());
                     session.setUsername(username);
@@ -118,15 +247,33 @@ public class ConnectHandler {
                     localSessions.put(clientId, session);
 
                     // Accept connection BEFORE updateSession (in case updateSession is slow/fails)
-                    boolean sessionPresent = !cleanSession && !session.getSubscriptions().isEmpty();
+                    boolean sessionPresent = !cleanSession && (session.isRestored() || session.hasPersistentState());
                     endpoint.accept(sessionPresent);
 
-                    log.info("Client connected: {} (sessionPresent: {})", clientId, sessionPresent);
+                    log.info("Client connected: {} (sessionPresent: {}, connectionId: {})",
+                            clientId, sessionPresent, session.getConnectionId());
 
-                    // If session was restored, re-register subscriptions
-                    if (sessionPresent) {
-                        session.getSubscriptions()
-                                .forEach((topic, qos) -> subscriptionManager.addSubscription(clientId, topic, qos));
+                    if (cleanSession) {
+                        subscriptionManager.removeAllSubscriptions(clientId);
+                        if (offlineMessageStore != null) {
+                            offlineMessageStore.clear(clientId);
+                        }
+                    } else {
+                        // If session was restored, re-register subscriptions
+                        if (!session.getSubscriptions().isEmpty()) {
+                            session.getSubscriptions()
+                                    .forEach((topic, qos) -> subscriptionManager.addSubscription(clientId, topic, qos));
+                        }
+
+                        // Replay pending outbound QoS 1/2 packets if session was restored
+                        if (sessionPresent && outboundDelivery != null) {
+                            vertx.runOnContext(v -> outboundDelivery.replaySession(session));
+                        }
+
+                        // Drain any queued offline QoS 1/2 messages in FIFO order
+                        if (offlineMessageStore != null) {
+                            drainOfflineMessages(endpoint, session);
+                        }
                     }
 
                     // Update session in background - don't fail the connection if this fails
@@ -146,6 +293,33 @@ public class ConnectHandler {
                     }
                     return Future.failedFuture(err);
                 });
+    }
+
+    private void drainOfflineMessages(MqttEndpoint endpoint, ClientSession session) {
+        String clientId = session.getClientId();
+        offlineMessageStore.drain(clientId)
+                .onSuccess(messages -> {
+                    if (messages == null || messages.isEmpty()) {
+                        return;
+                    }
+                    log.info("Draining {} offline messages for reconnected client {}", messages.size(), clientId);
+                    for (OfflineMessage msg : messages) {
+                        if (!endpoint.isConnected()) {
+                            log.debug("Endpoint closed while draining offline messages for {}", clientId);
+                            break;
+                        }
+                        int qos = msg.getQos();
+                        int messageId = qos > 0 ? session.nextMessageId() : 0;
+                        endpoint.publish(
+                                msg.getTopic(),
+                                msg.getPayloadAsBuffer(),
+                                MqttQoS.valueOf(qos),
+                                false,
+                                msg.isRetain(),
+                                messageId);
+                    }
+                })
+                .onFailure(err -> log.warn("Failed to drain offline messages for {}: {}", clientId, err.getMessage()));
     }
 
     private String generateClientId() {

@@ -17,6 +17,7 @@ services:
     ports:
       - "1883:1883"
       - "8080:8080"
+      - "9090:9090"
     restart: unless-stopped
 
   # DynaMQ Broker Node 2
@@ -32,4 +33,5 @@ services:
     ports:
       - "1884:1883"
       - "8081:8080"
+      - "9091:9090"
     restart: unless-stopped

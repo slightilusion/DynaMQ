@@ -18,36 +18,62 @@ public class SubscriptionTree {
     private static final Pattern TOPIC_SEPARATOR = Pattern.compile("/", Pattern.LITERAL);
 
     private final Node root = new Node();
+    private final Object writeLock = new Object();
 
     /**
      * Add a subscription to the tree
      */
     public void addSubscription(String clientId, String topicFilter, int qos) {
-        String[] levels = TOPIC_SEPARATOR.split(topicFilter, -1);
-        Node current = root;
-
-        for (String level : levels) {
-            current = current.children.computeIfAbsent(level, k -> new Node());
+        if (clientId == null || topicFilter == null || topicFilter.isEmpty()) {
+            return;
         }
 
-        current.subscribers.put(clientId, qos);
+        String[] levels = TOPIC_SEPARATOR.split(topicFilter, -1);
+        synchronized (writeLock) {
+            Node current = root;
+
+            for (String level : levels) {
+                current = current.children.computeIfAbsent(level, k -> new Node());
+            }
+
+            current.subscribers.put(clientId, qos);
+        }
     }
 
     /**
-     * Remove a subscription from the tree
+     * Remove a subscription from the tree and prune empty nodes along the path
      */
     public void removeSubscription(String clientId, String topicFilter) {
-        String[] levels = TOPIC_SEPARATOR.split(topicFilter, -1);
-        Node current = root;
-
-        for (String level : levels) {
-            current = current.children.get(level);
-            if (current == null) {
-                return; // Subscription doesn't exist
-            }
+        if (clientId == null || topicFilter == null || topicFilter.isEmpty()) {
+            return;
         }
 
-        current.subscribers.remove(clientId);
+        String[] levels = TOPIC_SEPARATOR.split(topicFilter, -1);
+        synchronized (writeLock) {
+            Node[] path = new Node[levels.length + 1];
+            Node current = root;
+            path[0] = root;
+
+            for (int i = 0; i < levels.length; i++) {
+                current = current.children.get(levels[i]);
+                if (current == null) {
+                    return; // Subscription doesn't exist
+                }
+                path[i + 1] = current;
+            }
+
+            current.subscribers.remove(clientId);
+
+            // Walk back up and prune nodes that have neither subscribers nor children
+            for (int i = levels.length - 1; i >= 0; i--) {
+                Node child = path[i + 1];
+                if (child.subscribers.isEmpty() && child.children.isEmpty()) {
+                    path[i].children.remove(levels[i], child);
+                } else {
+                    break;
+                }
+            }
+        }
     }
 
     /**
@@ -58,6 +84,9 @@ public class SubscriptionTree {
      */
     public Map<String, Integer> match(String topic) {
         Map<String, Integer> result = new HashMap<>();
+        if (topic == null || topic.isEmpty()) {
+            return result;
+        }
         matchRecursiveIter(root, topic, 0, result);
         return result;
     }
@@ -67,11 +96,16 @@ public class SubscriptionTree {
             return;
         }
 
+        // MQTT 3.1.1 Section 4.7.2: leading '#' or '+' wildcards must not match '$'-prefixed topics
+        boolean skipLeadingWildcard = (startIndex == 0 && topic.charAt(0) == '$');
+
         // Check for # wildcard at current level
-        Node hashNode = node.children.get("#");
-        if (hashNode != null) {
-            // # matches everything from here
-            addSubscribers(hashNode, result);
+        if (!skipLeadingWildcard) {
+            Node hashNode = node.children.get("#");
+            if (hashNode != null) {
+                // # matches everything from here
+                addSubscribers(hashNode, result);
+            }
         }
 
         int nextSlash = topic.indexOf('/', startIndex);
@@ -87,12 +121,19 @@ public class SubscriptionTree {
         }
 
         // Check for + wildcard
-        Node plusNode = node.children.get("+");
-        if (plusNode != null) {
-            if (nextIndex == -1) {
-                addSubscribers(plusNode, result);
-            } else {
-                matchRecursiveIter(plusNode, topic, nextIndex, result);
+        if (!skipLeadingWildcard) {
+            Node plusNode = node.children.get("+");
+            if (plusNode != null) {
+                if (nextIndex == -1) {
+                    addSubscribers(plusNode, result);
+                    // MQTT 3.1.1 Section 4.7.1.2: '#' also matches the parent level (e.g. a/+/# matches a/b)
+                    Node plusHashNode = plusNode.children.get("#");
+                    if (plusHashNode != null) {
+                        addSubscribers(plusHashNode, result);
+                    }
+                } else {
+                    matchRecursiveIter(plusNode, topic, nextIndex, result);
+                }
             }
         }
 
@@ -101,6 +142,11 @@ public class SubscriptionTree {
         if (exactNode != null) {
             if (nextIndex == -1) {
                 addSubscribers(exactNode, result);
+                // MQTT 3.1.1 Section 4.7.1.2: '#' also matches the parent level (e.g. a/b/# matches a/b)
+                Node exactHashNode = exactNode.children.get("#");
+                if (exactHashNode != null) {
+                    addSubscribers(exactHashNode, result);
+                }
             } else {
                 matchRecursiveIter(exactNode, topic, nextIndex, result);
             }
@@ -124,15 +170,31 @@ public class SubscriptionTree {
      * @return true if matches
      */
     public static boolean topicMatches(String topicFilter, String topic) {
+        if (topicFilter == null || topicFilter.isEmpty() || topic == null || topic.isEmpty()) {
+            return false;
+        }
+
+        // MQTT 3.1.1 Section 4.7.2: leading '#' or '+' wildcards must not match '$'-prefixed topics
+        if (topic.charAt(0) == '$' && (topicFilter.charAt(0) == '#' || topicFilter.charAt(0) == '+')) {
+            return false;
+        }
+
         int filterLen = topicFilter.length();
         int topicLen = topic.length();
         int filterIndex = 0;
         int topicIndex = 0;
 
-        while (filterIndex < filterLen) {
-            int nextFilterSlash = topicFilter.indexOf('/', filterIndex);
-            String filterLevel = nextFilterSlash == -1 ? topicFilter.substring(filterIndex)
-                    : topicFilter.substring(filterIndex, nextFilterSlash);
+        while (filterIndex <= filterLen) {
+            int nextFilterSlash;
+            String filterLevel;
+            if (filterIndex == filterLen) {
+                nextFilterSlash = -1;
+                filterLevel = "";
+            } else {
+                nextFilterSlash = topicFilter.indexOf('/', filterIndex);
+                filterLevel = nextFilterSlash == -1 ? topicFilter.substring(filterIndex)
+                        : topicFilter.substring(filterIndex, nextFilterSlash);
+            }
 
             if ("#".equals(filterLevel)) {
                 return true;
@@ -142,7 +204,7 @@ public class SubscriptionTree {
                 return false;
             }
 
-            int nextTopicSlash = topicIndex <= topicLen && topicIndex < topicLen ? topic.indexOf('/', topicIndex) : -1;
+            int nextTopicSlash = topicIndex < topicLen ? topic.indexOf('/', topicIndex) : -1;
             String topicLevel;
 
             if (topicIndex == topicLen) {
@@ -175,8 +237,25 @@ public class SubscriptionTree {
      * Clear all subscriptions from the tree
      */
     public void clear() {
-        root.children.clear();
-        root.subscribers.clear();
+        synchronized (writeLock) {
+            root.children.clear();
+            root.subscribers.clear();
+        }
+    }
+
+    /**
+     * Count non-root nodes in the trie (package-private for testing pruning behavior).
+     */
+    int nodeCount() {
+        return countChildren(root);
+    }
+
+    private int countChildren(Node node) {
+        int count = 0;
+        for (Node child : node.children.values()) {
+            count += 1 + countChildren(child);
+        }
+        return count;
     }
 
     /**

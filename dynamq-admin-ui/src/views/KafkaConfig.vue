@@ -119,8 +119,7 @@ import { ref, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Connection, Setting, Refresh, InfoFilled } from '@element-plus/icons-vue'
 import axios from 'axios'
-
-const API_BASE = import.meta.env.VITE_API_BASE || ''
+import { API_BASE } from '../config'
 
 const config = ref({
   enabled: false,

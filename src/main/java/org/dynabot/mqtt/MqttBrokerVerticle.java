@@ -2,8 +2,8 @@ package org.dynabot.mqtt;
 
 import io.netty.handler.codec.mqtt.MqttConnectReturnCode;
 import io.vertx.core.AbstractVerticle;
+import io.vertx.core.Future;
 import io.vertx.core.Promise;
-import io.vertx.core.buffer.Buffer;
 import io.vertx.mqtt.MqttEndpoint;
 import io.vertx.mqtt.MqttServer;
 import io.vertx.mqtt.MqttServerOptions;
@@ -12,20 +12,33 @@ import io.vertx.mqtt.messages.MqttSubscribeMessage;
 import io.vertx.mqtt.messages.MqttUnsubscribeMessage;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.acl.AclProvider;
+import org.dynabot.acl.RedisAclProvider;
 import org.dynabot.auth.AuthProvider;
 import org.dynabot.cluster.ClusterMessageRouter;
 import org.dynabot.config.AppConfig;
+import org.dynabot.mqtt.delivery.OutboundMessageDelivery;
 import org.dynabot.mqtt.handler.ConnectHandler;
 import org.dynabot.mqtt.handler.DisconnectHandler;
 import org.dynabot.mqtt.handler.PublishHandler;
 import org.dynabot.mqtt.handler.SubscribeHandler;
 import org.dynabot.mqtt.retry.MessageRetryScheduler;
+import org.dynabot.retain.RedisRetainMessageStore;
 import org.dynabot.retain.RetainMessageStore;
+import org.dynabot.routing.RouteManager;
 import org.dynabot.session.ClientSession;
+import org.dynabot.session.OfflineMessageStore;
+import org.dynabot.session.RedisSessionManager;
+import org.dynabot.session.ResilientRedisClient;
 import org.dynabot.session.SessionManager;
 import org.dynabot.subscription.SubscriptionManager;
+import org.slf4j.MDC;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -37,10 +50,20 @@ import java.util.concurrent.atomic.AtomicLong;
 public class MqttBrokerVerticle extends AbstractVerticle {
 
     private MqttServer mqttServer;
+    private MqttServer sslServer;
+    private MqttServer wsServer;
+    private final List<MqttServer> startedServers = new ArrayList<>();
     private AppConfig appConfig;
 
-    // Local session storage (per verticle instance)
+    // Unique identifier per verticle instance (deploymentID() is shared across instances)
+    private final String verticleId = UUID.randomUUID().toString();
+    private final boolean ownsSharedManagers;
+
+    // Local session storage (connections owned by this verticle instance)
     private final ConcurrentHashMap<String, ClientSession> localSessions = new ConcurrentHashMap<>();
+
+    // Active rate-limiter slot release callbacks (for cleanup on verticle stop)
+    private final Set<Runnable> activeReleaseCallbacks = ConcurrentHashMap.newKeySet();
 
     // Handlers
     private ConnectHandler connectHandler;
@@ -48,14 +71,17 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     private SubscribeHandler subscribeHandler;
     private DisconnectHandler disconnectHandler;
 
-    // Shared managers (accessed via Vert.x shared data or Event Bus)
+    // Shared managers (injected once per node by DynaMQApplication)
     private SessionManager sessionManager;
     private SubscriptionManager subscriptionManager;
     private RetainMessageStore retainMessageStore;
+    private OutboundMessageDelivery outboundDelivery;
+    private OfflineMessageStore offlineMessageStore;
     private MessageRetryScheduler retryScheduler;
     private AuthProvider authProvider;
     private ClusterMessageRouter clusterRouter;
     private AclProvider aclProvider;
+    private RouteManager routeManager;
     private ConnectionRateLimiter rateLimiter;
 
     // Metrics
@@ -63,12 +89,25 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     private final AtomicLong totalMessagesReceived = new AtomicLong(0);
     private final AtomicLong totalMessagesSent = new AtomicLong(0);
 
+    public MqttBrokerVerticle() {
+        this(null, null, null);
+    }
+
+    public MqttBrokerVerticle(SessionManager sessionManager, SubscriptionManager subscriptionManager,
+            ClusterMessageRouter clusterRouter) {
+        this.sessionManager = sessionManager;
+        this.subscriptionManager = subscriptionManager;
+        this.clusterRouter = clusterRouter;
+        this.ownsSharedManagers = (sessionManager == null && subscriptionManager == null && clusterRouter == null);
+    }
+
     @Override
     public void start(Promise<Void> startPromise) {
-        log.info("Starting MqttBrokerVerticle on thread: {}", Thread.currentThread().getName());
-
         // Load configuration
         appConfig = new AppConfig(config());
+        MDC.put("nodeId", appConfig.getNodeName());
+
+        log.info("Starting MqttBrokerVerticle ({}) on thread: {}", verticleId, Thread.currentThread().getName());
 
         // Initialize managers
         initializeManagers();
@@ -78,42 +117,64 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
         // Start MQTT servers
         startMqttServers(startPromise);
-
-        registerEventBusHandlers();
     }
 
     private void startMqttServers(Promise<Void> startPromise) {
-        // Create plain MQTT server
+        if (!appConfig.isPlaintextEnabled()
+                && !appConfig.isSslEnabled()
+                && !appConfig.isWebsocketEnabled()
+                && !appConfig.isWssEnabled()) {
+            IllegalStateException err = new IllegalStateException(
+                    "All MQTT listeners (plaintext TCP, TLS, WebSocket, WSS) are disabled. Enable at least one listener.");
+            log.error(err.getMessage());
+            startPromise.fail(err);
+            return;
+        }
+
+        io.vertx.core.Future<Void> chain = io.vertx.core.Future.succeededFuture();
+
+        if (appConfig.isPlaintextEnabled()) {
+            chain = chain.compose(v -> startPlaintextServer());
+        } else {
+            log.info("Plaintext MQTT TCP listener (port {}) is disabled", appConfig.getServerPort());
+        }
+
+        if (appConfig.isSslEnabled()) {
+            chain = chain.compose(v -> startSslServer());
+        }
+
+        if (appConfig.isWebsocketEnabled()) {
+            chain = chain.compose(v -> startWebSocketServer());
+        }
+
+        if (appConfig.isWssEnabled()) {
+            chain = chain.compose(v -> startWssServer());
+        }
+
+        chain.onSuccess(v -> startPromise.complete())
+                .onFailure(err -> {
+                    log.error("Failed to start MQTT Server", err);
+                    closeStartedServers();
+                    startPromise.fail(err);
+                });
+    }
+
+    private io.vertx.core.Future<Void> startPlaintextServer() {
         MqttServerOptions options = new MqttServerOptions()
                 .setPort(appConfig.getServerPort())
                 .setMaxMessageSize(appConfig.getMaxMessageSize())
-                .setTimeoutOnConnect(10);
+                .setTimeoutOnConnect(10)
+                .setUseProxyProtocol(appConfig.isProxyProtocolEnabled());
 
         mqttServer = MqttServer.create(vertx, options);
         mqttServer.endpointHandler(this::handleEndpoint);
 
-        // Start plain MQTT server
-        mqttServer.listen()
-                .compose(server -> {
+        return mqttServer.listen()
+                .map(server -> {
+                    startedServers.add(server);
                     log.info("MQTT Server started on port {} (verticle: {})",
                             server.actualPort(), deploymentID());
-
-                    // Chain SSL and WebSocket server startup
-                    io.vertx.core.Future<Void> sslFuture = appConfig.isSslEnabled()
-                            ? startSslServer()
-                            : io.vertx.core.Future.succeededFuture();
-
-                    return sslFuture.compose(v -> {
-                        if (appConfig.isWebsocketEnabled()) {
-                            return startWebSocketServer();
-                        }
-                        return io.vertx.core.Future.succeededFuture();
-                    });
-                })
-                .onSuccess(v -> startPromise.complete())
-                .onFailure(err -> {
-                    log.error("Failed to start MQTT Server", err);
-                    startPromise.fail(err);
+                    return (Void) null;
                 });
     }
 
@@ -125,11 +186,12 @@ public class MqttBrokerVerticle extends AbstractVerticle {
                     .setTimeoutOnConnect(10)
                     .setUseWebSocket(true);
 
-            MqttServer wsServer = MqttServer.create(vertx, wsOptions);
-            wsServer.endpointHandler(this::handleEndpoint);
+            this.wsServer = MqttServer.create(vertx, wsOptions);
+            this.wsServer.endpointHandler(this::handleEndpoint);
 
-            return wsServer.listen()
+            return this.wsServer.listen()
                     .map(server -> {
+                        startedServers.add(server);
                         log.info("MQTT WebSocket Server started on port {} (verticle: {})",
                                 server.actualPort(), deploymentID());
                         return (Void) null;
@@ -140,29 +202,48 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         }
     }
 
+    private io.vertx.core.Future<Void> startWssServer() {
+        try {
+            MqttServerOptions wssOptions = new MqttServerOptions()
+                    .setPort(appConfig.getWssPort())
+                    .setMaxMessageSize(appConfig.getMaxMessageSize())
+                    .setTimeoutOnConnect(10)
+                    .setUseWebSocket(true);
+
+            SslConfigHelper.configureTls(wssOptions, appConfig);
+
+            MqttServer wssServer = MqttServer.create(vertx, wssOptions);
+            wssServer.endpointHandler(this::handleEndpoint);
+
+            return wssServer.listen()
+                    .map(server -> {
+                        startedServers.add(server);
+                        log.info("MQTT WSS Server started on port {} (verticle: {})",
+                                server.actualPort(), deploymentID());
+                        return (Void) null;
+                    });
+        } catch (Exception e) {
+            log.error("Failed to configure WSS server", e);
+            return io.vertx.core.Future.failedFuture(e);
+        }
+    }
+
     private io.vertx.core.Future<Void> startSslServer() {
         try {
             MqttServerOptions sslOptions = new MqttServerOptions()
                     .setPort(appConfig.getSslPort())
                     .setMaxMessageSize(appConfig.getMaxMessageSize())
                     .setTimeoutOnConnect(10)
-                    .setSsl(true)
-                    .setPemKeyCertOptions(new io.vertx.core.net.PemKeyCertOptions()
-                            .setCertPath(appConfig.getSslCertPath())
-                            .setKeyPath(appConfig.getSslKeyPath()));
+                    .setUseProxyProtocol(appConfig.isProxyProtocolEnabled());
 
-            // Configure client auth if required
-            if ("required".equals(appConfig.getSslClientAuth())) {
-                sslOptions.setClientAuth(io.vertx.core.http.ClientAuth.REQUIRED);
-            } else if ("request".equals(appConfig.getSslClientAuth())) {
-                sslOptions.setClientAuth(io.vertx.core.http.ClientAuth.REQUEST);
-            }
+            SslConfigHelper.configureTls(sslOptions, appConfig);
 
-            MqttServer sslServer = MqttServer.create(vertx, sslOptions);
-            sslServer.endpointHandler(this::handleEndpoint);
+            this.sslServer = MqttServer.create(vertx, sslOptions);
+            this.sslServer.endpointHandler(this::handleEndpoint);
 
-            return sslServer.listen()
+            return this.sslServer.listen()
                     .map(server -> {
+                        startedServers.add(server);
                         log.info("MQTT SSL Server started on port {} (verticle: {})",
                                 server.actualPort(), deploymentID());
                         return (Void) null;
@@ -171,6 +252,18 @@ public class MqttBrokerVerticle extends AbstractVerticle {
             log.error("Failed to configure SSL server", e);
             return io.vertx.core.Future.failedFuture(e);
         }
+    }
+
+    private io.vertx.core.Future<Void> closeStartedServers() {
+        if (startedServers.isEmpty()) {
+            return io.vertx.core.Future.succeededFuture();
+        }
+        List<io.vertx.core.Future<Void>> closeFutures = new ArrayList<>();
+        for (MqttServer server : startedServers) {
+            closeFutures.add(server.close());
+        }
+        startedServers.clear();
+        return io.vertx.core.Future.join(closeFutures).mapEmpty();
     }
 
     @Override
@@ -182,342 +275,422 @@ public class MqttBrokerVerticle extends AbstractVerticle {
             retryScheduler.stop();
         }
 
-        // Close Kafka publisher (via PublishHandler)
-        if (publishHandler != null) {
-            publishHandler.closeKafkaPublisher();
-        }
-
-        // Close cluster router
-        if (clusterRouter != null) {
-            clusterRouter.stop();
-        }
-
-        // Close all client connections gracefully
+        // Close all client connections gracefully and release any remaining rate limiter slots
         localSessions.values().forEach(session -> {
             if (session.getEndpoint() != null && session.getEndpoint().isConnected()) {
                 session.getEndpoint().close();
             }
         });
         localSessions.clear();
+        activeReleaseCallbacks.forEach(Runnable::run);
+        activeReleaseCallbacks.clear();
 
-        // Stop MQTT server
+        // Close all listeners (TCP, SSL, WebSocket, WSS) and Kafka publisher
+        List<Future<?>> closeFutures = new ArrayList<>();
+        Set<MqttServer> serversToClose = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        serversToClose.addAll(startedServers);
+        startedServers.clear();
         if (mqttServer != null) {
-            mqttServer.close()
+            serversToClose.add(mqttServer);
+        }
+        if (sslServer != null) {
+            serversToClose.add(sslServer);
+        }
+        if (wsServer != null) {
+            serversToClose.add(wsServer);
+        }
+        for (MqttServer server : serversToClose) {
+            closeFutures.add(server.close()
+                    .onComplete(ar -> log.info("MQTT Server stopped for verticle: {}", deploymentID())));
+        }
+        if (publishHandler != null) {
+            closeFutures.add(publishHandler.closeKafkaPublisher());
+        }
+
+        // Close Pub/Sub connections and local manager resources
+        if (ownsSharedManagers) {
+            if (clusterRouter != null) {
+                clusterRouter.stop();
+            }
+            if (sessionManager instanceof RedisSessionManager) {
+                ((RedisSessionManager) sessionManager).stop();
+            }
+        }
+        if (routeManager != null) {
+            routeManager.stop();
+        }
+        if (aclProvider instanceof RedisAclProvider) {
+            ((RedisAclProvider) aclProvider).stop();
+        }
+        if (retainMessageStore instanceof RedisRetainMessageStore) {
+            ((RedisRetainMessageStore) retainMessageStore).stop();
+        }
+
+        if (closeFutures.isEmpty()) {
+            stopPromise.complete();
+        } else {
+            Future.join(closeFutures)
                     .onComplete(ar -> {
-                        log.info("MQTT Server stopped for verticle: {}", deploymentID());
+                        if (ar.failed()) {
+                            log.warn("Some resources encountered errors during MqttBrokerVerticle stop: {}",
+                                    ar.cause().getMessage());
+                        }
                         stopPromise.complete();
                     });
-        } else {
-            stopPromise.complete();
         }
     }
 
+    // Package-private accessors for testing
+    MqttServer getMqttServer() {
+        return mqttServer;
+    }
+
+    MqttServer getSslServer() {
+        return sslServer;
+    }
+
+    MqttServer getWsServer() {
+        return wsServer;
+    }
+
+    void setServersForTest(MqttServer mqttServer, MqttServer sslServer, MqttServer wsServer) {
+        this.mqttServer = mqttServer;
+        this.sslServer = sslServer;
+        this.wsServer = wsServer;
+    }
+
     private void initializeManagers() {
-        // Initialize session manager
-        sessionManager = SessionManager.create(vertx, appConfig);
+        // Use injected node-shared managers when provided; fall back to local creation if standalone
+        if (sessionManager == null) {
+            sessionManager = SessionManager.create(vertx, appConfig);
+            if (sessionManager instanceof org.dynabot.session.RedisSessionManager) {
+                ((org.dynabot.session.RedisSessionManager) sessionManager).subscribeToKickCommands();
+            }
+        }
 
-        // Initialize subscription manager
-        subscriptionManager = SubscriptionManager.create(vertx);
-
-        // Connect subscription manager to Redis if enabled
-        if (appConfig.isRedisEnabled()) {
-            try {
-                io.vertx.redis.client.RedisOptions options = new io.vertx.redis.client.RedisOptions()
-                        .setConnectionString(appConfig.getRedisConnectionString());
-                io.vertx.redis.client.Redis.createClient(vertx, options)
-                        .connect()
-                        .onSuccess(conn -> {
-                            subscriptionManager.setRedis(io.vertx.redis.client.RedisAPI.api(conn));
-                            log.info("SubscriptionManager connected to Redis for persistence");
-                        })
-                        .onFailure(err -> log.warn("Failed to connect SubscriptionManager to Redis: {}",
-                                err.getMessage()));
-            } catch (Exception e) {
-                log.warn("Failed to setup Redis for SubscriptionManager: {}", e.getMessage());
+        if (subscriptionManager == null) {
+            subscriptionManager = SubscriptionManager.create(vertx);
+            if (appConfig.isRedisEnabled()) {
+                subscriptionManager.setRedisClient(ResilientRedisClient.getShared(vertx, appConfig));
+                log.info("SubscriptionManager configured with shared ResilientRedisClient");
             }
         }
 
         // Initialize retain message store
         retainMessageStore = RetainMessageStore.create(vertx, appConfig);
 
-        // Initialize message retry scheduler
-        retryScheduler = new MessageRetryScheduler(vertx, sessionManager, appConfig);
+        // Initialize shared outbound delivery helper
+        outboundDelivery = new OutboundMessageDelivery(sessionManager, appConfig);
+
+        // Initialize offline message store
+        offlineMessageStore = OfflineMessageStore.create(vertx, appConfig);
+
+        // Initialize message retry scheduler wired to active local sessions
+        retryScheduler = new MessageRetryScheduler(vertx, sessionManager, appConfig,
+                localSessions::values, outboundDelivery);
         retryScheduler.start();
 
         // Initialize auth provider
         authProvider = AuthProvider.create(vertx, appConfig);
 
-        // Initialize cluster router
-        clusterRouter = new ClusterMessageRouter(vertx, sessionManager, appConfig);
+        // Use injected node-shared cluster router when provided
+        if (clusterRouter == null) {
+            clusterRouter = new ClusterMessageRouter(vertx, sessionManager, subscriptionManager, appConfig);
+        }
 
         // Initialize ACL provider
         aclProvider = AclProvider.create(vertx, appConfig);
 
-        // Initialize rate limiter
-        rateLimiter = new ConnectionRateLimiter(appConfig);
+        // Wire ACL and outbound QoS delivery into cluster router
+        clusterRouter.setAclProvider(aclProvider);
+        clusterRouter.setOutboundDelivery(outboundDelivery);
 
-        // If using Redis session manager, subscribe to kick commands
-        if (sessionManager instanceof org.dynabot.session.RedisSessionManager) {
-            ((org.dynabot.session.RedisSessionManager) sessionManager).subscribeToKickCommands();
-        }
+        // Initialize shared rate limiter across all verticle instances
+        rateLimiter = ConnectionRateLimiter.getSharedInstance(appConfig);
 
-        log.debug("Managers initialized");
+        log.debug("Managers initialized for verticle: {}", verticleId);
     }
 
     private void initializeHandlers() {
         // Initialize route manager for Kafka routing
-        org.dynabot.routing.RouteManager routeManager = null;
+        this.routeManager = null;
         if (appConfig.isRedisEnabled() && appConfig.isKafkaEnabled()) {
-            routeManager = new org.dynabot.routing.RouteManager(vertx, appConfig);
+            this.routeManager = new RouteManager(vertx, appConfig);
         }
 
-        connectHandler = new ConnectHandler(vertx, sessionManager, subscriptionManager, appConfig, authProvider);
+        connectHandler = new ConnectHandler(vertx, sessionManager, subscriptionManager, appConfig, authProvider,
+                aclProvider, outboundDelivery, offlineMessageStore);
         publishHandler = new PublishHandler(vertx, sessionManager, subscriptionManager, appConfig, retainMessageStore,
-                clusterRouter, aclProvider, routeManager);
+                clusterRouter, aclProvider, this.routeManager, outboundDelivery, offlineMessageStore);
         subscribeHandler = new SubscribeHandler(vertx, sessionManager, subscriptionManager, retainMessageStore,
-                aclProvider);
-        disconnectHandler = new DisconnectHandler(vertx, sessionManager, subscriptionManager);
+                aclProvider, outboundDelivery);
+        disconnectHandler = new DisconnectHandler(vertx, sessionManager, subscriptionManager, publishHandler);
 
         log.debug("Handlers initialized");
     }
 
-    private void handleEndpoint(MqttEndpoint endpoint) {
-        String remoteAddr = endpoint.remoteAddress() != null ? endpoint.remoteAddress().toString() : "unknown";
-
-        log.debug("New MQTT connection from: {}, clientId: {}",
-                remoteAddr, endpoint.clientIdentifier());
-
-        // Check rate limit before accepting connection
-        if (!rateLimiter.allowConnection(remoteAddr)) {
-            log.warn("Connection rejected due to rate limit: {} clientId={}",
-                    remoteAddr, endpoint.clientIdentifier());
-            try {
-                endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE);
-            } catch (IllegalStateException e) {
-                log.debug("Endpoint already closed");
-            }
-            return;
+    private void withClientMdc(String clientId, Runnable action) {
+        if (appConfig != null) {
+            MDC.put("nodeId", appConfig.getNodeName());
         }
-
-        // Let ConnectHandler handle accept - do NOT accept here
-        connectHandler.handle(endpoint, localSessions)
-                .onSuccess(session -> {
-                    activeConnections.incrementAndGet();
-                    org.dynabot.metrics.MetricsVerticle.incrementActiveConnections();
-                    setupEndpointHandlers(endpoint, session);
-                    log.info("Client connected: {} (active: {})",
-                            endpoint.clientIdentifier(), activeConnections.get());
-                })
-                .onFailure(err -> {
-                    log.warn("Client connection rejected: {} - {}",
-                            endpoint.clientIdentifier(), err.getMessage());
-                    try {
-                        endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE);
-                    } catch (IllegalStateException e) {
-                        // Endpoint already accepted or closed, ignore
-                        log.debug("Endpoint already closed for {}", endpoint.clientIdentifier());
-                    }
-                });
+        if (clientId != null && !clientId.isEmpty()) {
+            MDC.put("clientId", clientId);
+        }
+        try {
+            action.run();
+        } finally {
+            MDC.remove("clientId");
+        }
     }
 
-    private void setupEndpointHandlers(MqttEndpoint endpoint, ClientSession session) {
-        String clientId = session.getClientId();
+    private void handleEndpoint(MqttEndpoint endpoint) {
+        String clientId = endpoint.clientIdentifier();
+        withClientMdc(clientId, () -> {
+            String remoteAddr = endpoint.remoteAddress() != null ? endpoint.remoteAddress().toString() : "unknown";
 
-        // Register Event Bus listener for force disconnect from cluster
-        io.vertx.core.eventbus.MessageConsumer<Object> disconnectConsumer = vertx.eventBus()
-                .consumer("mqtt.disconnect." + clientId, message -> {
-                    log.info("Force disconnecting client {} due to duplicate connection on another node", clientId);
-                    try {
-                        if (endpoint.isConnected()) {
-                            endpoint.close();
+            log.debug("New MQTT connection from: {}, clientId: {}",
+                    remoteAddr, clientId);
+
+            // Check rate limit before accepting connection
+            if (!rateLimiter.allowConnection(remoteAddr)) {
+                org.dynabot.metrics.MetricsVerticle.incrementRejectedConnections();
+                log.warn("Connection rejected due to rate limit: {} clientId={}",
+                        remoteAddr, clientId);
+                try {
+                    endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE);
+                } catch (IllegalStateException e) {
+                    log.debug("Endpoint already closed");
+                }
+                return;
+            }
+
+            // Create an idempotent release callback for this endpoint's rate limiter slot
+            AtomicBoolean slotReleased = new AtomicBoolean(false);
+            Runnable[] releaseRef = new Runnable[1];
+            Runnable releaseSlot = () -> {
+                if (slotReleased.compareAndSet(false, true)) {
+                    activeReleaseCallbacks.remove(releaseRef[0]);
+                    rateLimiter.connectionClosed(remoteAddr);
+                }
+            };
+            releaseRef[0] = releaseSlot;
+            activeReleaseCallbacks.add(releaseSlot);
+
+            // Release slot if socket closes before ConnectHandler finishes
+            endpoint.closeHandler(v -> releaseSlot.run());
+
+            // Let ConnectHandler handle accept - do NOT accept here
+            connectHandler.handle(endpoint, localSessions, verticleId)
+                    .onSuccess(session -> withClientMdc(session.getClientId(), () -> {
+                        activeConnections.incrementAndGet();
+                        org.dynabot.metrics.MetricsVerticle.incrementActiveConnections();
+                        setupEndpointHandlers(endpoint, session, releaseSlot);
+                        log.info("Client connected: {} (active: {})",
+                                session.getClientId(), activeConnections.get());
+                    }))
+                    .onFailure(err -> withClientMdc(clientId, () -> {
+                        releaseSlot.run();
+                        org.dynabot.metrics.MetricsVerticle.incrementRejectedConnections();
+                        log.warn("Client connection rejected: {} - {}",
+                                clientId, err.getMessage());
+                        try {
+                            endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE);
+                        } catch (IllegalStateException e) {
+                            // Endpoint already accepted or closed, ignore
+                            log.debug("Endpoint already closed for {}", clientId);
                         }
-                    } catch (Exception e) {
-                        log.warn("Error closing endpoint for {}", clientId, e);
-                    }
-                    localSessions.remove(clientId);
-                    activeConnections.decrementAndGet();
-                    org.dynabot.metrics.MetricsVerticle.decrementActiveConnections();
-                });
+                    }));
+        });
+    }
+
+    private void setupEndpointHandlers(MqttEndpoint endpoint, ClientSession session, Runnable releaseSlot) {
+        String clientId = session.getClientId();
+        AtomicBoolean disconnected = new AtomicBoolean(false);
+
+        // Register local Event Bus listener for force disconnect from cluster/takeover
+        io.vertx.core.eventbus.MessageConsumer<Object> disconnectConsumer = vertx.eventBus()
+                .localConsumer("mqtt.disconnect." + clientId);
+
+        disconnectConsumer.handler(message -> withClientMdc(clientId, () -> {
+            String targetConnectionId = null;
+            if (message.body() instanceof io.vertx.core.json.JsonObject) {
+                targetConnectionId = ((io.vertx.core.json.JsonObject) message.body()).getString("connectionId");
+            }
+
+            // Ignore kick commands targeting a different connection epoch
+            if (targetConnectionId != null && !targetConnectionId.equals(session.getConnectionId())) {
+                log.debug("Ignoring stale kick for client {} (targetConnectionId={}, current={})",
+                        clientId, targetConnectionId, session.getConnectionId());
+                return;
+            }
+
+            if (!disconnected.compareAndSet(false, true)) {
+                return;
+            }
+            disconnectConsumer.unregister();
+            releaseSlot.run();
+
+            log.info("Force disconnecting client {} (connectionId={})", clientId, session.getConnectionId());
+            boolean removedLocal = localSessions.remove(clientId, session);
+            activeConnections.decrementAndGet();
+            org.dynabot.metrics.MetricsVerticle.decrementActiveConnections();
+
+            try {
+                if (endpoint.isConnected()) {
+                    endpoint.close();
+                }
+            } catch (Exception e) {
+                log.warn("Error closing endpoint for {}", clientId, e);
+            }
+
+            if (removedLocal) {
+                if (targetConnectionId != null) {
+                    // Superseded by a duplicate clientId takeover: remove only local routing entries
+                    // and release this epoch's connection key without publishing LWT or overwriting Redis session
+                    subscriptionManager.removeLocalSubscriptions(clientId);
+                    sessionManager.releaseConnection(clientId, session.getConnectionId());
+                } else {
+                    // Admin kick without epoch token
+                    disconnectHandler.handle(endpoint, session, false)
+                            .onFailure(err -> log.error("Error handling admin kick disconnect for {}: {}",
+                                    clientId, err.getMessage()));
+                }
+            } else {
+                // Already superseded locally; release only our own epoch key if still present
+                sessionManager.releaseConnection(clientId, session.getConnectionId());
+            }
+        }));
 
         // PUBLISH handler
-        endpoint.publishHandler(message -> handlePublish(endpoint, session, message));
+        endpoint.publishHandler(message -> withClientMdc(clientId, () -> handlePublish(endpoint, session, message)));
 
         // SUBSCRIBE handler
-        endpoint.subscribeHandler(message -> handleSubscribe(endpoint, session, message));
+        endpoint.subscribeHandler(message -> withClientMdc(clientId, () -> handleSubscribe(endpoint, session, message)));
 
         // UNSUBSCRIBE handler
-        endpoint.unsubscribeHandler(message -> handleUnsubscribe(endpoint, session, message));
+        endpoint.unsubscribeHandler(message -> withClientMdc(clientId, () -> handleUnsubscribe(endpoint, session, message)));
 
         // PINGREQ handler
-        endpoint.pingHandler(v -> {
-            log.trace("PING from: {}", endpoint.clientIdentifier());
+        endpoint.pingHandler(v -> withClientMdc(clientId, () -> {
+            log.trace("PING from: {}", clientId);
+            session.touch();
+            sessionManager.refreshConnectionTtl(session)
+                    .onFailure(err -> log.debug("Failed to refresh connection TTL on PING for {}: {}",
+                            clientId, err.getMessage()));
             // Vert.x automatically responds with PINGRESP
-        });
+        }));
 
         // QoS 2: PUBREL handler (client sends after receiving PUBREC)
-        endpoint.publishReleaseHandler(messageId -> handlePubrel(endpoint, session, messageId));
+        endpoint.publishReleaseHandler(messageId -> withClientMdc(clientId, () -> handlePubrel(endpoint, session, messageId)));
 
         // QoS 2: PUBCOMP handler (client sends after receiving PUBREL)
-        endpoint.publishCompletionHandler(messageId -> handlePubcomp(endpoint, session, messageId));
+        endpoint.publishCompletionHandler(messageId -> withClientMdc(clientId, () -> handlePubcomp(endpoint, session, messageId)));
 
         // QoS 1: PUBACK handler (confirmation from client for QoS 1 messages we sent)
-        endpoint.publishAcknowledgeHandler(messageId -> handlePuback(endpoint, session, messageId));
+        endpoint.publishAcknowledgeHandler(messageId -> withClientMdc(clientId, () -> handlePuback(endpoint, session, messageId)));
 
         // QoS 2: PUBREC handler (client received our QoS 2 message)
-        endpoint.publishReceivedHandler(messageId -> handlePubrec(endpoint, session, messageId));
+        endpoint.publishReceivedHandler(messageId -> withClientMdc(clientId, () -> handlePubrec(endpoint, session, messageId)));
 
-        // DISCONNECT handler
-        endpoint.disconnectHandler(v -> {
-            disconnectConsumer.unregister(); // Clean up Event Bus consumer
-            handleDisconnect(endpoint, session, false);
-        });
+        // DISCONNECT handler (graceful disconnect)
+        endpoint.disconnectHandler(v -> withClientMdc(clientId, () -> {
+            releaseSlot.run();
+            if (disconnected.compareAndSet(false, true)) {
+                disconnectConsumer.unregister();
+                handleDisconnect(endpoint, session, false);
+            }
+        }));
 
         // Connection close handler (abnormal disconnect)
-        endpoint.closeHandler(v -> {
-            disconnectConsumer.unregister(); // Clean up Event Bus consumer
-            if (localSessions.containsKey(session.getClientId())) {
+        endpoint.closeHandler(v -> withClientMdc(clientId, () -> {
+            releaseSlot.run();
+            if (disconnected.compareAndSet(false, true)) {
+                disconnectConsumer.unregister();
                 handleDisconnect(endpoint, session, true);
             }
-        });
+        }));
 
         // Exception handler
-        endpoint.exceptionHandler(err -> {
-            log.error("Exception for client {}: {}", endpoint.clientIdentifier(), err.getMessage());
-            handleDisconnect(endpoint, session, true);
-        });
+        endpoint.exceptionHandler(err -> withClientMdc(clientId, () -> {
+            log.error("Exception for client {}: {}", clientId, err.getMessage());
+            releaseSlot.run();
+            if (disconnected.compareAndSet(false, true)) {
+                disconnectConsumer.unregister();
+                handleDisconnect(endpoint, session, true);
+            }
+        }));
     }
 
     private void handlePublish(MqttEndpoint endpoint, ClientSession session, MqttPublishMessage message) {
+        String clientId = session.getClientId();
         // Update metrics with QoS level
         org.dynabot.metrics.MetricsVerticle.incrementMessagesReceived(message.qosLevel().value());
         totalMessagesReceived.incrementAndGet();
 
+        session.touch();
+        sessionManager.refreshConnectionTtl(session)
+                .onFailure(err -> log.debug("Failed to refresh connection TTL on PUBLISH for {}: {}",
+                        session.getClientId(), err.getMessage()));
+
         log.debug("PUBLISH from {}: topic={}, qos={}, payload size={}",
-                endpoint.clientIdentifier(), message.topicName(),
+                clientId, message.topicName(),
                 message.qosLevel(), message.payload().length());
 
         publishHandler.handle(endpoint, session, message)
-                .onSuccess(v -> {
-                    org.dynabot.metrics.MetricsVerticle.incrementMessagesSent();
-                    totalMessagesSent.incrementAndGet();
-                })
-                .onFailure(err -> {
+                .onFailure(err -> withClientMdc(clientId, () -> {
                     log.error("Failed to process PUBLISH from {}: {}",
-                            endpoint.clientIdentifier(), err.getMessage());
-                });
+                            clientId, err.getMessage());
+                }));
     }
 
     private void handleSubscribe(MqttEndpoint endpoint, ClientSession session, MqttSubscribeMessage message) {
+        String clientId = session.getClientId();
         log.debug("SUBSCRIBE from {}: topics={}",
-                endpoint.clientIdentifier(), message.topicSubscriptions());
+                clientId, message.topicSubscriptions());
 
         subscribeHandler.handle(endpoint, session, message)
-                .onFailure(err -> {
+                .onFailure(err -> withClientMdc(clientId, () -> {
                     log.error("Failed to process SUBSCRIBE from {}: {}",
-                            endpoint.clientIdentifier(), err.getMessage());
-                });
+                            clientId, err.getMessage());
+                }));
     }
 
     private void handleUnsubscribe(MqttEndpoint endpoint, ClientSession session, MqttUnsubscribeMessage message) {
+        String clientId = session.getClientId();
         log.debug("UNSUBSCRIBE from {}: topics={}",
-                endpoint.clientIdentifier(), message.topics());
+                clientId, message.topics());
 
         subscribeHandler.handleUnsubscribe(endpoint, session, message)
-                .onFailure(err -> {
+                .onFailure(err -> withClientMdc(clientId, () -> {
                     log.error("Failed to process UNSUBSCRIBE from {}: {}",
-                            endpoint.clientIdentifier(), err.getMessage());
-                });
+                            clientId, err.getMessage());
+                }));
     }
 
     private void handleDisconnect(MqttEndpoint endpoint, ClientSession session, boolean abnormal) {
-        log.info("Client {} disconnected (abnormal: {})", endpoint.clientIdentifier(), abnormal);
+        String clientId = session.getClientId();
+        log.info("Client {} disconnected (abnormal: {}, connectionId: {})",
+                clientId, abnormal, session.getConnectionId());
 
         activeConnections.decrementAndGet();
         org.dynabot.metrics.MetricsVerticle.decrementActiveConnections();
-        localSessions.remove(session.getClientId());
+
+        boolean removedLocal = localSessions.remove(clientId, session);
+        if (!removedLocal) {
+            // A newer session epoch already replaced this session on this verticle.
+            // Do not evict the new session, remove its subscriptions, or publish LWT.
+            log.debug("Skipping disconnect teardown for superseded session {} (connectionId={})",
+                    clientId, session.getConnectionId());
+            sessionManager.releaseConnection(clientId, session.getConnectionId());
+            return;
+        }
 
         disconnectHandler.handle(endpoint, session, abnormal)
-                .onFailure(err -> {
+                .onFailure(err -> withClientMdc(clientId, () -> {
                     log.error("Error handling disconnect for {}: {}",
-                            endpoint.clientIdentifier(), err.getMessage());
-                });
+                            clientId, err.getMessage());
+                }));
     }
-
-    private void registerEventBusHandlers() {
-
-        // Handle local publish from cluster router
-        vertx.eventBus().<io.vertx.core.json.JsonObject>consumer("mqtt.local.publish", message -> {
-            io.vertx.core.json.JsonObject body = message.body();
-            String topic = body.getString("topic");
-            Buffer payload = Buffer.buffer(body.getBinary("payload"));
-            int qos = body.getInteger("qos");
-            boolean retain = body.getBoolean("retain");
-            String excludeClientId = body.getString("excludeClientId");
-
-            // Route to local subscribers (excluding original publisher)
-            java.util.Map<String, Integer> subscribers = subscriptionManager.findMatchingSubscribers(topic);
-            for (java.util.Map.Entry<String, Integer> entry : subscribers.entrySet()) {
-                String subscriberClientId = entry.getKey();
-                if (subscriberClientId.equals(excludeClientId))
-                    continue;
-
-                int subscriberQos = entry.getValue();
-                int effectiveQos = Math.min(qos, subscriberQos);
-
-                // Deliver to local subscriber
-                sessionManager.getSession(subscriberClientId).onSuccess(optSession -> {
-                    if (optSession.isPresent() && optSession.get().isConnected()
-                            && optSession.get().getEndpoint() != null) {
-                        ClientSession session = optSession.get();
-                        int messageId = effectiveQos > 0 ? session.nextMessageId() : 0;
-                        session.getEndpoint().publish(topic, payload,
-                                io.netty.handler.codec.mqtt.MqttQoS.valueOf(effectiveQos), false, retain, messageId);
-                    }
-                });
-            }
-        });
-
-        // Broadcast address for Event Bus clustering (fallback if no Redis PubSub)
-        vertx.eventBus().<io.vertx.core.json.JsonObject>consumer("dynamq.cluster.broadcast", message -> {
-            io.vertx.core.json.JsonObject body = message.body();
-            String sourceNode = body.getString("sourceNode");
-            if (appConfig.getNodeName().equals(sourceNode))
-                return; // Skip our own broadcast
-
-            String topic = body.getString("topic");
-            Buffer payload = Buffer.buffer(body.getBinary("payload"));
-            int qos = body.getInteger("qos");
-            boolean retain = body.getBoolean("retain");
-            String excludeClientId = body.getString("excludeClientId");
-
-            // Trigger local publish
-            vertx.eventBus().publish("mqtt.local.publish", new io.vertx.core.json.JsonObject()
-                    .put("topic", topic).put("payload", payload.getBytes()).put("qos", qos).put("retain", retain)
-                    .put("excludeClientId", excludeClientId));
-        });
-
-        // Deliver specific message directly to node
-        vertx.eventBus().<io.vertx.core.json.JsonObject>consumer("mqtt.deliver." + appConfig.getNodeName(), message -> {
-            io.vertx.core.json.JsonObject body = message.body();
-            String clientId = body.getString("clientId");
-            String topic = body.getString("topic");
-            Buffer payload = Buffer.buffer(body.getBinary("payload"));
-            int qos = body.getInteger("qos");
-
-            sessionManager.getSession(clientId).onSuccess(optSession -> {
-                if (optSession.isPresent() && optSession.get().isConnected()
-                        && optSession.get().getEndpoint() != null) {
-                    ClientSession session = optSession.get();
-                    int messageId = qos > 0 ? session.nextMessageId() : 0;
-                    session.getEndpoint().publish(topic, payload, io.netty.handler.codec.mqtt.MqttQoS.valueOf(qos),
-                            false, false, messageId);
-                }
-            });
-        });
-
-        log.debug("Event bus handlers registered for verticle: {}", deploymentID());
-    }
-
     // Metrics accessors
     public long getActiveConnections() {
         return activeConnections.get();
@@ -543,19 +716,35 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         ClientSession.PendingMessage removed = session.getPendingQoS1().remove(messageId);
         if (removed != null) {
             log.debug("QoS 1 message {} acknowledged by {}", messageId, session.getClientId());
+            if (!session.isCleanSession()) {
+                sessionManager.removePendingMessage(session.getClientId(), 1, messageId)
+                        .onFailure(err -> log.warn("Failed to remove persisted QoS 1 message {} for {}: {}",
+                                messageId, session.getClientId(), err.getMessage()));
+            }
+            outboundDelivery.drainQueue(session);
         }
     }
 
     /**
      * Handle PUBREC from client (QoS 2 step 2: client received our message)
-     * We need to send PUBREL in response
+     * Transition pending entry to PUBREC_RECEIVED, refresh timestamp, and emit PUBREL.
      */
     private void handlePubrec(MqttEndpoint endpoint, ClientSession session, int messageId) {
         log.trace("PUBREC from {}: messageId={}", endpoint.clientIdentifier(), messageId);
 
-        // Move from pending QoS 2 outgoing to awaiting PUBCOMP
+        // Transition pending QoS 2 outgoing entry to PUBREC_RECEIVED
         ClientSession.PendingMessage pending = session.getPendingQoS2().get(messageId);
         if (pending != null) {
+            pending.setState(ClientSession.DeliveryState.PUBREC_RECEIVED);
+            pending.setSentAt(java.time.Instant.now());
+            pending.setRetryCount(0);
+
+            if (!session.isCleanSession()) {
+                sessionManager.savePendingMessage(session.getClientId(), pending)
+                        .onFailure(err -> log.warn("Failed to persist PUBREC_RECEIVED state for {} message {}: {}",
+                                session.getClientId(), messageId, err.getMessage()));
+            }
+
             // Send PUBREL (step 3)
             endpoint.publishRelease(messageId);
             log.debug("Sent PUBREL to {}: messageId={}", session.getClientId(), messageId);
@@ -563,24 +752,28 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     }
 
     /**
-     * Handle PUBREL from client (QoS 2 step 3: client releasing message after we
-     * sent PUBREC)
-     * We need to send PUBCOMP and process the message
+     * Handle PUBREL from client (QoS 2 step 3: client releasing inbound message after we sent PUBREC)
+     * Emit PUBCOMP and clear inbound QoS 2 tracking without touching outbound pendingQoS2.
      */
     private void handlePubrel(MqttEndpoint endpoint, ClientSession session, int messageId) {
         log.trace("PUBREL from {}: messageId={}", endpoint.clientIdentifier(), messageId);
 
-        // Send PUBCOMP (step 4) - message delivery complete
+        // Send PUBCOMP (step 4) - inbound message delivery complete
         endpoint.publishComplete(messageId);
 
-        // Remove any pending state for this message
-        session.getPendingQoS2().remove(messageId);
+        // Remove only from inbound QoS 2 tracking (separate from outbound pendingQoS2)
+        boolean removed = session.removeInboundQoS2(messageId);
+        if (removed && !session.isCleanSession()) {
+            sessionManager.removeInboundQoS2(session.getClientId(), messageId)
+                    .onFailure(err -> log.warn("Failed to remove persisted inbound QoS 2 ID {} for {}: {}",
+                            messageId, session.getClientId(), err.getMessage()));
+        }
 
-        log.debug("QoS 2 delivery complete for {}: messageId={}", session.getClientId(), messageId);
+        log.debug("Inbound QoS 2 delivery complete for {}: messageId={}", session.getClientId(), messageId);
     }
 
     /**
-     * Handle PUBCOMP from client (QoS 2 step 4: final acknowledgment)
+     * Handle PUBCOMP from client (QoS 2 step 4: final acknowledgment for outbound QoS 2)
      */
     private void handlePubcomp(MqttEndpoint endpoint, ClientSession session, int messageId) {
         log.trace("PUBCOMP from {}: messageId={}", endpoint.clientIdentifier(), messageId);
@@ -589,6 +782,12 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         ClientSession.PendingMessage removed = session.getPendingQoS2().remove(messageId);
         if (removed != null) {
             log.debug("QoS 2 message {} fully acknowledged by {}", messageId, session.getClientId());
+            if (!session.isCleanSession()) {
+                sessionManager.removePendingMessage(session.getClientId(), 2, messageId)
+                        .onFailure(err -> log.warn("Failed to remove persisted QoS 2 message {} for {}: {}",
+                                messageId, session.getClientId(), err.getMessage()));
+            }
+            outboundDelivery.drainQueue(session);
         }
     }
 }

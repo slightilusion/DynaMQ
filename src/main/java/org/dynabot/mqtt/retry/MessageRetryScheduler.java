@@ -5,26 +5,29 @@ import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
+import org.dynabot.mqtt.delivery.OutboundMessageDelivery;
 import org.dynabot.session.ClientSession;
 import org.dynabot.session.SessionManager;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * Scheduler for retrying unacknowledged QoS 1 and QoS 2 messages.
- * Periodically checks for messages that haven't been acknowledged and resends
- * them.
+ * Periodically checks active sessions for messages that haven't been acknowledged
+ * and resends PUBLISH (DUP=1) or PUBREL according to each message's DeliveryState.
  */
 @Slf4j
 public class MessageRetryScheduler {
 
-    private static final long DEFAULT_RETRY_INTERVAL_MS = 10000; // 10 seconds
-    private static final int DEFAULT_MAX_RETRIES = 3;
-
     private final Vertx vertx;
     private final SessionManager sessionManager;
+    private final Supplier<Collection<ClientSession>> activeSessionsSupplier;
+    private final OutboundMessageDelivery outboundDelivery;
     private final long retryIntervalMs;
     private final int maxRetries;
 
@@ -32,10 +35,18 @@ public class MessageRetryScheduler {
     private boolean running = false;
 
     public MessageRetryScheduler(Vertx vertx, SessionManager sessionManager, AppConfig config) {
+        this(vertx, sessionManager, config, Collections::emptyList, null);
+    }
+
+    public MessageRetryScheduler(Vertx vertx, SessionManager sessionManager, AppConfig config,
+            Supplier<Collection<ClientSession>> activeSessionsSupplier,
+            OutboundMessageDelivery outboundDelivery) {
         this.vertx = vertx;
         this.sessionManager = sessionManager;
-        this.retryIntervalMs = DEFAULT_RETRY_INTERVAL_MS;
-        this.maxRetries = DEFAULT_MAX_RETRIES;
+        this.activeSessionsSupplier = activeSessionsSupplier != null ? activeSessionsSupplier : Collections::emptyList;
+        this.outboundDelivery = outboundDelivery;
+        this.retryIntervalMs = Math.max(10L, config.getRetryIntervalMs());
+        this.maxRetries = Math.max(0, config.getMaxRetries());
     }
 
     /**
@@ -70,29 +81,28 @@ public class MessageRetryScheduler {
     }
 
     /**
-     * Process all pending messages and retry if needed
+     * Process all pending messages across active connected sessions and retry if needed.
      */
-    private void processRetries() {
-        sessionManager.getSessionCount()
-                .onSuccess(count -> {
-                    log.trace("Processing retries for {} sessions", count);
-                })
-                .onFailure(err -> {
-                    log.error("Failed to get session count for retry processing: {}", err.getMessage());
-                });
+    public void processRetries() {
+        Collection<ClientSession> sessions = activeSessionsSupplier.get();
+        if (sessions == null || sessions.isEmpty()) {
+            return;
+        }
 
-        // Note: In production, we would iterate through connected sessions
-        // For now, we process retries when messages are delivered to sessions
+        log.trace("Processing retries for {} active sessions", sessions.size());
+        for (ClientSession session : sessions) {
+            processSessionRetries(session);
+        }
     }
 
     /**
-     * Process retries for a specific client session
-     * This should be called periodically for each session with pending messages
+     * Process retries for a specific client session.
      */
     public void processSessionRetries(ClientSession session) {
         if (session == null || !session.isConnected()) {
             return;
         }
+        session.ensureInitialized();
 
         Instant now = Instant.now();
 
@@ -110,7 +120,7 @@ public class MessageRetryScheduler {
     private void processPendingMessage(ClientSession session, int messageId,
             ClientSession.PendingMessage pending, Instant now, int qos) {
 
-        if (pending.getSentAt() == null) {
+        if (pending == null || pending.getSentAt() == null) {
             return;
         }
 
@@ -123,13 +133,23 @@ public class MessageRetryScheduler {
 
         // Check max retries
         if (pending.getRetryCount() >= maxRetries) {
-            log.warn("Max retries ({}) exceeded for message {} to client {}, dropping message",
-                    maxRetries, messageId, session.getClientId());
+            log.warn("Max retries ({}) exceeded for message {} (state={}) to client {}, dropping message",
+                    maxRetries, messageId, pending.getState(), session.getClientId());
 
             if (qos == 1) {
                 session.getPendingQoS1().remove(messageId);
             } else {
                 session.getPendingQoS2().remove(messageId);
+            }
+
+            if (!session.isCleanSession() && sessionManager != null) {
+                sessionManager.removePendingMessage(session.getClientId(), qos, messageId)
+                        .onFailure(err -> log.warn("Failed to remove expired pending message {} for {}: {}",
+                                messageId, session.getClientId(), err.getMessage()));
+            }
+
+            if (outboundDelivery != null) {
+                outboundDelivery.drainQueue(session);
             }
             return;
         }
@@ -151,17 +171,35 @@ public class MessageRetryScheduler {
         pending.setSentAt(Instant.now());
         pending.setRetryCount(pending.getRetryCount() + 1);
 
-        // Resend with DUP flag set
-        session.getEndpoint().publish(
-                pending.getTopic(),
-                Buffer.buffer(pending.getPayload()),
-                MqttQoS.valueOf(qos),
-                true, // DUP flag for retransmission
-                false,
-                messageId);
+        session.runOnContext(() -> {
+            if (session.getEndpoint() == null || !session.getEndpoint().isConnected()) {
+                return;
+            }
+            if (pending.getState() == ClientSession.DeliveryState.PUBREC_RECEIVED) {
+                // QoS 2 step 3: resend PUBREL until PUBCOMP is received
+                session.getEndpoint().publishRelease(messageId);
+                log.debug("Retried PUBREL for message {} to client {} (attempt {}/{})",
+                        messageId, session.getClientId(), pending.getRetryCount(), maxRetries);
+            } else {
+                // WAIT_PUBACK or WAIT_PUBREC: resend PUBLISH with DUP=true
+                byte[] payload = pending.getPayload() != null ? pending.getPayload() : new byte[0];
+                session.getEndpoint().publish(
+                        pending.getTopic(),
+                        Buffer.buffer(payload),
+                        MqttQoS.valueOf(qos),
+                        true, // DUP flag for retransmission
+                        pending.isRetain(),
+                        messageId);
+                log.debug("Retried QoS {} PUBLISH (DUP=1) for message {} to client {} (attempt {}/{})",
+                        qos, messageId, session.getClientId(), pending.getRetryCount(), maxRetries);
+            }
+        });
 
-        log.debug("Retried message {} to client {} (attempt {}/{})",
-                messageId, session.getClientId(), pending.getRetryCount(), maxRetries);
+        if (!session.isCleanSession() && sessionManager != null) {
+            sessionManager.savePendingMessage(session.getClientId(), pending)
+                    .onFailure(err -> log.warn("Failed to persist retried message {} for {}: {}",
+                            messageId, session.getClientId(), err.getMessage()));
+        }
     }
 
     /**
@@ -170,13 +208,19 @@ public class MessageRetryScheduler {
     public void scheduleRetry(ClientSession session, int messageId,
             String topic, byte[] payload, int qos) {
 
+        ClientSession.DeliveryState state = qos == 1
+                ? ClientSession.DeliveryState.WAIT_PUBACK
+                : ClientSession.DeliveryState.WAIT_PUBREC;
+
         ClientSession.PendingMessage pending = ClientSession.PendingMessage.builder()
                 .messageId(messageId)
                 .topic(topic)
                 .payload(payload)
                 .qos(qos)
+                .state(state)
                 .sentAt(Instant.now())
                 .retryCount(0)
+                .sequence(session.nextSequence())
                 .build();
 
         if (qos == 1) {

@@ -1,0 +1,296 @@
+package org.dynabot.admin;
+
+import io.vertx.core.DeploymentOptions;
+import io.vertx.core.Future;
+import io.vertx.core.Vertx;
+import io.vertx.core.buffer.Buffer;
+import io.vertx.core.http.HttpClient;
+import io.vertx.core.http.HttpClientResponse;
+import io.vertx.core.http.HttpMethod;
+import io.vertx.core.json.JsonArray;
+import io.vertx.core.json.JsonObject;
+import io.vertx.junit5.VertxExtension;
+import io.vertx.junit5.VertxTestContext;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+
+import java.net.ServerSocket;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+@ExtendWith(VertxExtension.class)
+class AdminApiVerticleTest {
+
+    private static final String API_KEY = "verticle-test-secret-key";
+    private int adminPort;
+    private HttpClient httpClient;
+
+    @BeforeEach
+    void setUp(Vertx vertx, VertxTestContext testContext) throws Exception {
+        adminPort = findFreePort();
+        int unusedRedisPort = findFreePort();
+        httpClient = vertx.createHttpClient();
+
+        JsonObject config = new JsonObject().put("dynamq", new JsonObject()
+                .put("admin", new JsonObject()
+                        .put("port", adminPort)
+                        .put("auth", new JsonObject()
+                                .put("enabled", true)
+                                .put("api-key", API_KEY)))
+                .put("redis", new JsonObject()
+                        .put("enabled", false)
+                        .put("connection-string", "redis://127.0.0.1:" + unusedRedisPort))
+                .put("kafka", new JsonObject()
+                        .put("enabled", false)
+                        .put("bootstrap-servers", "localhost:9092")
+                        .put("topic-prefix", "dynamq.")));
+
+        vertx.deployVerticle(new AdminApiVerticle(), new DeploymentOptions().setConfig(config))
+                .onComplete(testContext.succeedingThenComplete());
+    }
+
+    private JsonObject buildConfig(JsonArray allowedOrigins, long maxBodySize) {
+        return new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("redis", new JsonObject().put("enabled", false))
+                        .put("kafka", new JsonObject().put("enabled", false))
+                        .put("admin", new JsonObject()
+                                .put("port", 0)
+                                .put("max-body-size", maxBodySize)
+                                .put("cors", new JsonObject()
+                                        .put("allowed-origins", allowedOrigins))
+                                .put("auth", new JsonObject()
+                                        .put("enabled", true)
+                                        .put("api-key", API_KEY))));
+    }
+
+    @Test
+    void enforcesCorsAllowlistAndRejectsUnlistedOrigins(Vertx vertx, VertxTestContext testContext) {
+        AdminApiVerticle verticle = new AdminApiVerticle();
+        JsonObject config = buildConfig(new JsonArray().add("https://admin.example.com"), 1024L);
+
+        vertx.deployVerticle(verticle, new DeploymentOptions().setConfig(config))
+                .compose(id -> {
+                    int port = verticle.getActualPort();
+                    HttpClient client = vertx.createHttpClient();
+
+                    // Allowed origin should receive matching Access-Control-Allow-Origin
+                    return client.request(HttpMethod.GET, port, "127.0.0.1", "/health")
+                            .compose(req -> req.putHeader("Origin", "https://admin.example.com").send())
+                            .compose(resp -> {
+                                testContext.verify(() -> {
+                                    assertEquals(200, resp.statusCode());
+                                    assertEquals("https://admin.example.com",
+                                            resp.getHeader("Access-Control-Allow-Origin"));
+                                });
+                                // Disallowed origin must NOT receive Access-Control-Allow-Origin
+                                return client.request(HttpMethod.GET, port, "127.0.0.1", "/health")
+                                        .compose(req -> req.putHeader("Origin", "https://evil.example.com").send());
+                            })
+                            .map(resp -> {
+                                testContext.verify(() -> {
+                                    String allowOrigin = resp.getHeader("Access-Control-Allow-Origin");
+                                    assertNull(allowOrigin);
+                                    assertNotEquals("*", allowOrigin);
+                                });
+                                return null;
+                            });
+                })
+                .onComplete(testContext.succeedingThenComplete());
+    }
+
+    @Test
+    void rejectsAllCrossOriginRequestsWhenAllowlistIsEmpty(Vertx vertx, VertxTestContext testContext) {
+        AdminApiVerticle verticle = new AdminApiVerticle();
+        JsonObject config = buildConfig(new JsonArray(), 1024L);
+
+        vertx.deployVerticle(verticle, new DeploymentOptions().setConfig(config))
+                .compose(id -> {
+                    int port = verticle.getActualPort();
+                    HttpClient client = vertx.createHttpClient();
+                    return client.request(HttpMethod.GET, port, "127.0.0.1", "/health")
+                            .compose(req -> req.putHeader("Origin", "https://admin.example.com").send());
+                })
+                .onComplete(testContext.succeeding(resp -> testContext.verify(() -> {
+                    assertNull(resp.getHeader("Access-Control-Allow-Origin"));
+                    testContext.completeNow();
+                })));
+    }
+
+    @Test
+    void enforcesConfiguredBodySizeLimit(Vertx vertx, VertxTestContext testContext) {
+        AdminApiVerticle verticle = new AdminApiVerticle();
+        JsonObject config = buildConfig(new JsonArray().add("https://admin.example.com"), 64L);
+
+        vertx.deployVerticle(verticle, new DeploymentOptions().setConfig(config))
+                .compose(id -> {
+                    int port = verticle.getActualPort();
+                    HttpClient client = vertx.createHttpClient();
+                    String oversizedPayload = "{\"data\":\"" + "A".repeat(256) + "\"}";
+
+                    return client.request(HttpMethod.POST, port, "127.0.0.1", "/api/admin/acl/rules")
+                            .compose(req -> req
+                                    .putHeader("X-API-Key", API_KEY)
+                                    .putHeader("Content-Type", "application/json")
+                                    .send(Buffer.buffer(oversizedPayload)));
+                })
+                .onComplete(testContext.succeeding(resp -> testContext.verify(() -> {
+                    assertEquals(413, resp.statusCode());
+                    testContext.completeNow();
+                })));
+    }
+
+    @Test
+    void rejectsQueryStringApiKeyOnAdminRoutes(Vertx vertx, VertxTestContext testContext) {
+        AdminApiVerticle verticle = new AdminApiVerticle();
+        JsonObject config = buildConfig(new JsonArray().add("https://admin.example.com"), 1024L);
+
+        vertx.deployVerticle(verticle, new DeploymentOptions().setConfig(config))
+                .compose(id -> {
+                    int port = verticle.getActualPort();
+                    HttpClient client = vertx.createHttpClient();
+                    return client.request(HttpMethod.GET, port, "127.0.0.1", "/api/admin/health?api-key=" + API_KEY)
+                            .compose(req -> req.send());
+                })
+                .onComplete(testContext.succeeding(resp -> testContext.verify(() -> {
+                    assertEquals(401, resp.statusCode());
+                    testContext.completeNow();
+                })));
+    }
+
+    @Test
+    void healthEndpointIsAccessibleWithoutAuth(VertxTestContext testContext) {
+        sendRequest(HttpMethod.GET, "/health", null, null)
+                .onComplete(testContext.succeeding(resp -> testContext.verify(() -> {
+                    assertEquals(200, resp.statusCode);
+                    assertEquals("UP", new JsonObject(resp.body).getString("status"));
+                    testContext.completeNow();
+                })));
+    }
+
+    @Test
+    void enforcesApiKeyAuthenticationOnAdminRoutes(VertxTestContext testContext) {
+        sendRequest(HttpMethod.GET, "/api/admin/kafka/config", null, null)
+                .compose(missingKey -> {
+                    assertEquals(401, missingKey.statusCode);
+                    assertTrue(new JsonObject(missingKey.body).getBoolean("error"));
+                    return sendRequest(HttpMethod.GET, "/api/admin/kafka/config", "wrong-key", null);
+                })
+                .compose(wrongKey -> {
+                    assertEquals(403, wrongKey.statusCode);
+                    assertTrue(new JsonObject(wrongKey.body).getBoolean("error"));
+                    return sendRequest(HttpMethod.GET, "/api/admin/kafka/config", API_KEY, null);
+                })
+                .onComplete(testContext.succeeding(validKey -> testContext.verify(() -> {
+                    assertEquals(200, validKey.statusCode);
+                    JsonObject json = new JsonObject(validKey.body);
+                    assertEquals("localhost:9092", json.getString("bootstrapServers"));
+                    assertFalse(json.getBoolean("enabled"));
+                    testContext.completeNow();
+                })));
+    }
+
+    @Test
+    void supportsDataRoutesCrudAndToggle(VertxTestContext testContext) {
+        JsonObject createPayload = new JsonObject()
+                .put("mqttTopicPattern", "sensors/+/temp")
+                .put("kafkaTopic", "iot-temperature")
+                .put("enabled", true)
+                .put("transformType", "JSON_WRAP")
+                .put("description", "Temperature telemetry");
+
+        sendRequest(HttpMethod.POST, "/api/admin/routes", API_KEY, createPayload)
+                .compose(created -> {
+                    assertEquals(200, created.statusCode);
+                    JsonObject createdJson = new JsonObject(created.body);
+                    assertTrue(createdJson.getBoolean("success"));
+                    String routeId = createdJson.getJsonObject("route").getString("id");
+                    assertNotNull(routeId);
+
+                    return sendRequest(HttpMethod.GET, "/api/admin/routes", API_KEY, null)
+                            .compose(listed -> {
+                                assertEquals(200, listed.statusCode);
+                                JsonObject listJson = new JsonObject(listed.body);
+                                assertEquals(1, listJson.getInteger("total"));
+                                assertEquals(1, listJson.getInteger("enabled"));
+                                return sendRequest(HttpMethod.PUT, "/api/admin/routes/" + routeId + "/toggle", API_KEY, null);
+                            })
+                            .compose(toggled -> {
+                                assertEquals(200, toggled.statusCode);
+                                assertFalse(new JsonObject(toggled.body).getJsonObject("route").getBoolean("enabled"));
+                                JsonObject updatePayload = new JsonObject().put("description", "Updated description");
+                                return sendRequest(HttpMethod.PUT, "/api/admin/routes/" + routeId, API_KEY, updatePayload);
+                            })
+                            .compose(updated -> {
+                                assertEquals(200, updated.statusCode);
+                                assertEquals("Updated description",
+                                        new JsonObject(updated.body).getJsonObject("route").getString("description"));
+                                return sendRequest(HttpMethod.DELETE, "/api/admin/routes/" + routeId, API_KEY, null);
+                            })
+                            .compose(deleted -> {
+                                assertEquals(200, deleted.statusCode);
+                                assertTrue(new JsonObject(deleted.body).getBoolean("success"));
+                                return sendRequest(HttpMethod.DELETE, "/api/admin/routes/" + routeId, API_KEY, null);
+                            });
+                })
+                .onComplete(testContext.succeeding(notFound -> testContext.verify(() -> {
+                    assertEquals(404, notFound.statusCode);
+                    assertTrue(new JsonObject(notFound.body).getBoolean("error"));
+                    testContext.completeNow();
+                })));
+    }
+
+    @Test
+    void returnsKafkaStatusRealtimeMetricsFallbackAndComponentHealth(VertxTestContext testContext) {
+        sendRequest(HttpMethod.GET, "/api/admin/kafka/status", API_KEY, null)
+                .compose(kafkaStatus -> {
+                    assertEquals(200, kafkaStatus.statusCode);
+                    JsonObject json = new JsonObject(kafkaStatus.body);
+                    assertFalse(json.getBoolean("connected"));
+                    assertEquals(0, json.getInteger("routeCount"));
+                    return sendRequest(HttpMethod.GET, "/api/admin/metrics/realtime", API_KEY, null);
+                })
+                .compose(metrics -> {
+                    assertEquals(200, metrics.statusCode);
+                    JsonObject json = new JsonObject(metrics.body);
+                    assertNotNull(json.getJsonObject("connections"));
+                    assertNotNull(json.getJsonObject("messages"));
+                    assertNotNull(json.getJsonObject("memory"));
+                    return sendRequest(HttpMethod.GET, "/api/admin/health", API_KEY, null);
+                })
+                .onComplete(testContext.succeeding(health -> testContext.verify(() -> {
+                    assertEquals(200, health.statusCode);
+                    JsonObject json = new JsonObject(health.body);
+                    assertEquals("UP", json.getString("status"));
+                    assertEquals("DISABLED", json.getJsonObject("components").getJsonObject("redis").getString("status"));
+                    assertEquals("DISABLED", json.getJsonObject("components").getJsonObject("kafka").getString("status"));
+                    testContext.completeNow();
+                })));
+    }
+
+    private Future<ResponseData> sendRequest(HttpMethod method, String path, String apiKey, JsonObject body) {
+        return httpClient.request(method, adminPort, "127.0.0.1", path)
+                .compose(req -> {
+                    if (apiKey != null) {
+                        req.putHeader("X-API-Key", apiKey);
+                    }
+                    if (body != null) {
+                        req.putHeader("Content-Type", "application/json");
+                        return req.send(Buffer.buffer(body.encode()));
+                    }
+                    return req.send();
+                })
+                .compose((HttpClientResponse resp) -> resp.body()
+                        .map(buf -> new ResponseData(resp.statusCode(), buf.toString())));
+    }
+
+    private static int findFreePort() throws Exception {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
+        }
+    }
+
+    private record ResponseData(int statusCode, String body) {
+    }
+}

@@ -7,15 +7,17 @@ import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.RoutingContext;
-import io.vertx.redis.client.Redis;
 import io.vertx.redis.client.RedisAPI;
-import io.vertx.redis.client.RedisOptions;
+import io.vertx.redis.client.Response;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.acl.AclRule;
 import org.dynabot.config.AppConfig;
+import org.dynabot.health.HealthProbeService;
 import org.dynabot.metrics.MetricsVerticle;
 import org.dynabot.routing.DataRoute;
 import org.dynabot.routing.RouteManager;
+import org.dynabot.session.RedisSessionManager;
+import org.dynabot.session.ResilientRedisClient;
 
 import java.time.Instant;
 import java.util.*;
@@ -72,28 +74,57 @@ public class AdminController {
     private static final String NODE_HEARTBEAT_KEY_PREFIX = "dynamq:node:";
     private static final String ACL_RULES_KEY = "dynamq:acl:rules";
     private static final String SUBSCRIPTION_KEY_PREFIX = "dynamq:subscriptions:";
+    private static final int DEFAULT_SCAN_LIMIT = 100;
+    private static final int MAX_SCAN_LIMIT = 1000;
 
     private final Vertx vertx;
-    private final RedisAPI redis;
+    private final ResilientRedisClient redisClient;
+    private final RedisAPI directRedis;
     private final ObjectMapper objectMapper;
     private final AppConfig config;
     private final RouteManager routeManager;
+    private final HealthProbeService healthProbeService;
 
     public AdminController(Vertx vertx, AppConfig config) {
+        this(vertx, config, HealthProbeService.getShared(vertx, config));
+    }
+
+    public AdminController(Vertx vertx, AppConfig config, HealthProbeService healthProbeService) {
         this.vertx = vertx;
         this.config = config;
         this.objectMapper = new ObjectMapper();
-
-        // Create Redis client
-        RedisOptions options = new RedisOptions()
-                .setConnectionString(config.getRedisConnectionString())
-                .setMaxPoolSize(config.getRedisMaxPoolSize());
-
-        Redis client = Redis.createClient(vertx, options);
-        this.redis = RedisAPI.api(client);
+        this.healthProbeService = healthProbeService;
+        this.redisClient = ResilientRedisClient.getShared(vertx, config);
+        this.directRedis = null;
 
         // Initialize RouteManager
         this.routeManager = new RouteManager(vertx, config);
+    }
+
+    /**
+     * Package-private constructor for unit testing with injected RedisAPI and RouteManager.
+     */
+    AdminController(Vertx vertx, AppConfig config, RedisAPI directRedis, RouteManager routeManager) {
+        this.vertx = vertx;
+        this.config = config;
+        this.objectMapper = new ObjectMapper();
+        this.redisClient = null;
+        this.directRedis = directRedis;
+        this.routeManager = routeManager;
+        this.healthProbeService = HealthProbeService.getShared(vertx, config);
+    }
+
+    private RedisAPI redis() {
+        return directRedis != null ? directRedis : (redisClient != null ? redisClient.api() : null);
+    }
+
+    /**
+     * Stop owned resources (e.g., RouteManager Pub/Sub connection).
+     */
+    public void stop() {
+        if (routeManager != null) {
+            routeManager.stop();
+        }
     }
 
     /**
@@ -123,20 +154,30 @@ public class AdminController {
      * Returns list of connected clients
      */
     public void getClients(RoutingContext ctx) {
+        RedisAPI api = redis();
+        if (api == null) {
+            sendError(ctx, 503, "Redis unavailable");
+            return;
+        }
+
         // Check if onlineOnly filter is requested
         boolean onlineOnly = "true".equalsIgnoreCase(ctx.request().getParam("onlineOnly"));
+        String cursor = Optional.ofNullable(ctx.request().getParam("cursor")).filter(s -> !s.isBlank()).orElse("0");
+        int limit = parseScanLimit(ctx.request().getParam("limit"));
 
-        // Get all session keys
-        redis.keys(SESSION_KEY_PREFIX + "*")
-                .onSuccess(keys -> {
-                    if (keys == null || keys.size() == 0) {
-                        sendJson(ctx, new JsonObject().put("clients", new JsonArray()));
+        // Non-blocking cursor-based SCAN for session keys
+        scanKeys(api, SESSION_KEY_PREFIX + "*", cursor, limit)
+                .onSuccess(scanResult -> {
+                    if (scanResult.keys.isEmpty()) {
+                        sendJson(ctx, new JsonObject()
+                                .put("clients", new JsonArray())
+                                .put("cursor", scanResult.nextCursor)
+                                .put("hasMore", !"0".equals(scanResult.nextCursor)));
                         return;
                     }
 
                     List<Future<JsonObject>> clientFutures = new ArrayList<>();
-                    for (int i = 0; i < keys.size(); i++) {
-                        String key = keys.get(i).toString();
+                    for (String key : scanResult.keys) {
                         String clientId = key.replace(SESSION_KEY_PREFIX, "");
                         clientFutures.add(getClientInfo(clientId));
                     }
@@ -154,7 +195,10 @@ public class AdminController {
                                         clients.add(client);
                                     }
                                 }
-                                sendJson(ctx, new JsonObject().put("clients", clients));
+                                sendJson(ctx, new JsonObject()
+                                        .put("clients", clients)
+                                        .put("cursor", scanResult.nextCursor)
+                                        .put("hasMore", !"0".equals(scanResult.nextCursor)));
                             })
                             .onFailure(err -> sendError(ctx, 500, err.getMessage()));
                 })
@@ -166,10 +210,15 @@ public class AdminController {
      * Returns detailed info for a single client including subscriptions
      */
     public void getClientDetail(RoutingContext ctx) {
+        RedisAPI api = redis();
+        if (api == null) {
+            sendError(ctx, 503, "Redis unavailable");
+            return;
+        }
         String clientId = ctx.pathParam("clientId");
 
-        Future<io.vertx.redis.client.Response> sessionFuture = redis.get(SESSION_KEY_PREFIX + clientId);
-        Future<io.vertx.redis.client.Response> subsFuture = redis.get(SUBSCRIPTION_KEY_PREFIX + clientId);
+        Future<io.vertx.redis.client.Response> sessionFuture = api.get(SESSION_KEY_PREFIX + clientId);
+        Future<io.vertx.redis.client.Response> subsFuture = api.get(SUBSCRIPTION_KEY_PREFIX + clientId);
 
         Future.all(sessionFuture, subsFuture)
                 .onSuccess(cf -> {
@@ -225,6 +274,11 @@ public class AdminController {
      * Kicks a client
      */
     public void kickClient(RoutingContext ctx) {
+        RedisAPI api = redis();
+        if (api == null) {
+            sendError(ctx, 503, "Redis unavailable");
+            return;
+        }
         String clientId = ctx.pathParam("clientId");
 
         // Use Event Bus to broadcast disconnect to all local verticles
@@ -232,7 +286,7 @@ public class AdminController {
         log.info("Kick command sent for client: {}", clientId);
 
         // Also broadcast via Redis for cluster mode
-        redis.smembers(ACTIVE_NODES_KEY)
+        api.smembers(ACTIVE_NODES_KEY)
                 .onSuccess(nodes -> {
                     if (nodes != null && nodes.size() > 0) {
                         for (int i = 0; i < nodes.size(); i++) {
@@ -242,37 +296,48 @@ public class AdminController {
                                     .put("clientId", clientId)
                                     .put("targetNode", targetNode)
                                     .put("sourceNode", "admin-api");
-                            redis.publish("dynamq:cluster:kick", kickMessage.encode());
+                            api.publish("dynamq:cluster:kick", kickMessage.encode());
                         }
                     }
                 });
 
-        // Remove session and subscriptions from Redis
-        redis.del(List.of(SESSION_KEY_PREFIX + clientId))
-                .onSuccess(r -> {
-                    redis.del(List.of(SUBSCRIPTION_KEY_PREFIX + clientId));
-                    sendJson(ctx, new JsonObject()
-                            .put("success", true)
-                            .put("message", "Client kicked: " + clientId));
-                })
+        // Remove session, connection, subscriptions, and index set entries from Redis
+        api.del(List.of(SESSION_KEY_PREFIX + clientId, CONNECTION_KEY_PREFIX + clientId, SUBSCRIPTION_KEY_PREFIX + clientId))
+                .compose(r -> Future.all(
+                        api.srem(List.of(RedisSessionManager.ACTIVE_SESSIONS_KEY, clientId)),
+                        api.srem(List.of(RedisSessionManager.ACTIVE_CONNECTIONS_KEY, clientId))))
+                .onSuccess(r -> sendJson(ctx, new JsonObject()
+                        .put("success", true)
+                        .put("message", "Client kicked: " + clientId)))
                 .onFailure(err -> sendError(ctx, 500, err.getMessage()));
     }
 
     /**
      * GET /api/admin/subscriptions
-     * Returns all subscriptions
+     * Returns all subscriptions (paginated via non-blocking Redis SCAN)
      */
     public void getSubscriptions(RoutingContext ctx) {
-        redis.keys(SUBSCRIPTION_KEY_PREFIX + "*")
-                .onSuccess(keys -> {
-                    if (keys == null || keys.size() == 0) {
-                        sendJson(ctx, new JsonObject().put("subscriptions", new JsonArray()));
+        RedisAPI api = redis();
+        if (api == null) {
+            sendError(ctx, 503, "Redis unavailable");
+            return;
+        }
+
+        String cursor = Optional.ofNullable(ctx.request().getParam("cursor")).filter(s -> !s.isBlank()).orElse("0");
+        int limit = parseScanLimit(ctx.request().getParam("limit"));
+
+        scanKeys(api, SUBSCRIPTION_KEY_PREFIX + "*", cursor, limit)
+                .onSuccess(scanResult -> {
+                    if (scanResult.keys.isEmpty()) {
+                        sendJson(ctx, new JsonObject()
+                                .put("subscriptions", new JsonArray())
+                                .put("cursor", scanResult.nextCursor)
+                                .put("hasMore", !"0".equals(scanResult.nextCursor)));
                         return;
                     }
 
                     List<Future<JsonObject>> subFutures = new ArrayList<>();
-                    for (int i = 0; i < keys.size(); i++) {
-                        String key = keys.get(i).toString();
+                    for (String key : scanResult.keys) {
                         String clientId = key.replace(SUBSCRIPTION_KEY_PREFIX, "");
                         subFutures.add(getClientSubscriptions(clientId));
                     }
@@ -285,7 +350,10 @@ public class AdminController {
                                         subscriptions.add(f.result());
                                     }
                                 }
-                                sendJson(ctx, new JsonObject().put("subscriptions", subscriptions));
+                                sendJson(ctx, new JsonObject()
+                                        .put("subscriptions", subscriptions)
+                                        .put("cursor", scanResult.nextCursor)
+                                        .put("hasMore", !"0".equals(scanResult.nextCursor)));
                             })
                             .onFailure(err -> sendError(ctx, 500, err.getMessage()));
                 })
@@ -297,7 +365,12 @@ public class AdminController {
      * Returns cluster node status
      */
     public void getClusterNodes(RoutingContext ctx) {
-        redis.smembers(ACTIVE_NODES_KEY)
+        RedisAPI api = redis();
+        if (api == null) {
+            sendError(ctx, 503, "Redis unavailable");
+            return;
+        }
+        api.smembers(ACTIVE_NODES_KEY)
                 .onSuccess(members -> {
                     if (members == null || members.size() == 0) {
                         sendJson(ctx, new JsonObject().put("nodes", new JsonArray()));
@@ -330,7 +403,12 @@ public class AdminController {
      * Returns ACL rules
      */
     public void getAclRules(RoutingContext ctx) {
-        redis.get(ACL_RULES_KEY)
+        RedisAPI api = redis();
+        if (api == null) {
+            sendError(ctx, 503, "Redis unavailable");
+            return;
+        }
+        api.get(ACL_RULES_KEY)
                 .onSuccess(response -> {
                     if (response == null) {
                         sendJson(ctx, new JsonObject().put("rules", new JsonArray()));
@@ -372,7 +450,12 @@ public class AdminController {
         newRule.setPriority(body.getInteger("priority", 0));
 
         // Get existing rules, add new one, save
-        redis.get(ACL_RULES_KEY)
+        RedisAPI api = redis();
+        if (api == null) {
+            sendError(ctx, 503, "Redis unavailable");
+            return;
+        }
+        api.get(ACL_RULES_KEY)
                 .onSuccess(response -> {
                     List<AclRule> rules = new ArrayList<>();
                     if (response != null) {
@@ -391,7 +474,7 @@ public class AdminController {
 
                     try {
                         String json = objectMapper.writeValueAsString(rules);
-                        redis.set(List.of(ACL_RULES_KEY, json))
+                        api.set(List.of(ACL_RULES_KEY, json))
                                 .onSuccess(v -> sendJson(ctx, new JsonObject()
                                         .put("success", true)
                                         .put("rule", JsonObject.mapFrom(newRule))))
@@ -408,9 +491,14 @@ public class AdminController {
      * Deletes an ACL rule
      */
     public void deleteAclRule(RoutingContext ctx) {
+        RedisAPI api = redis();
+        if (api == null) {
+            sendError(ctx, 503, "Redis unavailable");
+            return;
+        }
         String ruleId = ctx.pathParam("ruleId");
 
-        redis.get(ACL_RULES_KEY)
+        api.get(ACL_RULES_KEY)
                 .onSuccess(response -> {
                     if (response == null) {
                         sendError(ctx, 404, "Rule not found");
@@ -430,7 +518,7 @@ public class AdminController {
                         }
 
                         String json = objectMapper.writeValueAsString(rules);
-                        redis.set(List.of(ACL_RULES_KEY, json))
+                        api.set(List.of(ACL_RULES_KEY, json))
                                 .onSuccess(v -> sendJson(ctx, new JsonObject()
                                         .put("success", true)
                                         .put("message", "Rule deleted")))
@@ -566,17 +654,29 @@ public class AdminController {
 
     /**
      * GET /api/admin/kafka/status
-     * Returns Kafka connection status
+     * Returns Kafka connection status by probing broker reachability when enabled.
      */
     public void getKafkaStatus(RoutingContext ctx) {
-        // For now, return basic status - could be enhanced with actual connection check
-        JsonObject status = new JsonObject()
-                .put("connected", config.isKafkaEnabled())
-                .put("bootstrapServers", config.getKafkaBootstrapServers())
-                .put("routeCount", routeManager.getRouteCount())
-                .put("enabledRoutes", routeManager.getEnabledRouteCount());
+        healthProbeService.checkKafka()
+                .onSuccess(kafkaHealth -> {
+                    boolean connected = kafkaHealth.isEnabled() && kafkaHealth.isHealthy();
+                    int statusCode = (!kafkaHealth.isEnabled() || kafkaHealth.isHealthy()) ? 200 : 503;
 
-        sendJson(ctx, status);
+                    JsonObject status = new JsonObject()
+                            .put("status", kafkaHealth.getStatus())
+                            .put("enabled", kafkaHealth.isEnabled())
+                            .put("connected", connected)
+                            .put("bootstrapServers", config.getKafkaBootstrapServers())
+                            .put("routeCount", routeManager.getRouteCount())
+                            .put("enabledRoutes", routeManager.getEnabledRouteCount());
+
+                    if (kafkaHealth.getError() != null && !kafkaHealth.getError().isBlank()) {
+                        status.put("error", kafkaHealth.getError());
+                    }
+
+                    sendJson(ctx, statusCode, status);
+                })
+                .onFailure(err -> sendError(ctx, 503, err.getMessage()));
     }
 
     private static final String METRICS_KEY_PREFIX = "dynamq:metrics:";
@@ -602,16 +702,21 @@ public class AdminController {
                 MetricsVerticle.getClusterStartTimeKey() // index 10: cluster start time
         );
 
-        // Get cluster-wide active connections and all metrics
-        Future<io.vertx.redis.client.Response> connectionsFuture = redis.keys("dynamq:connection:*");
-        Future<io.vertx.redis.client.Response> metricsFuture = redis.mget(metricsKeys);
+        // Get cluster-wide active connections (O(1) SCARD) and all metrics
+        RedisAPI api = redis();
+        if (api == null) {
+            sendLocalMetrics(ctx);
+            return;
+        }
+        Future<io.vertx.redis.client.Response> connectionsFuture = api.scard(RedisSessionManager.ACTIVE_CONNECTIONS_KEY);
+        Future<io.vertx.redis.client.Response> metricsFuture = api.mget(metricsKeys);
 
         Future.all(connectionsFuture, metricsFuture)
                 .onSuccess(cf -> {
                     io.vertx.redis.client.Response connectionsResponse = connectionsFuture.result();
                     io.vertx.redis.client.Response metricsResponse = metricsFuture.result();
 
-                    long clusterActiveConnections = connectionsResponse != null ? connectionsResponse.size() : 0;
+                    long clusterActiveConnections = connectionsResponse != null ? connectionsResponse.toLong() : 0;
 
                     // Parse metrics from Redis response, fallback to 0 if null
                     long messagesReceived = parseMetricValue(metricsResponse, 0);
@@ -666,8 +771,8 @@ public class AdminController {
                             .put("system", new JsonObject()
                                     .put("availableProcessors", runtime.availableProcessors()))
                             .put("routes", new JsonObject()
-                                    .put("total", routeManager.getRouteCount())
-                                    .put("enabled", routeManager.getEnabledRouteCount()));
+                                    .put("total", routeManager != null ? routeManager.getRouteCount() : 0)
+                                    .put("enabled", routeManager != null ? routeManager.getEnabledRouteCount() : 0));
 
                     sendJson(ctx, metrics);
                 })
@@ -739,48 +844,102 @@ public class AdminController {
 
     /**
      * GET /api/admin/health
-     * Returns health status for all components
+     * Returns health status for all components with HTTP 503 if any enabled dependency is DOWN.
      */
     public void getHealthStatus(RoutingContext ctx) {
-        Future<String> redisFuture = redis.ping(List.of())
-                .map(r -> "UP")
-                .otherwise("DOWN");
-
-        redisFuture.onSuccess(redisStatus -> {
-            JsonObject health = new JsonObject()
-                    .put("status", "UP")
-                    .put("timestamp", Instant.now().toString())
-                    .put("components", new JsonObject()
-                            .put("redis", new JsonObject()
-                                    .put("status", redisStatus)
-                                    .put("enabled", config.isRedisEnabled()))
-                            .put("kafka", new JsonObject()
-                                    .put("status", config.isKafkaEnabled() ? "UP" : "DISABLED")
-                                    .put("enabled", config.isKafkaEnabled())
-                                    .put("bootstrapServers", config.getKafkaBootstrapServers())));
-
-            sendJson(ctx, health);
-        }).onFailure(err -> sendError(ctx, 500, err.getMessage()));
+        healthProbeService.checkHealth()
+                .onSuccess(report -> {
+                    int statusCode = report.isHealthy() ? 200 : 503;
+                    JsonObject health = report.toJson("UP", config.getKafkaBootstrapServers());
+                    sendJson(ctx, statusCode, health);
+                })
+                .onFailure(err -> sendError(ctx, 503, err.getMessage()));
     }
 
     // ========== Helper Methods ==========
 
-    private Future<Long> getClientCount() {
-        return redis.keys(SESSION_KEY_PREFIX + "*")
-                .map(keys -> keys != null ? (long) keys.size() : 0L);
+    private int parseScanLimit(String limitParam) {
+        if (limitParam == null || limitParam.isBlank()) {
+            return DEFAULT_SCAN_LIMIT;
+        }
+        try {
+            int parsed = Integer.parseInt(limitParam);
+            if (parsed <= 0) {
+                return DEFAULT_SCAN_LIMIT;
+            }
+            return Math.min(parsed, MAX_SCAN_LIMIT);
+        } catch (NumberFormatException e) {
+            return DEFAULT_SCAN_LIMIT;
+        }
+    }
+
+    private static final class ScanResult {
+        final List<String> keys;
+        final String nextCursor;
+
+        ScanResult(List<String> keys, String nextCursor) {
+            this.keys = keys;
+            this.nextCursor = nextCursor;
+        }
+    }
+
+    private Future<ScanResult> scanKeys(RedisAPI api, String pattern, String startCursor, int limit) {
+        return scanKeysRecursive(api, pattern, startCursor, limit, new LinkedHashSet<>());
+    }
+
+    private Future<ScanResult> scanKeysRecursive(RedisAPI api, String pattern, String cursor, int limit,
+            Set<String> collected) {
+        int remaining = Math.max(1, limit - collected.size());
+        return api.scan(List.of(cursor, "MATCH", pattern, "COUNT", String.valueOf(Math.max(remaining, 50))))
+                .compose(response -> {
+                    if (response == null || response.size() < 2) {
+                        return Future.succeededFuture(new ScanResult(new ArrayList<>(collected), "0"));
+                    }
+
+                    String nextCursor = response.get(0).toString();
+                    Response batch = response.get(1);
+                    if (batch != null) {
+                        for (Response item : batch) {
+                            collected.add(item.toString());
+                        }
+                    }
+
+                    if ("0".equals(nextCursor) || collected.size() >= limit) {
+                        return Future.succeededFuture(new ScanResult(new ArrayList<>(collected), nextCursor));
+                    }
+
+                    return scanKeysRecursive(api, pattern, nextCursor, limit, collected);
+                });
+    }
+
+    Future<Long> getClientCount() {
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.succeededFuture(0L);
+        }
+        return api.scard(RedisSessionManager.ACTIVE_SESSIONS_KEY)
+                .map(response -> response != null ? response.toLong() : 0L);
     }
 
     private Future<Long> getNodeCount() {
-        return redis.scard(ACTIVE_NODES_KEY)
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.succeededFuture(0L);
+        }
+        return api.scard(ACTIVE_NODES_KEY)
                 .map(response -> response != null ? response.toLong() : 0L);
     }
 
     private static final String CONNECTION_KEY_PREFIX = "dynamq:connection:";
 
     private Future<JsonObject> getClientInfo(String clientId) {
-        Future<io.vertx.redis.client.Response> sessionFuture = redis.get(SESSION_KEY_PREFIX + clientId);
-        Future<io.vertx.redis.client.Response> subsFuture = redis.get(SUBSCRIPTION_KEY_PREFIX + clientId);
-        Future<io.vertx.redis.client.Response> connectionFuture = redis
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis unavailable");
+        }
+        Future<io.vertx.redis.client.Response> sessionFuture = api.get(SESSION_KEY_PREFIX + clientId);
+        Future<io.vertx.redis.client.Response> subsFuture = api.get(SUBSCRIPTION_KEY_PREFIX + clientId);
+        Future<io.vertx.redis.client.Response> connectionFuture = api
                 .exists(java.util.List.of(CONNECTION_KEY_PREFIX + clientId));
 
         return Future.all(sessionFuture, subsFuture, connectionFuture)
@@ -828,7 +987,11 @@ public class AdminController {
     }
 
     private Future<JsonObject> getClientSubscriptions(String clientId) {
-        return redis.get(SUBSCRIPTION_KEY_PREFIX + clientId)
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis unavailable");
+        }
+        return api.get(SUBSCRIPTION_KEY_PREFIX + clientId)
                 .map(response -> {
                     JsonObject result = new JsonObject().put("clientId", clientId);
                     if (response != null) {
@@ -855,8 +1018,12 @@ public class AdminController {
     }
 
     private Future<JsonObject> getNodeInfo(String nodeId) {
-        Future<io.vertx.redis.client.Response> heartbeatFuture = redis.get(NODE_HEARTBEAT_KEY_PREFIX + nodeId);
-        Future<io.vertx.redis.client.Response> metricsFuture = redis.get("dynamq:node:metrics:" + nodeId);
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis unavailable");
+        }
+        Future<io.vertx.redis.client.Response> heartbeatFuture = api.get(NODE_HEARTBEAT_KEY_PREFIX + nodeId);
+        Future<io.vertx.redis.client.Response> metricsFuture = api.get("dynamq:node:metrics:" + nodeId);
 
         return Future.all(heartbeatFuture, metricsFuture)
                 .map(cf -> {
@@ -896,7 +1063,12 @@ public class AdminController {
     }
 
     private void sendJson(RoutingContext ctx, JsonObject json) {
+        sendJson(ctx, 200, json);
+    }
+
+    private void sendJson(RoutingContext ctx, int statusCode, JsonObject json) {
         ctx.response()
+                .setStatusCode(statusCode)
                 .putHeader("Content-Type", "application/json")
                 .end(json.encode());
     }

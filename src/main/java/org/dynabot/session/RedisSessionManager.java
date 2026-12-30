@@ -1,16 +1,29 @@
 package org.dynabot.session;
 
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
+import io.vertx.core.json.JsonObject;
+import io.vertx.mqtt.MqttEndpoint;
 import io.vertx.redis.client.*;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
 import org.dynabot.util.JsonUtils;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.time.Instant;
+import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Redis-based distributed session manager.
@@ -19,75 +32,326 @@ import java.util.concurrent.ConcurrentHashMap;
 @Slf4j
 public class RedisSessionManager implements SessionManager {
 
-    private static final String SESSION_KEY_PREFIX = "dynamq:session:";
-    private static final String CONNECTION_KEY_PREFIX = "dynamq:connection:";
+    static final String SESSION_KEY_PREFIX = "dynamq:session:";
+    static final String CONNECTION_KEY_PREFIX = "dynamq:connection:";
+    private static final String SUBSCRIPTION_KEY_PREFIX = "dynamq:subscriptions:";
+    private static final String OFFLINE_KEY_PREFIX = "dynamq:offline:";
+    private static final String INFLIGHT_QOS1_KEY_PREFIX = "dynamq:inflight:qos1:";
+    private static final String INFLIGHT_QOS2_KEY_PREFIX = "dynamq:inflight:qos2:";
+    private static final String INBOUND_QOS2_KEY_PREFIX = "dynamq:inbound:qos2:";
+    private static final String QUEUE_KEY_PREFIX = "dynamq:queue:";
     private static final String SESSION_COUNT_KEY = "dynamq:session:count";
+    public static final String ACTIVE_SESSIONS_KEY = "dynamq:sessions:active";
+    public static final String ACTIVE_CONNECTIONS_KEY = "dynamq:connections:active";
     private static final String KICK_CHANNEL = "dynamq:cluster:kick";
+
+    private static final Pattern FALLBACK_REDIS_URI_PATTERN = Pattern
+            .compile("^(rediss?)://(?:.*@)?(\\[[^\\]]+\\]|[^:/?#\\s@]+)(?::(\\d+))?(?:[/?#].*)?$");
+
+    static final String COMPARE_AND_DELETE_SCRIPT =
+            "if redis.call('get', KEYS[1]) == ARGV[1] then " +
+            "    return redis.call('del', KEYS[1]) " +
+            "else " +
+            "    return 0 " +
+            "end";
+
+    static final String COMPARE_AND_EXPIRE_SCRIPT =
+            "if redis.call('get', KEYS[1]) == ARGV[1] then " +
+            "    return redis.call('expire', KEYS[1], tonumber(ARGV[2])) " +
+            "else " +
+            "    return 0 " +
+            "end";
+
+    private static final long MAX_REFRESH_THROTTLE_MS = 30_000L;
+    private static final long MIN_REFRESH_THROTTLE_MS = 250L;
+    private static final int MIN_CLEAN_SESSION_TTL_SECONDS = 60;
 
     private final Vertx vertx;
     private final AppConfig config;
-    private final RedisAPI redis;
+    private final ResilientRedisClient redisClient;
+    private final RedisAPI directRedis;
     private final ObjectMapper objectMapper;
 
     // Local cache for frequently accessed sessions
     private final ConcurrentHashMap<String, ClientSession> localCache = new ConcurrentHashMap<>();
+    private final AtomicBoolean kickSubscribed = new AtomicBoolean(false);
+    private volatile RedisConnection kickPubSubConnection;
 
     public RedisSessionManager(Vertx vertx, AppConfig config) {
         this.vertx = vertx;
         this.config = config;
-
-        // Use shared ObjectMapper from JsonUtils
         this.objectMapper = JsonUtils.getMapper();
+        this.redisClient = ResilientRedisClient.getShared(vertx, config);
+        this.directRedis = null;
 
-        // Create Redis client
-        RedisOptions options = new RedisOptions()
-                .setConnectionString(config.getRedisConnectionString())
-                .setMaxPoolSize(config.getRedisMaxPoolSize())
-                .setMaxWaitingHandlers(config.getRedisMaxWaitingHandlers());
+        log.info("Redis session manager initialized with shared client: {}",
+                sanitizeRedisUri(config.getRedisConnectionString()));
+    }
 
-        Redis client = Redis.createClient(vertx, options);
-        this.redis = RedisAPI.api(client);
+    /**
+     * Constructor with injected RedisAPI (for testing or custom Redis clients).
+     */
+    public RedisSessionManager(Vertx vertx, AppConfig config, RedisAPI directRedis) {
+        this.vertx = vertx;
+        this.config = config;
+        this.objectMapper = JsonUtils.getMapper();
+        this.redisClient = null;
+        this.directRedis = directRedis;
+    }
 
-        log.info("Redis session manager initialized: {}", config.getRedisConnectionString());
+    private RedisAPI redis() {
+        return directRedis != null ? directRedis : (redisClient != null ? redisClient.api() : null);
+    }
+
+    /**
+     * Sanitize a Redis connection URI for logging by stripping userinfo credentials,
+     * paths, query parameters, and fragments, keeping only scheme, host, and port.
+     */
+    public static String sanitizeRedisUri(String connectionString) {
+        if (connectionString == null || connectionString.isBlank()) {
+            return "<unconfigured>";
+        }
+
+        String trimmed = connectionString.trim();
+        try {
+            URI uri = new URI(trimmed);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme != null && !scheme.isBlank() && host != null && !host.isBlank()) {
+                int port = uri.getPort();
+                return port != -1 ? scheme + "://" + host + ":" + port : scheme + "://" + host;
+            }
+        } catch (URISyntaxException ignored) {
+            // Fall through to safe regex fallback below
+        }
+
+        Matcher matcher = FALLBACK_REDIS_URI_PATTERN.matcher(trimmed);
+        if (matcher.matches()) {
+            String scheme = matcher.group(1);
+            String host = matcher.group(2);
+            String port = matcher.group(3);
+            return port != null ? scheme + "://" + host + ":" + port : scheme + "://" + host;
+        }
+
+        return "<redacted>";
+    }
+
+    static String formatConnectionValue(String nodeId, String connectionId) {
+        return nodeId + ":" + connectionId;
+    }
+
+    static String extractNodeId(String connectionValue) {
+        if (connectionValue == null) {
+            return null;
+        }
+        int idx = connectionValue.lastIndexOf(':');
+        return idx > 0 ? connectionValue.substring(0, idx) : connectionValue;
+    }
+
+    static String extractConnectionId(String connectionValue) {
+        if (connectionValue == null) {
+            return null;
+        }
+        int idx = connectionValue.lastIndexOf(':');
+        return idx > 0 && idx < connectionValue.length() - 1 ? connectionValue.substring(idx + 1) : null;
+    }
+
+    int getConnectionTtlSeconds() {
+        return Math.max(config.getKeepAliveMax() * 2, 1);
+    }
+
+    int getSessionTtlSeconds(boolean cleanSession) {
+        if (cleanSession) {
+            return Math.max(config.getKeepAliveMax() * 2, MIN_CLEAN_SESSION_TTL_SECONDS);
+        }
+        return config.getSessionExpiry() > 0 ? config.getSessionExpiry() : 86400;
+    }
+
+    long getRefreshThrottleMillis() {
+        int ttlSeconds = getConnectionTtlSeconds();
+        long quarterTtlMs = (ttlSeconds * 1000L) / 4L;
+        return Math.min(MAX_REFRESH_THROTTLE_MS, Math.max(MIN_REFRESH_THROTTLE_MS, quarterTtlMs));
     }
 
     @Override
     public Future<ClientSession> createSession(String clientId, boolean cleanSession) {
-        String sessionKey = SESSION_KEY_PREFIX + clientId;
-        String connectionKey = CONNECTION_KEY_PREFIX + clientId;
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
 
+        String sessionKey = SESSION_KEY_PREFIX + clientId;
         if (cleanSession) {
-            // Clean session: delete existing and create new
-            return redis.del(java.util.List.of(sessionKey, connectionKey))
-                    .compose(v -> createNewSession(clientId, cleanSession));
+            // Clean session: delete existing session, connection, subscriptions, offline queue, and inflight keys
+            return api.del(allClientKeys(clientId))
+                    .compose(v -> createNewSession(clientId, true));
         } else {
-            // Try to restore existing session
-            return redis.get(sessionKey)
+            // Try to restore existing session along with inflight QoS 1/2, inbound QoS 2, and queue
+            return api.get(sessionKey)
                     .compose(response -> {
                         if (response != null) {
                             try {
                                 ClientSession session = objectMapper.readValue(
                                         response.toString(), ClientSession.class);
+                                session.ensureInitialized();
+                                session.setCleanSession(false);
+                                session.setRestored(true);
+                                session.setConnectionId(UUID.randomUUID().toString());
+                                session.setNodeId(config.getNodeName());
                                 session.setConnectedAt(Instant.now());
                                 session.touch();
-                                localCache.put(clientId, session);
-                                log.debug("Restored session from Redis for: {}", clientId);
-                                return Future.succeededFuture(session);
+                                return restoreInflightState(session)
+                                        .compose(restoredSession -> saveSession(restoredSession, true)
+                                                .map(v -> {
+                                                    localCache.put(clientId, restoredSession);
+                                                    log.debug("Restored session from Redis for: {} (connectionId={}, qos1={}, qos2={}, inboundQos2={}, queue={})",
+                                                            clientId,
+                                                            restoredSession.getConnectionId(),
+                                                            restoredSession.getPendingQoS1().size(),
+                                                            restoredSession.getPendingQoS2().size(),
+                                                            restoredSession.getInboundQoS2().size(),
+                                                            restoredSession.getPendingQueue().size());
+                                                    return restoredSession;
+                                                }));
                             } catch (Exception e) {
-                                log.warn("Failed to deserialize session, creating new: {}", clientId);
-                                return createNewSession(clientId, cleanSession);
+                                log.warn("Failed to deserialize session, creating new: {}", clientId, e);
+                                return createNewSession(clientId, false);
                             }
                         } else {
-                            return createNewSession(clientId, cleanSession);
+                            return createNewSession(clientId, false);
                         }
                     });
         }
     }
 
+    private Future<ClientSession> restoreInflightState(ClientSession session) {
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+        String clientId = session.getClientId();
+        Future<Response> qos1Future = api.hgetall(INFLIGHT_QOS1_KEY_PREFIX + clientId);
+        Future<Response> qos2Future = api.hgetall(INFLIGHT_QOS2_KEY_PREFIX + clientId);
+        Future<Response> inboundFuture = api.smembers(INBOUND_QOS2_KEY_PREFIX + clientId);
+        Future<Response> queueFuture = api.get(QUEUE_KEY_PREFIX + clientId);
+
+        return Future.all(qos1Future, qos2Future, inboundFuture, queueFuture)
+                .map(cf -> {
+                    session.getPendingQoS1().clear();
+                    session.getPendingQoS2().clear();
+                    session.getInboundQoS2().clear();
+                    session.getPendingQueue().clear();
+
+                    populatePendingMap(qos1Future.result(), session.getPendingQoS1());
+                    populatePendingMap(qos2Future.result(), session.getPendingQoS2());
+                    populateInboundSet(inboundFuture.result(), session.getInboundQoS2());
+                    populateQueue(queueFuture.result(), session.getPendingQueue());
+
+                    // Ensure sequence counter is ahead of any restored pending/queued sequence
+                    long maxSeq = session.getSequenceCounter().get();
+                    for (ClientSession.PendingMessage pm : session.getPendingQoS1().values()) {
+                        maxSeq = Math.max(maxSeq, pm.getSequence());
+                    }
+                    for (ClientSession.PendingMessage pm : session.getPendingQoS2().values()) {
+                        maxSeq = Math.max(maxSeq, pm.getSequence());
+                    }
+                    for (ClientSession.QueuedMessage qm : session.getPendingQueue()) {
+                        maxSeq = Math.max(maxSeq, qm.getSequence());
+                    }
+                    session.getSequenceCounter().set(maxSeq);
+
+                    return session;
+                });
+    }
+
+    private void populatePendingMap(Response response, ConcurrentHashMap<Integer, ClientSession.PendingMessage> target) {
+        if (response == null || response.size() == 0) {
+            return;
+        }
+        if (response.type() == ResponseType.MULTI) {
+            Set<String> keys = response.getKeys();
+            if (keys != null && !keys.isEmpty()) {
+                for (String key : keys) {
+                    Response val = response.get(key);
+                    if (val != null) {
+                        parseAndPutPending(val.toString(), target);
+                    }
+                }
+            } else {
+                for (int i = 0; i + 1 < response.size(); i += 2) {
+                    Response val = response.get(i + 1);
+                    if (val != null) {
+                        parseAndPutPending(val.toString(), target);
+                    }
+                }
+            }
+        }
+    }
+
+    private void parseAndPutPending(String json, ConcurrentHashMap<Integer, ClientSession.PendingMessage> target) {
+        try {
+            ClientSession.PendingMessage pending = objectMapper.readValue(json, ClientSession.PendingMessage.class);
+            if (pending != null && pending.getMessageId() > 0) {
+                target.put(pending.getMessageId(), pending);
+            }
+        } catch (Exception e) {
+            log.warn("Failed to deserialize pending message from Redis: {}", e.getMessage());
+        }
+    }
+
+    private void populateInboundSet(Response response, Set<Integer> target) {
+        if (response == null) {
+            return;
+        }
+        for (Response item : response) {
+            if (item != null) {
+                try {
+                    target.add(Integer.parseInt(item.toString()));
+                } catch (NumberFormatException e) {
+                    log.warn("Invalid inbound QoS 2 packet ID in Redis: {}", item);
+                }
+            }
+        }
+    }
+
+    private void populateQueue(Response response, java.util.Queue<ClientSession.QueuedMessage> target) {
+        if (response == null) {
+            return;
+        }
+        try {
+            List<ClientSession.QueuedMessage> queued = objectMapper.readValue(
+                    response.toString(), new TypeReference<List<ClientSession.QueuedMessage>>() {});
+            if (queued != null) {
+                target.addAll(queued);
+            }
+        } catch (Exception e) {
+            log.warn("Failed to deserialize queued messages from Redis: {}", e.getMessage());
+        }
+    }
+
+    private List<String> allClientKeys(String clientId) {
+        return List.of(
+                SESSION_KEY_PREFIX + clientId,
+                CONNECTION_KEY_PREFIX + clientId,
+                SUBSCRIPTION_KEY_PREFIX + clientId,
+                OFFLINE_KEY_PREFIX + clientId,
+                INFLIGHT_QOS1_KEY_PREFIX + clientId,
+                INFLIGHT_QOS2_KEY_PREFIX + clientId,
+                INBOUND_QOS2_KEY_PREFIX + clientId,
+                QUEUE_KEY_PREFIX + clientId);
+    }
+
     private Future<ClientSession> createNewSession(String clientId, boolean cleanSession) {
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+
         ClientSession session = ClientSession.builder()
                 .clientId(clientId)
                 .cleanSession(cleanSession)
+                .connectionId(UUID.randomUUID().toString())
+                .restored(false)
                 .connectedAt(Instant.now())
                 .lastActivityAt(Instant.now())
                 .nodeId(config.getNodeName())
@@ -96,41 +360,58 @@ public class RedisSessionManager implements SessionManager {
                 .pendingQoS2(new ConcurrentHashMap<>())
                 .build();
 
-        return saveSession(session)
-                .compose(v -> {
-                    // Increment session count
-                    return redis.incr(SESSION_COUNT_KEY).map(r -> {
-                        localCache.put(clientId, session);
-                        log.debug("Created new session in Redis for: {}", clientId);
-                        return session;
-                    });
-                });
+        return saveSession(session, true)
+                .compose(v -> api.incr(SESSION_COUNT_KEY).map(r -> {
+                    localCache.put(clientId, session);
+                    log.debug("Created new session in Redis for: {} (connectionId={})",
+                            clientId, session.getConnectionId());
+                    return session;
+                }));
     }
 
-    private Future<Void> saveSession(ClientSession session) {
-        String sessionKey = SESSION_KEY_PREFIX + session.getClientId();
-        String connectionKey = CONNECTION_KEY_PREFIX + session.getClientId();
+    private Future<Void> saveSession(ClientSession session, boolean writeConnectionKey) {
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+
+        String clientId = session.getClientId();
+        String sessionKey = SESSION_KEY_PREFIX + clientId;
+        String connectionKey = CONNECTION_KEY_PREFIX + clientId;
+
+        if (session.getConnectionId() == null || session.getConnectionId().isEmpty()) {
+            session.setConnectionId(UUID.randomUUID().toString());
+        }
+        if (session.getNodeId() == null || session.getNodeId().isEmpty()) {
+            session.setNodeId(config.getNodeName());
+        }
 
         try {
             String sessionJson = objectMapper.writeValueAsString(session);
 
-            // Save session data (with expiry for clean sessions)
-            int expiry = session.isCleanSession() ? 0 : config.getSessionExpiry();
+            // Clean sessions get a bounded safety TTL; persistent sessions use sessionExpiry
+            int expiry = getSessionTtlSeconds(session.isCleanSession());
+            Future<Response> sessionFuture = api.setex(sessionKey, String.valueOf(expiry), sessionJson);
+            Future<Response> sessionSetFuture = api.sadd(List.of(ACTIVE_SESSIONS_KEY, clientId));
 
-            Future<Response> sessionFuture;
-            if (expiry > 0) {
-                sessionFuture = redis.setex(sessionKey, String.valueOf(expiry), sessionJson);
-            } else {
-                sessionFuture = redis.set(java.util.List.of(sessionKey, sessionJson));
+            if (!writeConnectionKey) {
+                return Future.all(sessionFuture, sessionSetFuture).mapEmpty();
             }
 
-            // Save connection mapping (which node has this client)
-            Future<Response> connectionFuture = redis.setex(
-                    connectionKey,
-                    String.valueOf(config.getKeepAliveMax() * 2),
-                    config.getNodeName());
+            // Save connection mapping (<nodeId>:<connectionId>) with bounded keep-alive TTL
+            String connectionValue = formatConnectionValue(session.getNodeId(), session.getConnectionId());
+            int connectionTtl = getConnectionTtlSeconds();
+            session.setLastConnectionRefreshMillis(System.currentTimeMillis());
 
-            return Future.all(sessionFuture, connectionFuture).mapEmpty();
+            Future<Response> connectionFuture = api.setex(
+                    connectionKey,
+                    String.valueOf(connectionTtl),
+                    connectionValue);
+
+            // Maintain O(1) index sets for Admin API counts
+            Future<Response> connSetFuture = api.sadd(List.of(ACTIVE_CONNECTIONS_KEY, clientId));
+
+            return Future.all(sessionFuture, connectionFuture, sessionSetFuture, connSetFuture).mapEmpty();
         } catch (Exception e) {
             return Future.failedFuture(e);
         }
@@ -144,9 +425,14 @@ public class RedisSessionManager implements SessionManager {
             return Future.succeededFuture(Optional.of(cached));
         }
 
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+
         // Fetch from Redis
         String sessionKey = SESSION_KEY_PREFIX + clientId;
-        return redis.get(sessionKey)
+        return api.get(sessionKey)
                 .map(response -> {
                     if (response != null) {
                         try {
@@ -166,44 +452,132 @@ public class RedisSessionManager implements SessionManager {
     @Override
     public Future<Void> updateSession(ClientSession session) {
         localCache.put(session.getClientId(), session);
-        return saveSession(session);
+        return saveSession(session, true);
+    }
+
+    @Override
+    public Future<Void> disconnectSession(ClientSession session) {
+        String clientId = session.getClientId();
+        session.setEndpoint(null);
+        localCache.remove(clientId, session);
+
+        if (session.isCleanSession()) {
+            return removeSession(clientId, true);
+        }
+
+        // Persistent disconnect: persist session state WITHOUT re-writing connection key,
+        // and delete the active connection key only if it still matches this epoch.
+        Future<Void> saveFuture = saveSession(session, false);
+        Future<Void> releaseFuture = releaseConnection(clientId, session.getConnectionId());
+        return Future.all(saveFuture, releaseFuture).mapEmpty();
+    }
+
+    @Override
+    public Future<Void> releaseConnection(String clientId, String connectionId) {
+        if (clientId == null || connectionId == null || connectionId.isEmpty()) {
+            return Future.succeededFuture();
+        }
+        String connectionKey = CONNECTION_KEY_PREFIX + clientId;
+        String expectedValue = formatConnectionValue(config.getNodeName(), connectionId);
+        return compareAndDeleteConnection(connectionKey, expectedValue);
+    }
+
+    private Future<Void> compareAndDeleteConnection(String connectionKey, String expectedValue) {
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+        return api.eval(List.of(COMPARE_AND_DELETE_SCRIPT, "1", connectionKey, expectedValue))
+                .onFailure(err -> log.warn("Failed compare-and-delete on {}: {}", connectionKey, err.getMessage()))
+                .mapEmpty();
+    }
+
+    @Override
+    public Future<Void> refreshConnectionTtl(ClientSession session) {
+        if (session == null || session.getClientId() == null || session.getConnectionId() == null) {
+            return Future.succeededFuture();
+        }
+
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.succeededFuture();
+        }
+
+        long now = System.currentTimeMillis();
+        long throttleMs = getRefreshThrottleMillis();
+        if (now - session.getLastConnectionRefreshMillis() < throttleMs) {
+            return Future.succeededFuture();
+        }
+        session.setLastConnectionRefreshMillis(now);
+
+        String connectionKey = CONNECTION_KEY_PREFIX + session.getClientId();
+        String nodeId = session.getNodeId() != null ? session.getNodeId() : config.getNodeName();
+        String expectedValue = formatConnectionValue(nodeId, session.getConnectionId());
+        int ttlSeconds = getConnectionTtlSeconds();
+
+        return api.eval(List.of(
+                        COMPARE_AND_EXPIRE_SCRIPT,
+                        "1",
+                        connectionKey,
+                        expectedValue,
+                        String.valueOf(ttlSeconds)))
+                .onFailure(err -> log.debug("Failed to refresh connection TTL for {}: {}",
+                        session.getClientId(), err.getMessage()))
+                .mapEmpty();
     }
 
     @Override
     public Future<Void> removeSession(String clientId, boolean permanent) {
         localCache.remove(clientId);
 
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+
         String connectionKey = CONNECTION_KEY_PREFIX + clientId;
 
         if (permanent) {
-            String sessionKey = SESSION_KEY_PREFIX + clientId;
-            return redis.del(java.util.List.of(sessionKey, connectionKey))
+            return api.del(allClientKeys(clientId))
                     .compose(deleted -> {
-                        // Decrement session count if session was actually deleted
+                        Future<Response> remConn = api.srem(List.of(ACTIVE_CONNECTIONS_KEY, clientId));
+                        Future<Response> remSession = api.srem(List.of(ACTIVE_SESSIONS_KEY, clientId));
                         if (deleted != null && deleted.toInteger() > 0) {
-                            return redis.decr(SESSION_COUNT_KEY).mapEmpty();
+                            return Future.all(remConn, remSession, api.decr(SESSION_COUNT_KEY)).mapEmpty();
                         }
-                        return Future.succeededFuture();
+                        return Future.all(remConn, remSession).mapEmpty();
                     });
         } else {
-            return redis.del(java.util.List.of(connectionKey)).mapEmpty();
+            return Future.all(
+                    api.del(List.of(connectionKey)),
+                    api.srem(List.of(ACTIVE_CONNECTIONS_KEY, clientId))).mapEmpty();
         }
     }
 
     @Override
     public Future<Boolean> isClientConnected(String clientId) {
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+
         String connectionKey = CONNECTION_KEY_PREFIX + clientId;
-        return redis.exists(java.util.List.of(connectionKey))
+        return api.exists(List.of(connectionKey))
                 .map(response -> response != null && response.toInteger() > 0);
     }
 
     @Override
     public Future<Optional<String>> getClientNode(String clientId) {
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+
         String connectionKey = CONNECTION_KEY_PREFIX + clientId;
-        return redis.get(connectionKey)
+        return api.get(connectionKey)
                 .map(response -> {
                     if (response != null) {
-                        return Optional.of(response.toString());
+                        return Optional.ofNullable(extractNodeId(response.toString()));
                     }
                     return Optional.<String>empty();
                 });
@@ -211,51 +585,68 @@ public class RedisSessionManager implements SessionManager {
 
     @Override
     public Future<Void> forceDisconnect(String clientId) {
-        // First check which node has this client
-        return getClientNode(clientId)
-                .compose(optNode -> {
-                    if (optNode.isEmpty()) {
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+
+        String connectionKey = CONNECTION_KEY_PREFIX + clientId;
+        return api.get(connectionKey)
+                .compose(response -> {
+                    if (response == null) {
                         log.debug("Client {} not connected, nothing to disconnect", clientId);
                         return Future.succeededFuture();
                     }
 
-                    String targetNode = optNode.get();
+                    String rawValue = response.toString();
+                    String targetNode = extractNodeId(rawValue);
+                    String supersededConnectionId = extractConnectionId(rawValue);
                     String currentNode = config.getNodeName();
 
+                    JsonObject kickCommand = new JsonObject()
+                            .put("action", "kick")
+                            .put("clientId", clientId)
+                            .put("connectionId", supersededConnectionId)
+                            .put("targetNode", targetNode)
+                            .put("sourceNode", currentNode);
+
                     if (currentNode.equals(targetNode)) {
-                        // Client is on this node, disconnect locally
-                        log.debug("Client {} is on this node, disconnecting locally", clientId);
-                        vertx.eventBus().publish("mqtt.disconnect." + clientId, clientId);
+                        // Client is on this node, disconnect locally with superseded epoch
+                        log.debug("Client {} is on this node (connectionId={}), disconnecting locally",
+                                clientId, supersededConnectionId);
+                        vertx.eventBus().publish("mqtt.disconnect." + clientId, kickCommand);
+                        return Future.all(
+                                compareAndDeleteConnection(connectionKey, rawValue),
+                                api.srem(List.of(ACTIVE_CONNECTIONS_KEY, clientId))).mapEmpty();
                     } else {
                         // Client is on another node, use Redis PubSub to notify that node
-                        log.info("Client {} is on node {}, sending cluster kick command", clientId, targetNode);
-                        io.vertx.core.json.JsonObject kickCommand = new io.vertx.core.json.JsonObject()
-                                .put("action", "kick")
-                                .put("clientId", clientId)
-                                .put("targetNode", targetNode)
-                                .put("sourceNode", currentNode);
-
-                        return redis.publish(KICK_CHANNEL, kickCommand.encode()).mapEmpty();
+                        log.info("Client {} is on node {} (connectionId={}), sending cluster kick command",
+                                clientId, targetNode, supersededConnectionId);
+                        return api.publish(KICK_CHANNEL, kickCommand.encode())
+                                .compose(v -> Future.all(
+                                        compareAndDeleteConnection(connectionKey, rawValue),
+                                        api.srem(List.of(ACTIVE_CONNECTIONS_KEY, clientId))).mapEmpty());
                     }
-
-                    // Delete connection key to mark as disconnected immediately
-                    String connectionKey = CONNECTION_KEY_PREFIX + clientId;
-                    return redis.del(java.util.List.of(connectionKey)).mapEmpty();
                 });
     }
 
     /**
-     * Subscribe to kick commands from other nodes
+     * Subscribe to kick commands from other nodes (idempotent: opens at most one Redis PubSub connection per node)
      */
     public void subscribeToKickCommands() {
+        if (redisClient == null) {
+            return;
+        }
+        if (!kickSubscribed.compareAndSet(false, true)) {
+            log.debug("Already subscribed to kick channel: {}", KICK_CHANNEL);
+            return;
+        }
+
         String nodeName = config.getNodeName();
 
-        // Create a separate Redis connection for PubSub
-        RedisOptions options = new RedisOptions()
-                .setConnectionString(config.getRedisConnectionString());
-
-        Redis.createClient(vertx, options).connect()
+        redisClient.createPubSubConnection()
                 .onSuccess(conn -> {
+                    this.kickPubSubConnection = conn;
                     conn.handler(message -> {
                         if (message != null && message.size() >= 3) {
                             String type = message.get(0).toString();
@@ -270,18 +661,21 @@ public class RedisSessionManager implements SessionManager {
 
                             if (KICK_CHANNEL.equals(channel)) {
                                 try {
-                                    io.vertx.core.json.JsonObject cmd = new io.vertx.core.json.JsonObject(payload);
+                                    JsonObject cmd = new JsonObject(payload);
                                     String targetNode = cmd.getString("targetNode");
                                     String clientId = cmd.getString("clientId");
+                                    String connectionId = cmd.getString("connectionId");
 
                                     // Only process if this command is for this node
                                     if (nodeName.equals(targetNode)) {
-                                        log.info("Received kick command for client {} from node {}",
-                                                clientId, cmd.getString("sourceNode"));
-                                        // Trigger local disconnect
-                                        vertx.eventBus().publish("mqtt.disconnect." + clientId, clientId);
-                                        // Remove from local cache
-                                        localCache.remove(clientId);
+                                        log.info("Received kick command for client {} (connectionId={}) from node {}",
+                                                clientId, connectionId, cmd.getString("sourceNode"));
+                                        // Trigger local disconnect with epoch info
+                                        vertx.eventBus().publish("mqtt.disconnect." + clientId, cmd);
+                                        // Guard local cache removal by connectionId epoch
+                                        localCache.computeIfPresent(clientId, (k, existing) ->
+                                                (connectionId == null || connectionId.equals(existing.getConnectionId()))
+                                                        ? null : existing);
                                     }
                                 } catch (Exception e) {
                                     log.warn("Failed to process kick command: {}", e.getMessage());
@@ -293,15 +687,42 @@ public class RedisSessionManager implements SessionManager {
                     // Subscribe to kick channel
                     conn.send(Request.cmd(Command.SUBSCRIBE).arg(KICK_CHANNEL))
                             .onSuccess(v -> log.info("Subscribed to kick channel: {}", KICK_CHANNEL))
-                            .onFailure(err -> log.error("Failed to subscribe to kick channel", err));
+                            .onFailure(err -> {
+                                kickSubscribed.set(false);
+                                log.error("Failed to subscribe to kick channel", err);
+                            });
                 })
-                .onFailure(err -> log.error("Failed to connect to Redis for kick subscription", err));
+                .onFailure(err -> {
+                    kickSubscribed.set(false);
+                    log.error("Failed to connect to Redis for kick subscription", err);
+                });
+    }
+
+    /**
+     * Close the Redis kick-command PubSub connection if open
+     */
+    public void stop() {
+        RedisConnection conn = this.kickPubSubConnection;
+        this.kickPubSubConnection = null;
+        if (conn != null) {
+            try {
+                conn.close();
+            } catch (Exception e) {
+                log.debug("Error closing kick subscription connection: {}", e.getMessage());
+            }
+        }
+        kickSubscribed.set(false);
     }
 
     @Override
     public Future<Long> getSessionCount() {
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+
         // Use dedicated counter instead of KEYS command for O(1) performance
-        return redis.get(SESSION_COUNT_KEY)
+        return api.get(SESSION_COUNT_KEY)
                 .map(response -> {
                     if (response != null) {
                         try {
@@ -312,5 +733,101 @@ public class RedisSessionManager implements SessionManager {
                     }
                     return 0L;
                 });
+    }
+
+    @Override
+    public Future<Void> savePendingMessage(String clientId, ClientSession.PendingMessage message) {
+        if (clientId == null || message == null) {
+            return Future.succeededFuture();
+        }
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+        String key = (message.getQos() == 1 ? INFLIGHT_QOS1_KEY_PREFIX : INFLIGHT_QOS2_KEY_PREFIX) + clientId;
+        try {
+            String json = objectMapper.writeValueAsString(message);
+            return api.hset(List.of(key, String.valueOf(message.getMessageId()), json))
+                    .compose(v -> applySessionExpiry(key));
+        } catch (Exception e) {
+            return Future.failedFuture(e);
+        }
+    }
+
+    @Override
+    public Future<Void> removePendingMessage(String clientId, int qos, int messageId) {
+        if (clientId == null) {
+            return Future.succeededFuture();
+        }
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+        String key = (qos == 1 ? INFLIGHT_QOS1_KEY_PREFIX : INFLIGHT_QOS2_KEY_PREFIX) + clientId;
+        return api.hdel(List.of(key, String.valueOf(messageId))).mapEmpty();
+    }
+
+    @Override
+    public Future<Void> saveInboundQoS2(String clientId, int messageId) {
+        if (clientId == null) {
+            return Future.succeededFuture();
+        }
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+        String key = INBOUND_QOS2_KEY_PREFIX + clientId;
+        return api.sadd(List.of(key, String.valueOf(messageId)))
+                .compose(v -> applySessionExpiry(key));
+    }
+
+    @Override
+    public Future<Void> removeInboundQoS2(String clientId, int messageId) {
+        if (clientId == null) {
+            return Future.succeededFuture();
+        }
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+        String key = INBOUND_QOS2_KEY_PREFIX + clientId;
+        return api.srem(List.of(key, String.valueOf(messageId))).mapEmpty();
+    }
+
+    @Override
+    public Future<Void> saveQueuedMessages(String clientId, Collection<ClientSession.QueuedMessage> queuedMessages) {
+        if (clientId == null) {
+            return Future.succeededFuture();
+        }
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+        String key = QUEUE_KEY_PREFIX + clientId;
+        if (queuedMessages == null || queuedMessages.isEmpty()) {
+            return api.del(List.of(key)).mapEmpty();
+        }
+        try {
+            String json = objectMapper.writeValueAsString(queuedMessages);
+            int expiry = config.getSessionExpiry();
+            if (expiry > 0) {
+                return api.setex(key, String.valueOf(expiry), json).mapEmpty();
+            }
+            return api.set(List.of(key, json)).mapEmpty();
+        } catch (Exception e) {
+            return Future.failedFuture(e);
+        }
+    }
+
+    private Future<Void> applySessionExpiry(String key) {
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.succeededFuture();
+        }
+        int expiry = config.getSessionExpiry();
+        if (expiry > 0) {
+            return api.expire(List.of(key, String.valueOf(expiry))).mapEmpty();
+        }
+        return Future.succeededFuture();
     }
 }

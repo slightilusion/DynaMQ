@@ -3,53 +3,64 @@
 ## Quick Start
 
 ### Prerequisites
-- Docker & Docker Compose
-- Java 17+ (for local build)
-- Node.js 18+ (for UI development)
+- Docker & Docker Compose (v2 recommended)
+- Java 17+ and Maven 3.9+ (optional, for local verification outside Docker)
+- Node.js 22+ (optional, for local Admin UI development)
 
 ### Build & Deploy
 
+Both `deploy/Dockerfile` and `deploy/Dockerfile.admin-ui` use multi-stage builds and run as dedicated non-root users, so no pre-built host artifacts in `target/` are required:
+
 ```bash
-# 1. Build the Java application
-cd "d:\Program Files\demo\DynaMQ"
-mvn clean package -DskipTests
-
-# 2. Start the cluster
+# 1. Start the cluster from the repository root
 cd deploy
-docker-compose up -d
+docker compose up -d --build
 
-# 3. Check status
-docker-compose ps
+# 2. Check container status
+docker compose ps
+```
+
+For production deployments using pre-published GHCR images (`ghcr.io/slightilusion/dynamq` and `ghcr.io/slightilusion/dynamq-admin-ui`):
+
+```bash
+cd deploy
+docker compose -f docker-compose.prod.yml up -d
 ```
 
 ### Ports
 
-| Service | Port | Description |
-|---------|------|-------------|
-| MQTT (Node 1) | 1883 | MQTT Broker |
-| MQTT (Node 2) | 1884 | MQTT Broker |
-| MQTT (Node 3) | 1885 | MQTT Broker |
-| MQTT (LB) | 1880 | Load Balanced MQTT |
-| Admin API (Node 1) | 8080 | REST API |
-| Admin API (Node 2) | 8081 | REST API |
-| Admin API (Node 3) | 8082 | REST API |
-| Admin API (LB) | 8000 | Load Balanced API |
-| Admin UI | 3000 | Web Console |
-| Redis | 6379 | State Store |
+| Service | Host Port | Container Port | Description |
+|---------|-----------|----------------|-------------|
+| MQTT (LB) | 1880 | 1883 | Load Balanced MQTT (`docker-compose.yml`) |
+| MQTT (Node 1 / Server A) | 1883 | 1883 | MQTT Broker (`docker-compose-server-a.yml`) |
+| MQTT (Node 2 / Server A) | 1884 | 1883 | MQTT Broker (`docker-compose-server-a.yml`) |
+| MQTT (Node 3 / Server B) | 1885 | 1883 | MQTT Broker (`docker-compose-server-b.yml`) |
+| Admin API (LB) | 8000 | 8080 | Load Balanced Admin REST API |
+| Admin API (Node 1 / Server A) | 8080 | 8080 | Admin REST API |
+| Admin API (Node 2 / Server A) | 8081 | 8080 | Admin REST API |
+| Admin API (Node 3 / Server B) | 8082 | 8080 | Admin REST API |
+| Admin UI | 3000 | 8080 | Non-root Nginx Web Console |
+| Metrics (per broker node) | 9090 | 9090 | Prometheus `/metrics` Endpoint |
+| Redis (external) | 6379 | 6379 | Distributed State Store |
 
 ### Architecture
 
 ```
                    ┌─────────────────┐
                    │   Admin UI      │
-                   │   :3000         │
+                   │   :3000 -> :8080│
+                   └────────┬────────┘
+                            │
+                   ┌────────▼────────┐
+                   │   Nginx LB      │
+                   │ :1880 / :8000   │
                    └────────┬────────┘
                             │
           ┌─────────────────┼─────────────────┐
           │                 │                 │
     ┌───────────┐    ┌───────────┐    ┌───────────┐
     │ DynaMQ-1  │    │ DynaMQ-2  │    │ DynaMQ-3  │
-    │ :1883/8080│    │ :1884/8081│    │ :1885/8082│
+    │ :1883/8080│    │ :1883/8080│    │ :1883/8080│
     └─────┬─────┘    └─────┬─────┘    └─────┬─────┘
           └─────────────────┼─────────────────┘
                             │
@@ -63,21 +74,33 @@ docker-compose ps
 
 ```bash
 # View logs
-docker-compose logs -f dynamq-1
+docker compose logs -f dynamq-1
 
 # Stop cluster
-docker-compose down
+docker compose down
 
-# Scale nodes (add more)
-docker-compose up -d --scale dynamq-2=2
+# Rebuild images cleanly
+docker compose build --no-cache
 ```
 
 ### Environment Variables
 
+#### Broker (`dynamq`)
+
 | Variable | Default | Description |
 |----------|---------|-------------|
-| NODE_NAME | dynamq-1 | Unique node identifier |
-| REDIS_HOST | redis | Redis hostname |
-| REDIS_PORT | 6379 | Redis port |
-| MQTT_PORT | 1883 | MQTT listener port |
-| ADMIN_PORT | 8080 | Admin API port |
+| `NODE_NAME` | `${HOSTNAME:node-1}` | Unique cluster node identifier (overrides `HOSTNAME` and `dynamq.cluster.node-name`) |
+| `HOSTNAME` | `node-1` | Fallback node identifier when `NODE_NAME` is unset |
+| `MQTT_PORT` | `1883` | MQTT TCP listener port (overrides `dynamq.server.port`) |
+| `ADMIN_PORT` | `8080` | Admin REST API port (overrides `dynamq.admin.port`) |
+| `REDIS_HOST` | From `dynamq.redis.connection-string` (`localhost`) | Overrides the host in the Redis connection URI while preserving credentials |
+| `REDIS_PORT` | From `dynamq.redis.connection-string` (`6379`) | Overrides the port in the Redis connection URI |
+| `ADMIN_API_KEY` | `""` (required when admin auth is enabled) | API key required in `X-API-Key` for `/api/admin/*` routes |
+| `JAVA_OPTS` | See `deploy/Dockerfile` | JVM heap, GC, and Hazelcast config flags |
+
+#### Admin UI (`admin-ui`)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `VITE_API_BASE` | `""` (same-origin `/api/` proxy) | Runtime Admin API base URL injected into `/config.js` at container startup |
+| `VITE_API_KEY` | `""` (optional) | Optional runtime Admin API key injected into `/config.js` at container startup |

@@ -3,8 +3,7 @@ import { ref, onMounted, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Plus, Refresh, Edit, Delete, Share } from '@element-plus/icons-vue'
 import axios from 'axios'
-
-const API_BASE = import.meta.env.VITE_API_BASE || ''
+import { API_BASE } from '../config'
 
 const routes = ref([])
 const loading = ref(false)

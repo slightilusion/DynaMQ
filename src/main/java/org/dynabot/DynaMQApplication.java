@@ -1,7 +1,15 @@
 package org.dynabot;
 
+import com.hazelcast.config.Config;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.binder.jvm.ClassLoaderMetrics;
+import io.micrometer.core.instrument.binder.jvm.JvmGcMetrics;
+import io.micrometer.core.instrument.binder.jvm.JvmMemoryMetrics;
+import io.micrometer.core.instrument.binder.jvm.JvmThreadMetrics;
+import io.micrometer.core.instrument.binder.system.ProcessorMetrics;
 import io.micrometer.prometheus.PrometheusConfig;
 import io.micrometer.prometheus.PrometheusMeterRegistry;
+import org.slf4j.MDC;
 import io.vertx.config.ConfigRetriever;
 import io.vertx.config.ConfigRetrieverOptions;
 import io.vertx.config.ConfigStoreOptions;
@@ -9,13 +17,24 @@ import io.vertx.core.*;
 import io.vertx.core.json.JsonObject;
 import io.vertx.micrometer.MicrometerMetricsOptions;
 import io.vertx.micrometer.VertxPrometheusOptions;
+import io.vertx.spi.cluster.hazelcast.HazelcastClusterManager;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.admin.AdminApiVerticle;
+import org.dynabot.cluster.ClusterConfigLoader;
+import org.dynabot.cluster.ClusterMessageRouter;
 import org.dynabot.cluster.NodeHealthMonitor;
 import org.dynabot.config.AppConfig;
+import org.dynabot.kafka.KafkaCommandConsumer;
 import org.dynabot.metrics.MetricsVerticle;
 import org.dynabot.mqtt.MqttBrokerVerticle;
+import org.dynabot.session.RedisSessionManager;
+import org.dynabot.session.ResilientRedisClient;
 import org.dynabot.session.SessionManager;
+import org.dynabot.subscription.SubscriptionManager;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 /**
  * DynaMQ Application Entry Point.
@@ -27,6 +46,13 @@ public class DynaMQApplication {
     private static Vertx vertx;
     private static AppConfig appConfig;
     private static NodeHealthMonitor nodeHealthMonitor;
+    private static SessionManager sharedSessionManager;
+    private static SubscriptionManager sharedSubscriptionManager;
+    private static ClusterMessageRouter sharedClusterRouter;
+    private static KafkaCommandConsumer kafkaCommandConsumer;
+    private static String metricsDeploymentId;
+    private static String mqttDeploymentId;
+    private static String adminDeploymentId;
 
     public static void main(String[] args) {
         log.info("Starting DynaMQ MQTT Broker...");
@@ -36,7 +62,14 @@ public class DynaMQApplication {
         loadConfiguration(tempVertx)
                 .onSuccess(config -> {
                     tempVertx.close();
-                    appConfig = new AppConfig(config);
+                    try {
+                        appConfig = new AppConfig(config);
+                    } catch (IllegalStateException e) {
+                        log.error("Invalid security configuration: {}", e.getMessage());
+                        System.exit(1);
+                        return;
+                    }
+                    MDC.put("nodeId", appConfig.getNodeName());
                     startApplication();
                     registerShutdownHook();
                 })
@@ -56,18 +89,11 @@ public class DynaMQApplication {
                 log.info("Shutdown hook triggered - initiating graceful shutdown...");
 
                 try {
-                    // Give time for pending operations to complete
                     long shutdownTimeout = 10000; // 10 seconds
-
-                    // Stop NodeHealthMonitor first
-                    if (nodeHealthMonitor != null) {
-                        nodeHealthMonitor.stop();
-                    }
-
-                    vertx.close()
+                    shutdownAsync()
                             .toCompletionStage()
                             .toCompletableFuture()
-                            .get(shutdownTimeout, java.util.concurrent.TimeUnit.MILLISECONDS);
+                            .get(shutdownTimeout, TimeUnit.MILLISECONDS);
 
                     log.info("Graceful shutdown completed successfully");
                 } catch (Exception e) {
@@ -77,6 +103,89 @@ public class DynaMQApplication {
         }, "DynaMQ-Shutdown-Hook"));
 
         log.info("Shutdown hook registered for graceful shutdown");
+    }
+
+    /**
+     * Perform ordered asynchronous graceful shutdown:
+     * 1. Stop node-level KafkaCommandConsumer
+     * 2. Stop NodeHealthMonitor and await Redis unregistration
+     * 3. Undeploy verticles (closes HTTP/MQTT/SSL/WS listeners and Kafka producers)
+     * 4. Close shared ResilientRedisClient
+     * 5. Close Vert.x instance
+     */
+    public static Future<Void> shutdownAsync() {
+        List<String> deploymentIds = new ArrayList<>();
+        if (adminDeploymentId != null) {
+            deploymentIds.add(adminDeploymentId);
+        }
+        if (mqttDeploymentId != null) {
+            deploymentIds.add(mqttDeploymentId);
+        }
+        if (metricsDeploymentId != null) {
+            deploymentIds.add(metricsDeploymentId);
+        }
+        if (sharedClusterRouter != null) {
+            sharedClusterRouter.stop();
+        }
+        return shutdownAsync(vertx, kafkaCommandConsumer, nodeHealthMonitor, sharedSessionManager, deploymentIds);
+    }
+
+    /**
+     * Ordered shutdown helper (package-private/public for testing).
+     */
+    static Future<Void> shutdownAsync(Vertx targetVertx,
+            KafkaCommandConsumer commandConsumer,
+            NodeHealthMonitor healthMonitor,
+            SessionManager sessionManager,
+            List<String> deploymentIds) {
+        if (targetVertx == null) {
+            return Future.succeededFuture();
+        }
+
+        // Step 1: Stop KafkaCommandConsumer
+        Future<Void> step1 = commandConsumer != null
+                ? commandConsumer.stop().recover(err -> {
+                    log.warn("Error stopping KafkaCommandConsumer: {}", err.getMessage());
+                    return Future.succeededFuture();
+                })
+                : Future.succeededFuture();
+
+        // Step 2: Stop NodeHealthMonitor (await Redis unregistration before closing Redis/Vert.x)
+        Future<Void> step2 = step1.compose(v -> healthMonitor != null
+                ? healthMonitor.stop().recover(err -> {
+                    log.warn("Error stopping NodeHealthMonitor: {}", err.getMessage());
+                    return Future.succeededFuture();
+                })
+                : Future.succeededFuture());
+
+        // Step 3: Stop node-level SessionManager pub/sub if applicable, then undeploy verticles
+        Future<Void> step3 = step2.compose(v -> {
+            if (sessionManager instanceof RedisSessionManager) {
+                ((RedisSessionManager) sessionManager).stop();
+            }
+            if (deploymentIds == null || deploymentIds.isEmpty()) {
+                return Future.succeededFuture();
+            }
+            Future<Void> chain = Future.succeededFuture();
+            for (String deploymentId : deploymentIds) {
+                if (deploymentId != null) {
+                    chain = chain.compose(ignored -> targetVertx.undeploy(deploymentId).recover(err -> {
+                        log.warn("Error undeploying verticle {}: {}", deploymentId, err.getMessage());
+                        return Future.succeededFuture();
+                    }));
+                }
+            }
+            return chain;
+        });
+
+        // Step 4: Close shared Redis client
+        Future<Void> step4 = step3.compose(v -> {
+            ResilientRedisClient.closeShared(targetVertx);
+            return Future.succeededFuture();
+        });
+
+        // Step 5: Close Vert.x
+        return step4.compose(v -> targetVertx.close());
     }
 
     private static Future<JsonObject> loadConfiguration(Vertx vertx) {
@@ -98,6 +207,7 @@ public class DynaMQApplication {
 
         if (appConfig.isMetricsEnabled()) {
             PrometheusMeterRegistry registry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
+            registerJvmMetrics(registry);
             vertxOptions.setMetricsOptions(new MicrometerMetricsOptions()
                     .setPrometheusOptions(new VertxPrometheusOptions().setEnabled(true))
                     .setMicrometerRegistry(registry)
@@ -115,7 +225,12 @@ public class DynaMQApplication {
 
     private static void startClusteredVertx(VertxOptions options) {
         log.info("Starting in clustered mode...");
-        Vertx.clusteredVertx(options)
+        Config hazelcastConfig = ClusterConfigLoader.loadConfig();
+        HazelcastClusterManager clusterManager = new HazelcastClusterManager(hazelcastConfig);
+        Vertx.builder()
+                .with(options)
+                .withClusterManager(clusterManager)
+                .buildClustered()
                 .onSuccess(v -> {
                     vertx = v;
                     log.info("Clustered Vertx started successfully");
@@ -128,26 +243,63 @@ public class DynaMQApplication {
     }
 
     private static void deployVerticles() {
+        // Create node-shared routing state once per JVM
+        initializeSharedManagers();
+
         // Deploy Metrics Verticle first if enabled
         Future<String> metricsFuture = appConfig.isMetricsEnabled()
-                ? deployMetricsVerticle()
+                ? deployMetricsVerticle().onSuccess(id -> metricsDeploymentId = id)
                 : Future.succeededFuture();
 
         // Chain deployments: Metrics -> MQTT Broker -> Admin API
         metricsFuture
-                .compose(v -> deployMqttBrokerVerticles())
-                .compose(v -> deployAdminApiVerticle())
+                .compose(v -> deployMqttBrokerVerticles().onSuccess(id -> mqttDeploymentId = id))
+                .compose(v -> deployAdminApiVerticle().onSuccess(id -> adminDeploymentId = id))
                 .onSuccess(v -> {
-                    // Start NodeHealthMonitor for cluster node registration
+                    // Start NodeHealthMonitor for cluster node registration (reusing shared SessionManager)
                     if (appConfig.isClusterEnabled() && appConfig.isRedisEnabled()) {
-                        SessionManager sessionManager = SessionManager.create(vertx, appConfig);
-                        nodeHealthMonitor = new NodeHealthMonitor(vertx, appConfig, sessionManager);
+                        nodeHealthMonitor = new NodeHealthMonitor(vertx, appConfig, sharedSessionManager);
                         nodeHealthMonitor.start();
                         log.info("NodeHealthMonitor started for cluster node registration");
                     }
+
+                    // Start single node-level KafkaCommandConsumer when Kafka is enabled
+                    if (appConfig.isKafkaEnabled()) {
+                        kafkaCommandConsumer = new KafkaCommandConsumer(vertx, appConfig, sharedSessionManager);
+                        kafkaCommandConsumer.start()
+                                .onSuccess(ignored -> log.info("KafkaCommandConsumer started (single instance per node)"))
+                                .onFailure(err -> log.error("Failed to start KafkaCommandConsumer: {}", err.getMessage()));
+                    }
+
                     logStartupComplete();
                 })
                 .onFailure(DynaMQApplication::handleDeploymentFailure);
+    }
+
+    private static void initializeSharedManagers() {
+        sharedSessionManager = SessionManager.create(vertx, appConfig);
+        if (sharedSessionManager instanceof RedisSessionManager) {
+            ((RedisSessionManager) sharedSessionManager).subscribeToKickCommands();
+        }
+
+        sharedSubscriptionManager = createSharedSubscriptionManager(vertx, appConfig);
+        sharedClusterRouter = new ClusterMessageRouter(
+                vertx, sharedSessionManager, sharedSubscriptionManager, appConfig);
+
+        log.info("Initialized node-shared SessionManager, SubscriptionManager, and ClusterMessageRouter");
+    }
+
+    public static SubscriptionManager createSharedSubscriptionManager(Vertx vertx, AppConfig config) {
+        SubscriptionManager subscriptionManager = SubscriptionManager.create(vertx);
+        if (config.isRedisEnabled()) {
+            try {
+                subscriptionManager.setRedisClient(ResilientRedisClient.getShared(vertx, config));
+                log.info("Shared SubscriptionManager connected to shared ResilientRedisClient for persistence");
+            } catch (Exception e) {
+                log.warn("Failed to setup Redis for shared SubscriptionManager: {}", e.getMessage());
+            }
+        }
+        return subscriptionManager;
     }
 
     private static Future<String> deployMetricsVerticle() {
@@ -158,13 +310,16 @@ public class DynaMQApplication {
     }
 
     private static Future<String> deployMqttBrokerVerticles() {
-        log.info("Deploying {} MqttBrokerVerticle instances...", appConfig.getVerticleInstances());
+        log.info("Deploying {} MqttBrokerVerticle instances with shared node routing state...",
+                appConfig.getVerticleInstances());
 
         DeploymentOptions options = new DeploymentOptions()
                 .setInstances(appConfig.getVerticleInstances())
                 .setConfig(appConfig.getConfig());
 
-        return vertx.deployVerticle(MqttBrokerVerticle.class.getName(), options);
+        return vertx.deployVerticle(
+                () -> new MqttBrokerVerticle(sharedSessionManager, sharedSubscriptionManager, sharedClusterRouter),
+                options);
     }
 
     private static Future<String> deployAdminApiVerticle() {
@@ -175,7 +330,7 @@ public class DynaMQApplication {
     }
 
     private static void logStartupComplete() {
-        int adminPort = appConfig.getConfig().getInteger("admin.port", 8080);
+        int adminPort = appConfig.getAdminPort();
         log.info("==================================================");
         log.info("  DynaMQ MQTT Broker Started Successfully!");
         log.info("==================================================");
@@ -195,6 +350,17 @@ public class DynaMQApplication {
             vertx.close();
         }
         System.exit(1);
+    }
+
+    /**
+     * Register Micrometer JVM and system metric binders on the given registry.
+     */
+    public static void registerJvmMetrics(MeterRegistry registry) {
+        new JvmMemoryMetrics().bindTo(registry);
+        new JvmGcMetrics().bindTo(registry);
+        new JvmThreadMetrics().bindTo(registry);
+        new ClassLoaderMetrics().bindTo(registry);
+        new ProcessorMetrics().bindTo(registry);
     }
 
     /**

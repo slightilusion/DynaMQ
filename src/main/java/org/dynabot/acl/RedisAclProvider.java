@@ -4,21 +4,20 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.redis.client.Redis;
 import io.vertx.redis.client.RedisAPI;
-import io.vertx.redis.client.RedisOptions;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
+import org.dynabot.session.ResilientRedisClient;
 
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Redis-backed ACL provider for distributed deployments.
- * Stores ACL rules in Redis and supports dynamic updates.
+ * Stores ACL rules in Redis and supports dynamic updates with atomic immutable rule snapshots.
  */
 @Slf4j
 public class RedisAclProvider implements AclProvider {
@@ -27,42 +26,53 @@ public class RedisAclProvider implements AclProvider {
     private static final long REFRESH_INTERVAL_MS = 30000; // 30 seconds
 
     private final Vertx vertx;
-    private final RedisAPI redis;
+    private final ResilientRedisClient redisClient;
+    private final RedisAPI directRedis;
     private final ObjectMapper objectMapper;
-    private final List<AclRule> rules = new CopyOnWriteArrayList<>();
+    private final AtomicReference<List<AclRule>> rulesRef = new AtomicReference<>(List.of());
     private final boolean defaultAllow;
 
     private Long refreshTimerId;
 
     public RedisAclProvider(Vertx vertx, AppConfig config) {
+        this(vertx, ResilientRedisClient.getShared(vertx, config), null, config, true);
+    }
+
+    public RedisAclProvider(Vertx vertx, RedisAPI redis, AppConfig config, boolean startPeriodicRefresh) {
+        this(vertx, null, redis, config, startPeriodicRefresh);
+    }
+
+    private RedisAclProvider(Vertx vertx, ResilientRedisClient redisClient, RedisAPI directRedis,
+            AppConfig config, boolean startPeriodicRefresh) {
         this.vertx = vertx;
+        this.redisClient = redisClient;
+        this.directRedis = directRedis;
         this.defaultAllow = config.isAclDefaultAllow();
         this.objectMapper = new ObjectMapper();
 
-        // Create Redis client
-        RedisOptions options = new RedisOptions()
-                .setConnectionString(config.getRedisConnectionString())
-                .setMaxPoolSize(config.getRedisMaxPoolSize());
+        if (startPeriodicRefresh) {
+            // Initial load
+            reload().onComplete(ar -> {
+                if (ar.succeeded()) {
+                    log.info("RedisAclProvider initialized with {} rules", rulesRef.get().size());
+                } else {
+                    log.error("Failed to initialize RedisAclProvider", ar.cause());
+                }
+            });
 
-        Redis client = Redis.createClient(vertx, options);
-        this.redis = RedisAPI.api(client);
+            // Schedule periodic refresh
+            refreshTimerId = vertx.setPeriodic(REFRESH_INTERVAL_MS, id -> reload());
+        }
+    }
 
-        // Initial load
-        reload().onComplete(ar -> {
-            if (ar.succeeded()) {
-                log.info("RedisAclProvider initialized with {} rules", rules.size());
-            } else {
-                log.error("Failed to initialize RedisAclProvider", ar.cause());
-            }
-        });
-
-        // Schedule periodic refresh
-        refreshTimerId = vertx.setPeriodic(REFRESH_INTERVAL_MS, id -> reload());
+    private RedisAPI getRedis() {
+        return directRedis != null ? directRedis : (redisClient != null ? redisClient.api() : null);
     }
 
     @Override
     public Future<Boolean> checkPermission(String clientId, String username, String action, String topic) {
-        for (AclRule rule : rules) {
+        List<AclRule> snapshot = rulesRef.get();
+        for (AclRule rule : snapshot) {
             if (rule.matches(clientId, username, action, topic)) {
                 log.debug("ACL matched rule {}: client={}, action={}, topic={}, allow={}",
                         rule.getId(), clientId, action, topic, rule.isAllow());
@@ -77,6 +87,10 @@ public class RedisAclProvider implements AclProvider {
 
     @Override
     public Future<Void> reload() {
+        RedisAPI redis = getRedis();
+        if (redis == null) {
+            return Future.succeededFuture();
+        }
         return redis.get(ACL_RULES_KEY)
                 .map(response -> {
                     if (response != null) {
@@ -86,9 +100,9 @@ public class RedisAclProvider implements AclProvider {
                                     new TypeReference<List<AclRule>>() {
                                     });
                             loadedRules.sort(Comparator.comparingInt(AclRule::getPriority).reversed());
-                            rules.clear();
-                            rules.addAll(loadedRules);
-                            log.debug("Reloaded {} ACL rules from Redis", rules.size());
+                            List<AclRule> snapshot = List.copyOf(loadedRules);
+                            rulesRef.set(snapshot);
+                            log.debug("Reloaded {} ACL rules from Redis", snapshot.size());
                         } catch (Exception e) {
                             log.error("Failed to parse ACL rules from Redis", e);
                         }
@@ -107,30 +121,44 @@ public class RedisAclProvider implements AclProvider {
             rule.setId(UUID.randomUUID().toString());
         }
 
-        rules.add(rule);
-        rules.sort(Comparator.comparingInt(AclRule::getPriority).reversed());
+        List<AclRule> updatedSnapshot = rulesRef.updateAndGet(current -> {
+            List<AclRule> updated = new ArrayList<>(current);
+            updated.add(rule);
+            updated.sort(Comparator.comparingInt(AclRule::getPriority).reversed());
+            return List.copyOf(updated);
+        });
 
-        return saveRules()
+        return saveRules(updatedSnapshot)
                 .onSuccess(v -> log.info("Added ACL rule: {}", rule.getId()))
                 .onFailure(err -> log.error("Failed to save ACL rule", err));
     }
 
     @Override
     public Future<Void> removeRule(String ruleId) {
-        rules.removeIf(r -> r.getId().equals(ruleId));
+        List<AclRule> updatedSnapshot = rulesRef.updateAndGet(current -> current.stream()
+                .filter(r -> !r.getId().equals(ruleId))
+                .toList());
 
-        return saveRules()
+        return saveRules(updatedSnapshot)
                 .onSuccess(v -> log.info("Removed ACL rule: {}", ruleId))
                 .onFailure(err -> log.error("Failed to save ACL rules after removal", err));
     }
 
-    private Future<Void> saveRules() {
+    private Future<Void> saveRules(List<AclRule> snapshot) {
+        RedisAPI redis = getRedis();
+        if (redis == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
         try {
-            String json = objectMapper.writeValueAsString(new ArrayList<>(rules));
+            String json = objectMapper.writeValueAsString(snapshot);
             return redis.set(List.of(ACL_RULES_KEY, json)).mapEmpty();
         } catch (Exception e) {
             return Future.failedFuture(e);
         }
+    }
+
+    public List<AclRule> getRulesSnapshot() {
+        return rulesRef.get();
     }
 
     /**
