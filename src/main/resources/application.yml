@@ -52,14 +52,23 @@ dynamq:
     
   auth:
     enabled: true
-    provider: simple
+    provider: ${MQTT_AUTH_PROVIDER:simple}
     allow-legacy-plaintext: false
     bcrypt-cost: 12
+    # Environment-backed credential configuration (do not hardcode passwords here):
+    #   - Single user via env: set MQTT_AUTH_USERNAME and MQTT_AUTH_PASSWORD_HASH (BCrypt hash)
+    #   - Multiple users via env: set MQTT_AUTH_USERS="user1:<bcrypt_hash>,user2:<bcrypt_hash>"
+    #   - Or mount an external application.yml with dynamq.auth.simple.users referencing ${ENV_VAR} placeholders
+    #   - Or set MQTT_AUTH_PROVIDER=redis to store BCrypt credentials in Redis (dynamq:user:{username})
+    simple:
+      users: []
 
   acl:
     enabled: true
-    provider: simple
+    provider: ${MQTT_ACL_PROVIDER:simple}
     default-allow: false
+    # Configure explicit allow rules under dynamq.acl.rules or set MQTT_ACL_PROVIDER=redis
+    rules: []
 
   security:
     allow-insecure-defaults: false

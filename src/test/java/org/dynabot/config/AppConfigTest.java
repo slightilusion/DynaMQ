@@ -307,4 +307,32 @@ class AppConfigTest {
         assertTrue(config.isAdminAuthEnabled());
         assertEquals("prod-secret", config.getAdminApiKey());
     }
+
+    @Test
+    void resolvesAuthAndAclProvidersFromEnvironmentWithSimpleFallback() {
+        JsonObject raw = minimalSecureConfig("test-key");
+        raw.getJsonObject("dynamq")
+                .put("auth", new JsonObject()
+                        .put("enabled", true)
+                        .put("provider", "${MQTT_AUTH_PROVIDER:simple}"))
+                .put("acl", new JsonObject()
+                        .put("enabled", true)
+                        .put("provider", "${MQTT_ACL_PROVIDER:simple}"));
+
+        AppConfig defaults = new AppConfig(raw, k -> null);
+        assertEquals("simple", defaults.getAuthProvider());
+        assertEquals("simple", defaults.getAclProvider());
+
+        AppConfig redisBacked = new AppConfig(raw, Map.of(
+                "MQTT_AUTH_PROVIDER", "redis",
+                "MQTT_ACL_PROVIDER", "redis")::get);
+        assertEquals("redis", redisBacked.getAuthProvider());
+        assertEquals("redis", redisBacked.getAclProvider());
+
+        AppConfig blankEnv = new AppConfig(raw, Map.of(
+                "MQTT_AUTH_PROVIDER", "   ",
+                "MQTT_ACL_PROVIDER", "")::get);
+        assertEquals("simple", blankEnv.getAuthProvider());
+        assertEquals("simple", blankEnv.getAclProvider());
+    }
 }

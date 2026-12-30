@@ -10,7 +10,16 @@ services:
     hostname: dynamq-1
     environment:
       - HOSTNAME=dynamq-1
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY must be set}
+      - MQTT_AUTH_PROVIDER=${MQTT_AUTH_PROVIDER:-simple}
+      - MQTT_ACL_PROVIDER=${MQTT_ACL_PROVIDER:-simple}
+      - MQTT_AUTH_USERNAME=${MQTT_AUTH_USERNAME:-}
+      - MQTT_AUTH_PASSWORD_HASH=${MQTT_AUTH_PASSWORD_HASH:-}
+      - MQTT_AUTH_USERS=${MQTT_AUTH_USERS:-}
       - JAVA_OPTS=-Xms4g -Xmx5g -XX:+UseZGC -XX:MaxDirectMemorySize=1g -Dvertx.hazelcast.config=/app/cluster.xml
+    # Optional: mount a custom config file with dynamq.auth.simple.users and dynamq.acl.rules
+    # volumes:
+    #   - ./application.yml:/app/application.yml:ro
     expose:
       - "9090"
     extra_hosts:
@@ -32,7 +41,15 @@ services:
     hostname: dynamq-2
     environment:
       - HOSTNAME=dynamq-2
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY must be set}
+      - MQTT_AUTH_PROVIDER=${MQTT_AUTH_PROVIDER:-simple}
+      - MQTT_ACL_PROVIDER=${MQTT_ACL_PROVIDER:-simple}
+      - MQTT_AUTH_USERNAME=${MQTT_AUTH_USERNAME:-}
+      - MQTT_AUTH_PASSWORD_HASH=${MQTT_AUTH_PASSWORD_HASH:-}
+      - MQTT_AUTH_USERS=${MQTT_AUTH_USERS:-}
       - JAVA_OPTS=-Xms4g -Xmx5g -XX:+UseZGC -XX:MaxDirectMemorySize=1g -Dvertx.hazelcast.config=/app/cluster.xml
+    # volumes:
+    #   - ./application.yml:/app/application.yml:ro
     expose:
       - "9090"
     extra_hosts:
@@ -56,7 +73,15 @@ services:
     hostname: dynamq-3
     environment:
       - HOSTNAME=dynamq-3
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY must be set}
+      - MQTT_AUTH_PROVIDER=${MQTT_AUTH_PROVIDER:-simple}
+      - MQTT_ACL_PROVIDER=${MQTT_ACL_PROVIDER:-simple}
+      - MQTT_AUTH_USERNAME=${MQTT_AUTH_USERNAME:-}
+      - MQTT_AUTH_PASSWORD_HASH=${MQTT_AUTH_PASSWORD_HASH:-}
+      - MQTT_AUTH_USERS=${MQTT_AUTH_USERS:-}
       - JAVA_OPTS=-Xms4g -Xmx5g -XX:+UseZGC -XX:MaxDirectMemorySize=1g -Dvertx.hazelcast.config=/app/cluster.xml
+    # volumes:
+    #   - ./application.yml:/app/application.yml:ro
     expose:
       - "9090"
     extra_hosts:
