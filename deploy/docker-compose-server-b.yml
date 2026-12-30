@@ -29,5 +29,5 @@ services:
     environment:
       - VITE_API_BASE=http://yelc.eu.org:8080
     ports:
-      - "3000:80"
+      - "3000:8080"
     restart: unless-stopped

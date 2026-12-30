@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Maven Verify (Tests, JaCoCo, SpotBugs)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Run Maven verify
+        run: mvn -B verify
+
+      - name: Upload test and coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maven-reports
+          path: |
+            target/surefire-reports/
+            target/site/jacoco/
+            target/spotbugsXml.xml
+          if-no-files-found: ignore
+
+  admin-ui:
+    name: Admin UI Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dynamq-admin-ui
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: dynamq-admin-ui/package-lock.json
+
+      - name: Install dependencies and build
+        run: |
+          npm ci
+          npm run build
+
+  docker:
+    name: Docker Build Checks
+    runs-on: ubuntu-latest
+    needs: [backend, admin-ui]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build broker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          push: false
+          load: true
+          tags: dynamq:ci
+          cache-from: type=gha,scope=broker
+          cache-to: type=gha,mode=max,scope=broker
+
+      - name: Verify broker container runs as non-root
+        run: |
+          UID_OUT=$(docker run --rm --entrypoint id dynamq:ci -u)
+          echo "Broker container UID: ${UID_OUT}"
+          test "${UID_OUT}" != "0"
+
+      - name: Build Admin UI image
+        uses: docker/build-push-action@v6
+        with:
+          context: dynamq-admin-ui
+          file: deploy/Dockerfile.admin-ui
+          push: false
+          load: true
+          tags: dynamq-admin-ui:ci
+          cache-from: type=gha,scope=admin-ui
+          cache-to: type=gha,mode=max,scope=admin-ui
+
+      - name: Verify Admin UI container runs as non-root
+        run: |
+          UID_OUT=$(docker run --rm --entrypoint id dynamq-admin-ui:ci -u)
+          echo "Admin UI container UID: ${UID_OUT}"
+          test "${UID_OUT}" != "0"

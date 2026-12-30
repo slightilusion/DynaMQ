@@ -45,6 +45,7 @@ class ConnectionRateLimiterTest {
                 .put("dynamq", new JsonObject()
                         .put("server", server)
                         .put("admin", new JsonObject()
+                                .put("auth", new JsonObject().put("api-key", "test-key"))
                                 .put("rate-limit", rateLimit)));
         return new AppConfig(root);
     }
@@ -174,7 +175,9 @@ class ConnectionRateLimiterTest {
 
     @Test
     void appConfigParsesProxyProtocolAndTrustedProxies() {
-        AppConfig defaults = new AppConfig(new JsonObject());
+        AppConfig defaults = new AppConfig(new JsonObject().put("dynamq", new JsonObject()
+                .put("admin", new JsonObject()
+                        .put("auth", new JsonObject().put("api-key", "test-key")))));
         assertFalse(defaults.isProxyProtocolEnabled());
         assertTrue(defaults.getTrustedProxies().isEmpty());
 
@@ -186,5 +189,48 @@ class ConnectionRateLimiterTest {
         AppConfig withCsv = buildConfig(100, true, 10, 50, "10.0.0.3, 10.0.0.4 ", false);
         assertFalse(withCsv.isProxyProtocolEnabled());
         assertEquals(List.of("10.0.0.3", "10.0.0.4"), withCsv.getTrustedProxies());
+    }
+
+    @Test
+    void allowsAllWhenDisabled() {
+        AppConfig config = buildConfig(150000, false, 1, 1, null, null);
+        ConnectionRateLimiter limiter = new ConnectionRateLimiter(config);
+
+        assertTrue(limiter.allowConnection("/127.0.0.1:10001"));
+        assertTrue(limiter.allowConnection("/127.0.0.1:10002"));
+        assertEquals(0, limiter.getTrackedIpCount());
+    }
+
+    @Test
+    void enforcesPerIpLimitAndReleasesOnClose() {
+        AppConfig config = buildConfig(150000, true, 2, 100, null, null);
+        ConnectionRateLimiter limiter = new ConnectionRateLimiter(config);
+
+        assertTrue(limiter.allowConnection("/192.168.1.10:50001"));
+        assertTrue(limiter.allowConnection("/192.168.1.10:50002"));
+        assertFalse(limiter.allowConnection("/192.168.1.10:50003"));
+        assertEquals(2, limiter.getConnectionCount("192.168.1.10"));
+        assertEquals(1, limiter.getTrackedIpCount());
+
+        limiter.connectionClosed("/192.168.1.10:50001");
+        assertEquals(1, limiter.getConnectionCount("192.168.1.10"));
+        assertTrue(limiter.allowConnection("/192.168.1.10:50004"));
+
+        limiter.connectionClosed("/192.168.1.10:50002");
+        limiter.connectionClosed("/192.168.1.10:50004");
+        assertEquals(0, limiter.getConnectionCount("192.168.1.10"));
+        assertEquals(0, limiter.getTrackedIpCount());
+    }
+
+    @Test
+    void enforcesGlobalConnectRatePerSecondAndHandlesNullAddress() {
+        AppConfig config = buildConfig(150000, true, 10, 2, null, null);
+        ConnectionRateLimiter limiter = new ConnectionRateLimiter(config);
+
+        assertTrue(limiter.allowConnection("10.0.0.1:1883"));
+        assertTrue(limiter.allowConnection(null));
+        assertFalse(limiter.allowConnection("10.0.0.2:1883"));
+        assertEquals(0, limiter.getConnectionCount("10.0.0.2"));
+        assertEquals(1, limiter.getConnectionCount("unknown"));
     }
 }

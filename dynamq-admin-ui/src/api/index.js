@@ -1,13 +1,13 @@
 import axios from 'axios'
+import { API_BASE, API_KEY } from '../config'
 
-const API_BASE = import.meta.env.VITE_API_BASE || ''
 export const ADMIN_API_KEY_STORAGE_KEY = 'dynamq_admin_api_key'
 
 export function getAdminApiKey() {
     try {
-        return sessionStorage.getItem(ADMIN_API_KEY_STORAGE_KEY) || ''
+        return sessionStorage.getItem(ADMIN_API_KEY_STORAGE_KEY) || API_KEY || ''
     } catch {
-        return ''
+        return API_KEY || ''
     }
 }
 

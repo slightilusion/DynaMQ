@@ -121,7 +121,7 @@ public class KafkaCommandConsumer {
                     payloadBytes = Base64.getDecoder().decode(payloadBase64);
                 } catch (IllegalArgumentException e) {
                     // Not base64 encoded, treat as plain text
-                    payloadBytes = payloadBase64.getBytes();
+                    payloadBytes = payloadBase64.getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 }
             } else {
                 payloadBytes = new byte[0];

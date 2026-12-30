@@ -330,7 +330,7 @@ public class DynaMQApplication {
     }
 
     private static void logStartupComplete() {
-        int adminPort = appConfig.getConfig().getInteger("admin.port", 8080);
+        int adminPort = appConfig.getAdminPort();
         log.info("==================================================");
         log.info("  DynaMQ MQTT Broker Started Successfully!");
         log.info("==================================================");

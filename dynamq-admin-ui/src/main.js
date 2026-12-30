@@ -8,7 +8,7 @@ import App from './App.vue'
 import router from './router'
 import { getAdminApiKey } from './api'
 
-// Attach runtime operator API key from sessionStorage if configured
+// Attach runtime operator API key from sessionStorage or runtime config if configured
 // (otherwise rely on a reverse proxy to inject X-API-Key server-side)
 axios.interceptors.request.use(config => {
     const apiKey = getAdminApiKey()

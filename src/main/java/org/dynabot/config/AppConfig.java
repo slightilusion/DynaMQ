@@ -5,6 +5,8 @@ import io.vertx.core.json.JsonObject;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -124,12 +126,13 @@ public class AppConfig {
     public AppConfig(JsonObject config, Function<String, String> envLookup) {
         this.config = config != null ? config : new JsonObject();
         this.envLookup = envLookup != null ? envLookup : System::getenv;
+        Function<String, String> env = this.envLookup;
 
         JsonObject dynamq = this.config.getJsonObject("dynamq", new JsonObject());
 
         // Server
         JsonObject server = dynamq.getJsonObject("server", new JsonObject());
-        this.serverPort = server.getInteger("port", 1883);
+        this.serverPort = resolvePortEnv(env, "MQTT_PORT", server.getInteger("port", 1883));
         this.plaintextEnabled = server.getBoolean("plaintext-enabled", true);
         this.sslPort = server.getInteger("ssl-port", 8883);
         this.websocketPort = server.getInteger("websocket-port", 8083);
@@ -154,12 +157,16 @@ public class AppConfig {
         JsonObject cluster = dynamq.getJsonObject("cluster", new JsonObject());
         this.clusterEnabled = cluster.getBoolean("enabled", false);
         this.clusterType = cluster.getString("type", "hazelcast");
-        this.nodeName = resolveEnvVar(cluster.getString("node-name", "node-1"));
+        String configuredNodeName = resolveEnvVar(cluster.getString("node-name", "${HOSTNAME:node-1}"), env);
+        String envNodeName = env.apply("NODE_NAME");
+        this.nodeName = (envNodeName != null && !envNodeName.isBlank()) ? envNodeName.trim() : configuredNodeName;
 
         // Redis
         JsonObject redis = dynamq.getJsonObject("redis", new JsonObject());
         this.redisEnabled = redis.getBoolean("enabled", true);
-        this.redisConnectionString = resolveEnvVar(redis.getString("connection-string", "redis://localhost:6379"));
+        String baseRedisConnection = resolveEnvVar(
+                redis.getString("connection-string", "redis://localhost:6379"), env);
+        this.redisConnectionString = resolveRedisConnectionString(baseRedisConnection, env);
         this.redisMaxPoolSize = redis.getInteger("max-pool-size", 32);
         this.redisMaxWaitingHandlers = redis.getInteger("max-waiting-handlers", 64);
 
@@ -191,15 +198,15 @@ public class AppConfig {
         // SSL
         JsonObject ssl = dynamq.getJsonObject("ssl", new JsonObject());
         this.sslEnabled = ssl.getBoolean("enabled", false);
-        this.sslCertPath = resolveEnvVar(ssl.getString("cert-path", "certs/server.crt"));
-        this.sslKeyPath = resolveEnvVar(ssl.getString("key-path", "certs/server.key"));
-        this.sslKeyPassword = resolveEnvVar(ssl.getString("key-password", ""));
-        this.sslKeystorePath = resolveEnvVar(ssl.getString("keystore-path", ""));
-        this.sslKeystoreType = resolveEnvVar(ssl.getString("keystore-type", "PKCS12"));
-        this.sslTruststorePath = resolveEnvVar(ssl.getString("truststore-path", ""));
-        this.sslTruststoreType = resolveEnvVar(ssl.getString("truststore-type", "PEM"));
-        this.sslTruststorePassword = resolveEnvVar(ssl.getString("truststore-password", ""));
-        this.sslCaCertPath = resolveEnvVar(ssl.getString("ca-cert-path", ""));
+        this.sslCertPath = resolveEnvVar(ssl.getString("cert-path", "certs/server.crt"), env);
+        this.sslKeyPath = resolveEnvVar(ssl.getString("key-path", "certs/server.key"), env);
+        this.sslKeyPassword = resolveEnvVar(ssl.getString("key-password", ""), env);
+        this.sslKeystorePath = resolveEnvVar(ssl.getString("keystore-path", ""), env);
+        this.sslKeystoreType = resolveEnvVar(ssl.getString("keystore-type", "PKCS12"), env);
+        this.sslTruststorePath = resolveEnvVar(ssl.getString("truststore-path", ""), env);
+        this.sslTruststoreType = resolveEnvVar(ssl.getString("truststore-type", "PEM"), env);
+        this.sslTruststorePassword = resolveEnvVar(ssl.getString("truststore-password", ""), env);
+        this.sslCaCertPath = resolveEnvVar(ssl.getString("ca-cert-path", ""), env);
         this.sslClientAuth = ssl.getString("client-auth", "none");
         this.sslProtocols = parseProtocols(ssl.getJsonArray("protocols"));
 
@@ -231,12 +238,12 @@ public class AppConfig {
 
         // Admin API (fail-closed defaults)
         JsonObject admin = dynamq.getJsonObject("admin", new JsonObject());
-        this.adminPort = admin.getInteger("port", 8080);
+        this.adminPort = resolvePortEnv(env, "ADMIN_PORT", admin.getInteger("port", 8080));
         this.adminMaxBodySize = admin.getLong("max-body-size", 1024L * 1024L);
         this.adminCorsAllowedOrigins = parseCorsAllowedOrigins(admin);
         JsonObject adminAuth = admin.getJsonObject("auth", new JsonObject());
         this.adminAuthEnabled = adminAuth.getBoolean("enabled", true);
-        this.adminApiKey = resolveEnvVar(adminAuth.getString("api-key", ""));
+        this.adminApiKey = resolveEnvVar(adminAuth.getString("api-key", ""), env);
         JsonObject rateLimit = admin.getJsonObject("rate-limit", new JsonObject());
         this.rateLimitEnabled = rateLimit.getBoolean("enabled", false);
         this.maxConnectionsPerIp = rateLimit.getInteger("max-connections-per-ip", 100);
@@ -246,9 +253,9 @@ public class AppConfig {
         validateSecurityConfig();
 
         log.info(
-                "Configuration loaded: port={}, plaintext={}, ssl={}, websocket={}, wss={}, auth={}, acl={}, cluster={}, redis={}, kafka={}, adminAuth={}",
-                serverPort, plaintextEnabled, sslEnabled, websocketEnabled, wssEnabled, authEnabled, aclEnabled,
-                clusterEnabled, redisEnabled, kafkaEnabled, adminAuthEnabled);
+                "Configuration loaded: nodeName={}, port={}, adminPort={}, plaintext={}, ssl={}, websocket={}, wss={}, auth={}, acl={}, cluster={}, redis={}, kafka={}, adminAuth={}",
+                nodeName, serverPort, adminPort, plaintextEnabled, sslEnabled, websocketEnabled, wssEnabled,
+                authEnabled, aclEnabled, clusterEnabled, redisEnabled, kafkaEnabled, adminAuthEnabled);
     }
 
     private List<String> parseProtocols(JsonArray protocolsArray) {
@@ -336,10 +343,14 @@ public class AppConfig {
         }
     }
 
+    private String resolveEnvVar(String value) {
+        return resolveEnvVar(value, this.envLookup);
+    }
+
     /**
      * Resolve environment variable placeholders like ${VAR:default}
      */
-    private String resolveEnvVar(String value) {
+    private String resolveEnvVar(String value, Function<String, String> envLookup) {
         if (value == null || !value.contains("${")) {
             return value;
         }
@@ -399,5 +410,79 @@ public class AppConfig {
             return Collections.unmodifiableList(result);
         }
         return Collections.emptyList();
+    }
+
+    private int resolvePortEnv(Function<String, String> envLookup, String envName, int defaultPort) {
+        String envValue = envLookup.apply(envName);
+        if (envValue == null || envValue.isBlank()) {
+            return defaultPort;
+        }
+        try {
+            int parsed = Integer.parseInt(envValue.trim());
+            if (parsed >= 1 && parsed <= 65535) {
+                return parsed;
+            }
+            log.warn("Ignoring out-of-range {} value '{}'; using default {}", envName, envValue, defaultPort);
+        } catch (NumberFormatException e) {
+            log.warn("Ignoring invalid {} value '{}'; using default {}", envName, envValue, defaultPort);
+        }
+        return defaultPort;
+    }
+
+    private String resolveRedisConnectionString(String baseConnectionString, Function<String, String> envLookup) {
+        String redisHost = envLookup.apply("REDIS_HOST");
+        String redisPortStr = envLookup.apply("REDIS_PORT");
+
+        boolean hasHost = redisHost != null && !redisHost.isBlank();
+        boolean hasPort = redisPortStr != null && !redisPortStr.isBlank();
+
+        if (!hasHost && !hasPort) {
+            return baseConnectionString;
+        }
+
+        String scheme = "redis";
+        String userInfo = null;
+        String host = "localhost";
+        int port = 6379;
+        String path = "";
+
+        if (baseConnectionString != null && !baseConnectionString.isBlank()) {
+            try {
+                URI uri = new URI(baseConnectionString);
+                if (uri.getScheme() != null) {
+                    scheme = uri.getScheme();
+                }
+                userInfo = uri.getRawUserInfo();
+                if (uri.getHost() != null) {
+                    host = uri.getHost();
+                }
+                if (uri.getPort() > 0) {
+                    port = uri.getPort();
+                }
+                if (uri.getRawPath() != null) {
+                    path = uri.getRawPath();
+                }
+            } catch (URISyntaxException e) {
+                log.warn("Invalid base Redis connection string '{}'; falling back to defaults", baseConnectionString);
+            }
+        }
+
+        if (hasHost) {
+            host = redisHost.trim();
+        }
+        if (hasPort) {
+            port = resolvePortEnv(envLookup, "REDIS_PORT", port);
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.append(scheme).append("://");
+        if (userInfo != null && !userInfo.isEmpty()) {
+            sb.append(userInfo).append("@");
+        }
+        sb.append(host).append(":").append(port);
+        if (!path.isEmpty()) {
+            sb.append(path);
+        }
+        return sb.toString();
     }
 }
