@@ -5,6 +5,8 @@ import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.mqtt.MqttEndpoint;
 import lombok.extern.slf4j.Slf4j;
+import org.dynabot.acl.AclProvider;
+import org.dynabot.acl.NoOpAclProvider;
 import org.dynabot.auth.AuthProvider;
 import org.dynabot.config.AppConfig;
 import org.dynabot.session.ClientSession;
@@ -25,14 +27,22 @@ public class ConnectHandler {
     private final SubscriptionManager subscriptionManager;
     private final AppConfig config;
     private final AuthProvider authProvider;
+    private final AclProvider aclProvider;
 
     public ConnectHandler(Vertx vertx, SessionManager sessionManager,
             SubscriptionManager subscriptionManager, AppConfig config, AuthProvider authProvider) {
+        this(vertx, sessionManager, subscriptionManager, config, authProvider, new NoOpAclProvider());
+    }
+
+    public ConnectHandler(Vertx vertx, SessionManager sessionManager,
+            SubscriptionManager subscriptionManager, AppConfig config,
+            AuthProvider authProvider, AclProvider aclProvider) {
         this.vertx = vertx;
         this.sessionManager = sessionManager;
         this.subscriptionManager = subscriptionManager;
         this.config = config;
         this.authProvider = authProvider;
+        this.aclProvider = aclProvider != null ? aclProvider : new NoOpAclProvider();
     }
 
     /**
@@ -71,21 +81,65 @@ public class ConnectHandler {
                         return Future.failedFuture("Authentication failed: " + authResult.getErrorMessage());
                     }
 
-                    log.debug("Authentication successful for {} as {}", finalClientId, authResult.getPrincipal());
+                    String effectiveUsername = username != null ? username : authResult.getPrincipal();
+                    log.debug("Authentication successful for {} as {}", finalClientId, effectiveUsername);
 
-                    // Check for existing connection
-                    return sessionManager.isClientConnected(finalClientId)
-                            .compose(isConnected -> {
-                                if (isConnected) {
-                                    log.info("Client {} already connected, disconnecting existing", finalClientId);
-                                    return sessionManager.forceDisconnect(finalClientId)
-                                            .compose(v -> createSession(endpoint, finalClientId, cleanSession,
-                                                    authResult.getPrincipal(), localSessions));
-                                } else {
-                                    return createSession(endpoint, finalClientId, cleanSession,
-                                            authResult.getPrincipal(), localSessions);
+                    // Enforce ACTION_CONNECT ACL check before session creation
+                    return aclProvider.checkPermission(finalClientId, effectiveUsername,
+                                    AclProvider.ACTION_CONNECT, null)
+                            .compose(connectAllowed -> {
+                                if (!Boolean.TRUE.equals(connectAllowed)) {
+                                    log.warn("ACL denied CONNECT for client={} user={}",
+                                            finalClientId, effectiveUsername);
+                                    endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_NOT_AUTHORIZED);
+                                    return Future.failedFuture("Not authorized to connect: " + finalClientId);
                                 }
+
+                                // If CONNECT declares a Will message, enforce ACTION_PUBLISH on the Will topic
+                                if (endpoint.will() != null && endpoint.will().isWillFlag()) {
+                                    String willTopic = endpoint.will().getWillTopic();
+                                    if (willTopic == null || willTopic.isEmpty()) {
+                                        log.warn("ACL denied CONNECT for client={}: empty Will topic", finalClientId);
+                                        endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_NOT_AUTHORIZED);
+                                        return Future.failedFuture("Invalid Will topic");
+                                    }
+                                    return aclProvider.checkPermission(finalClientId, effectiveUsername,
+                                                    AclProvider.ACTION_PUBLISH, willTopic)
+                                            .compose(willAllowed -> {
+                                                if (!Boolean.TRUE.equals(willAllowed)) {
+                                                    log.warn("ACL denied Will PUBLISH for client={} user={} topic={}",
+                                                            finalClientId, effectiveUsername, willTopic);
+                                                    endpoint.reject(
+                                                            MqttConnectReturnCode.CONNECTION_REFUSED_NOT_AUTHORIZED);
+                                                    return Future.failedFuture(
+                                                            "Not authorized to publish Will topic: " + willTopic);
+                                                }
+                                                return proceedToSession(endpoint, finalClientId, cleanSession,
+                                                        effectiveUsername, localSessions);
+                                            });
+                                }
+
+                                return proceedToSession(endpoint, finalClientId, cleanSession,
+                                        effectiveUsername, localSessions);
                             });
+                });
+    }
+
+    private Future<ClientSession> proceedToSession(MqttEndpoint endpoint, String finalClientId,
+            boolean cleanSession, String effectiveUsername,
+            ConcurrentHashMap<String, ClientSession> localSessions) {
+        // Check for existing connection
+        return sessionManager.isClientConnected(finalClientId)
+                .compose(isConnected -> {
+                    if (isConnected) {
+                        log.info("Client {} already connected, disconnecting existing", finalClientId);
+                        return sessionManager.forceDisconnect(finalClientId)
+                                .compose(v -> createSession(endpoint, finalClientId, cleanSession,
+                                        effectiveUsername, localSessions));
+                    } else {
+                        return createSession(endpoint, finalClientId, cleanSession,
+                                effectiveUsername, localSessions);
+                    }
                 });
     }
 

@@ -25,6 +25,8 @@ import org.dynabot.session.ClientSession;
 import org.dynabot.session.SessionManager;
 import org.dynabot.subscription.SubscriptionManager;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -37,6 +39,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public class MqttBrokerVerticle extends AbstractVerticle {
 
     private MqttServer mqttServer;
+    private final List<MqttServer> startedServers = new ArrayList<>();
     private AppConfig appConfig;
 
     // Local session storage (per verticle instance)
@@ -83,7 +86,46 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     }
 
     private void startMqttServers(Promise<Void> startPromise) {
-        // Create plain MQTT server
+        if (!appConfig.isPlaintextEnabled()
+                && !appConfig.isSslEnabled()
+                && !appConfig.isWebsocketEnabled()
+                && !appConfig.isWssEnabled()) {
+            IllegalStateException err = new IllegalStateException(
+                    "All MQTT listeners (plaintext TCP, TLS, WebSocket, WSS) are disabled. Enable at least one listener.");
+            log.error(err.getMessage());
+            startPromise.fail(err);
+            return;
+        }
+
+        io.vertx.core.Future<Void> chain = io.vertx.core.Future.succeededFuture();
+
+        if (appConfig.isPlaintextEnabled()) {
+            chain = chain.compose(v -> startPlaintextServer());
+        } else {
+            log.info("Plaintext MQTT TCP listener (port {}) is disabled", appConfig.getServerPort());
+        }
+
+        if (appConfig.isSslEnabled()) {
+            chain = chain.compose(v -> startSslServer());
+        }
+
+        if (appConfig.isWebsocketEnabled()) {
+            chain = chain.compose(v -> startWebSocketServer());
+        }
+
+        if (appConfig.isWssEnabled()) {
+            chain = chain.compose(v -> startWssServer());
+        }
+
+        chain.onSuccess(v -> startPromise.complete())
+                .onFailure(err -> {
+                    log.error("Failed to start MQTT Server", err);
+                    closeStartedServers();
+                    startPromise.fail(err);
+                });
+    }
+
+    private io.vertx.core.Future<Void> startPlaintextServer() {
         MqttServerOptions options = new MqttServerOptions()
                 .setPort(appConfig.getServerPort())
                 .setMaxMessageSize(appConfig.getMaxMessageSize())
@@ -92,28 +134,12 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         mqttServer = MqttServer.create(vertx, options);
         mqttServer.endpointHandler(this::handleEndpoint);
 
-        // Start plain MQTT server
-        mqttServer.listen()
-                .compose(server -> {
+        return mqttServer.listen()
+                .map(server -> {
+                    startedServers.add(server);
                     log.info("MQTT Server started on port {} (verticle: {})",
                             server.actualPort(), deploymentID());
-
-                    // Chain SSL and WebSocket server startup
-                    io.vertx.core.Future<Void> sslFuture = appConfig.isSslEnabled()
-                            ? startSslServer()
-                            : io.vertx.core.Future.succeededFuture();
-
-                    return sslFuture.compose(v -> {
-                        if (appConfig.isWebsocketEnabled()) {
-                            return startWebSocketServer();
-                        }
-                        return io.vertx.core.Future.succeededFuture();
-                    });
-                })
-                .onSuccess(v -> startPromise.complete())
-                .onFailure(err -> {
-                    log.error("Failed to start MQTT Server", err);
-                    startPromise.fail(err);
+                    return (Void) null;
                 });
     }
 
@@ -130,6 +156,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
             return wsServer.listen()
                     .map(server -> {
+                        startedServers.add(server);
                         log.info("MQTT WebSocket Server started on port {} (verticle: {})",
                                 server.actualPort(), deploymentID());
                         return (Void) null;
@@ -140,29 +167,47 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         }
     }
 
+    private io.vertx.core.Future<Void> startWssServer() {
+        try {
+            MqttServerOptions wssOptions = new MqttServerOptions()
+                    .setPort(appConfig.getWssPort())
+                    .setMaxMessageSize(appConfig.getMaxMessageSize())
+                    .setTimeoutOnConnect(10)
+                    .setUseWebSocket(true);
+
+            SslConfigHelper.configureTls(wssOptions, appConfig);
+
+            MqttServer wssServer = MqttServer.create(vertx, wssOptions);
+            wssServer.endpointHandler(this::handleEndpoint);
+
+            return wssServer.listen()
+                    .map(server -> {
+                        startedServers.add(server);
+                        log.info("MQTT WSS Server started on port {} (verticle: {})",
+                                server.actualPort(), deploymentID());
+                        return (Void) null;
+                    });
+        } catch (Exception e) {
+            log.error("Failed to configure WSS server", e);
+            return io.vertx.core.Future.failedFuture(e);
+        }
+    }
+
     private io.vertx.core.Future<Void> startSslServer() {
         try {
             MqttServerOptions sslOptions = new MqttServerOptions()
                     .setPort(appConfig.getSslPort())
                     .setMaxMessageSize(appConfig.getMaxMessageSize())
-                    .setTimeoutOnConnect(10)
-                    .setSsl(true)
-                    .setPemKeyCertOptions(new io.vertx.core.net.PemKeyCertOptions()
-                            .setCertPath(appConfig.getSslCertPath())
-                            .setKeyPath(appConfig.getSslKeyPath()));
+                    .setTimeoutOnConnect(10);
 
-            // Configure client auth if required
-            if ("required".equals(appConfig.getSslClientAuth())) {
-                sslOptions.setClientAuth(io.vertx.core.http.ClientAuth.REQUIRED);
-            } else if ("request".equals(appConfig.getSslClientAuth())) {
-                sslOptions.setClientAuth(io.vertx.core.http.ClientAuth.REQUEST);
-            }
+            SslConfigHelper.configureTls(sslOptions, appConfig);
 
             MqttServer sslServer = MqttServer.create(vertx, sslOptions);
             sslServer.endpointHandler(this::handleEndpoint);
 
             return sslServer.listen()
                     .map(server -> {
+                        startedServers.add(server);
                         log.info("MQTT SSL Server started on port {} (verticle: {})",
                                 server.actualPort(), deploymentID());
                         return (Void) null;
@@ -171,6 +216,18 @@ public class MqttBrokerVerticle extends AbstractVerticle {
             log.error("Failed to configure SSL server", e);
             return io.vertx.core.Future.failedFuture(e);
         }
+    }
+
+    private io.vertx.core.Future<Void> closeStartedServers() {
+        if (startedServers.isEmpty()) {
+            return io.vertx.core.Future.succeededFuture();
+        }
+        List<io.vertx.core.Future<Void>> closeFutures = new ArrayList<>();
+        for (MqttServer server : startedServers) {
+            closeFutures.add(server.close());
+        }
+        startedServers.clear();
+        return io.vertx.core.Future.join(closeFutures).mapEmpty();
     }
 
     @Override
@@ -200,16 +257,12 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         });
         localSessions.clear();
 
-        // Stop MQTT server
-        if (mqttServer != null) {
-            mqttServer.close()
-                    .onComplete(ar -> {
-                        log.info("MQTT Server stopped for verticle: {}", deploymentID());
-                        stopPromise.complete();
-                    });
-        } else {
-            stopPromise.complete();
-        }
+        // Stop all started MQTT servers
+        closeStartedServers()
+                .onComplete(ar -> {
+                    log.info("MQTT Server(s) stopped for verticle: {}", deploymentID());
+                    stopPromise.complete();
+                });
     }
 
     private void initializeManagers() {
@@ -271,7 +324,8 @@ public class MqttBrokerVerticle extends AbstractVerticle {
             routeManager = new org.dynabot.routing.RouteManager(vertx, appConfig);
         }
 
-        connectHandler = new ConnectHandler(vertx, sessionManager, subscriptionManager, appConfig, authProvider);
+        connectHandler = new ConnectHandler(vertx, sessionManager, subscriptionManager, appConfig, authProvider,
+                aclProvider);
         publishHandler = new PublishHandler(vertx, sessionManager, subscriptionManager, appConfig, retainMessageStore,
                 clusterRouter, aclProvider, routeManager);
         subscribeHandler = new SubscribeHandler(vertx, sessionManager, subscriptionManager, retainMessageStore,
@@ -464,14 +518,26 @@ public class MqttBrokerVerticle extends AbstractVerticle {
                 int subscriberQos = entry.getValue();
                 int effectiveQos = Math.min(qos, subscriberQos);
 
-                // Deliver to local subscriber
+                // Deliver to local subscriber with delivery-time ACL check
                 sessionManager.getSession(subscriberClientId).onSuccess(optSession -> {
                     if (optSession.isPresent() && optSession.get().isConnected()
                             && optSession.get().getEndpoint() != null) {
                         ClientSession session = optSession.get();
-                        int messageId = effectiveQos > 0 ? session.nextMessageId() : 0;
-                        session.getEndpoint().publish(topic, payload,
-                                io.netty.handler.codec.mqtt.MqttQoS.valueOf(effectiveQos), false, retain, messageId);
+                        aclProvider.checkPermission(session.getClientId(), session.getUsername(),
+                                        AclProvider.ACTION_SUBSCRIBE, topic)
+                                .onSuccess(allowed -> {
+                                    if (!Boolean.TRUE.equals(allowed)) {
+                                        log.debug("ACL denied mqtt.local.publish delivery to {}: topic={}",
+                                                subscriberClientId, topic);
+                                        return;
+                                    }
+                                    if (session.isConnected() && session.getEndpoint() != null) {
+                                        int messageId = effectiveQos > 0 ? session.nextMessageId() : 0;
+                                        session.getEndpoint().publish(topic, payload,
+                                                io.netty.handler.codec.mqtt.MqttQoS.valueOf(effectiveQos), false,
+                                                retain, messageId);
+                                    }
+                                });
                     }
                 });
             }
@@ -508,9 +574,20 @@ public class MqttBrokerVerticle extends AbstractVerticle {
                 if (optSession.isPresent() && optSession.get().isConnected()
                         && optSession.get().getEndpoint() != null) {
                     ClientSession session = optSession.get();
-                    int messageId = qos > 0 ? session.nextMessageId() : 0;
-                    session.getEndpoint().publish(topic, payload, io.netty.handler.codec.mqtt.MqttQoS.valueOf(qos),
-                            false, false, messageId);
+                    aclProvider.checkPermission(session.getClientId(), session.getUsername(),
+                                    AclProvider.ACTION_SUBSCRIBE, topic)
+                            .onSuccess(allowed -> {
+                                if (!Boolean.TRUE.equals(allowed)) {
+                                    log.debug("ACL denied direct delivery to {}: topic={}", clientId, topic);
+                                    return;
+                                }
+                                if (session.isConnected() && session.getEndpoint() != null) {
+                                    int messageId = qos > 0 ? session.nextMessageId() : 0;
+                                    session.getEndpoint().publish(topic, payload,
+                                            io.netty.handler.codec.mqtt.MqttQoS.valueOf(qos),
+                                            false, false, messageId);
+                                }
+                            });
                 }
             });
         });

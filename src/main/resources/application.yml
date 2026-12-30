@@ -1,6 +1,7 @@
 dynamq:
   server:
     port: 1883
+    plaintext-enabled: true
     ssl-port: 8883
     websocket-port: 8083
     max-connections: 150000
@@ -17,15 +18,28 @@ dynamq:
     cert-path: ${SSL_CERT_PATH:certs/server.crt}
     key-path: ${SSL_KEY_PATH:certs/server.key}
     key-password: ${SSL_KEY_PASSWORD:}
+    keystore-path: ${SSL_KEYSTORE_PATH:}
+    keystore-type: ${SSL_KEYSTORE_TYPE:PKCS12}
+    truststore-path: ${SSL_TRUSTSTORE_PATH:}
+    truststore-type: ${SSL_TRUSTSTORE_TYPE:PEM}
+    truststore-password: ${SSL_TRUSTSTORE_PASSWORD:}
+    ca-cert-path: ${SSL_CA_CERT_PATH:}
     client-auth: none
+    protocols:
+      - TLSv1.2
+      - TLSv1.3
     
   websocket:
     enabled: false
     path: /mqtt
+    wss-enabled: false
+    wss-port: 8084
     
   auth:
     enabled: false
     provider: simple
+    allow-legacy-plaintext: false
+    bcrypt-cost: 12
     
   cluster:
     enabled: true

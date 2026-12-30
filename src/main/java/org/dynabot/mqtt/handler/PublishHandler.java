@@ -150,9 +150,22 @@ public class PublishHandler {
                         MqttEndpoint endpoint = session.getEndpoint();
 
                         if (endpoint != null && endpoint.isConnected()) {
-                            int messageId = qos > 0 ? session.nextMessageId() : 0;
-                            endpoint.publish(topic, payload, MqttQoS.valueOf(qos), false, retain, messageId);
-                            log.trace("Delivered to local {}: topic={}, qos={}", clientId, topic, qos);
+                            aclProvider.checkPermission(session.getClientId(), session.getUsername(),
+                                            AclProvider.ACTION_SUBSCRIBE, topic)
+                                    .onSuccess(allowed -> {
+                                        if (!Boolean.TRUE.equals(allowed)) {
+                                            log.debug("ACL denied delivery to local {}: topic={}", clientId, topic);
+                                            return;
+                                        }
+                                        if (endpoint.isConnected()) {
+                                            int messageId = qos > 0 ? session.nextMessageId() : 0;
+                                            endpoint.publish(topic, payload, MqttQoS.valueOf(qos), false, retain,
+                                                    messageId);
+                                            log.trace("Delivered to local {}: topic={}, qos={}", clientId, topic, qos);
+                                        }
+                                    })
+                                    .onFailure(err -> log.warn("ACL check failed during delivery to {}: {}",
+                                            clientId, err.getMessage()));
                         }
                     }
                 })
