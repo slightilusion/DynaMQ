@@ -6,6 +6,7 @@ import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.mqtt.MqttEndpoint;
 import lombok.extern.slf4j.Slf4j;
+import org.dynabot.metrics.MetricsVerticle;
 import org.dynabot.session.ClientSession;
 import org.dynabot.session.SessionManager;
 import org.dynabot.subscription.SubscriptionManager;
@@ -69,17 +70,21 @@ public class DisconnectHandler {
 
                     // Handle subscriptions and session cleanup
                     Future<Void> sessionFuture;
+                    int removedSubscriptions;
                     if (session.isCleanSession()) {
                         // Clean session: remove both local and persisted Redis subscriptions and delete session
-                        subscriptionManager.removeAllSubscriptions(clientId);
+                        removedSubscriptions = subscriptionManager.removeAllSubscriptions(clientId);
                         sessionFuture = sessionManager.removeSession(clientId, true);
                     } else {
                         // Persistent session: remove only local in-memory routing entries while preserving
                         // dynamq:subscriptions:<clientId> in Redis, persist session state, and delete connection key
-                        subscriptionManager.removeLocalSubscriptions(clientId);
+                        removedSubscriptions = subscriptionManager.removeLocalSubscriptions(clientId);
                         session.setEndpoint(null);
                         session.setContext(null);
                         sessionFuture = sessionManager.disconnectSession(session);
+                    }
+                    if (removedSubscriptions > 0) {
+                        MetricsVerticle.decrementSubscriptions(removedSubscriptions);
                     }
 
                     return Future.all(willFuture, sessionFuture).mapEmpty();

@@ -25,6 +25,7 @@ import org.dynabot.session.ClientSession;
 import org.dynabot.session.OfflineMessageStore;
 import org.dynabot.session.SessionManager;
 import org.dynabot.subscription.SubscriptionManager;
+import org.slf4j.MDC;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -93,10 +94,11 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
     @Override
     public void start(Promise<Void> startPromise) {
-        log.info("Starting MqttBrokerVerticle ({}) on thread: {}", verticleId, Thread.currentThread().getName());
-
         // Load configuration
         appConfig = new AppConfig(config());
+        MDC.put("nodeId", appConfig.getNodeName());
+
+        log.info("Starting MqttBrokerVerticle ({}) on thread: {}", verticleId, Thread.currentThread().getName());
 
         // Initialize managers
         initializeManagers();
@@ -372,59 +374,78 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         log.debug("Handlers initialized");
     }
 
-    private void handleEndpoint(MqttEndpoint endpoint) {
-        String remoteAddr = endpoint.remoteAddress() != null ? endpoint.remoteAddress().toString() : "unknown";
-
-        log.debug("New MQTT connection from: {}, clientId: {}",
-                remoteAddr, endpoint.clientIdentifier());
-
-        // Check rate limit before accepting connection
-        if (!rateLimiter.allowConnection(remoteAddr)) {
-            log.warn("Connection rejected due to rate limit: {} clientId={}",
-                    remoteAddr, endpoint.clientIdentifier());
-            try {
-                endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE);
-            } catch (IllegalStateException e) {
-                log.debug("Endpoint already closed");
-            }
-            return;
+    private void withClientMdc(String clientId, Runnable action) {
+        if (appConfig != null) {
+            MDC.put("nodeId", appConfig.getNodeName());
         }
+        if (clientId != null && !clientId.isEmpty()) {
+            MDC.put("clientId", clientId);
+        }
+        try {
+            action.run();
+        } finally {
+            MDC.remove("clientId");
+        }
+    }
 
-        // Create an idempotent release callback for this endpoint's rate limiter slot
-        AtomicBoolean slotReleased = new AtomicBoolean(false);
-        Runnable[] releaseRef = new Runnable[1];
-        Runnable releaseSlot = () -> {
-            if (slotReleased.compareAndSet(false, true)) {
-                activeReleaseCallbacks.remove(releaseRef[0]);
-                rateLimiter.connectionClosed(remoteAddr);
+    private void handleEndpoint(MqttEndpoint endpoint) {
+        String clientId = endpoint.clientIdentifier();
+        withClientMdc(clientId, () -> {
+            String remoteAddr = endpoint.remoteAddress() != null ? endpoint.remoteAddress().toString() : "unknown";
+
+            log.debug("New MQTT connection from: {}, clientId: {}",
+                    remoteAddr, clientId);
+
+            // Check rate limit before accepting connection
+            if (!rateLimiter.allowConnection(remoteAddr)) {
+                org.dynabot.metrics.MetricsVerticle.incrementRejectedConnections();
+                log.warn("Connection rejected due to rate limit: {} clientId={}",
+                        remoteAddr, clientId);
+                try {
+                    endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE);
+                } catch (IllegalStateException e) {
+                    log.debug("Endpoint already closed");
+                }
+                return;
             }
-        };
-        releaseRef[0] = releaseSlot;
-        activeReleaseCallbacks.add(releaseSlot);
 
-        // Release slot if socket closes before ConnectHandler finishes
-        endpoint.closeHandler(v -> releaseSlot.run());
+            // Create an idempotent release callback for this endpoint's rate limiter slot
+            AtomicBoolean slotReleased = new AtomicBoolean(false);
+            Runnable[] releaseRef = new Runnable[1];
+            Runnable releaseSlot = () -> {
+                if (slotReleased.compareAndSet(false, true)) {
+                    activeReleaseCallbacks.remove(releaseRef[0]);
+                    rateLimiter.connectionClosed(remoteAddr);
+                }
+            };
+            releaseRef[0] = releaseSlot;
+            activeReleaseCallbacks.add(releaseSlot);
 
-        // Let ConnectHandler handle accept - do NOT accept here
-        connectHandler.handle(endpoint, localSessions, verticleId)
-                .onSuccess(session -> {
-                    activeConnections.incrementAndGet();
-                    org.dynabot.metrics.MetricsVerticle.incrementActiveConnections();
-                    setupEndpointHandlers(endpoint, session, releaseSlot);
-                    log.info("Client connected: {} (active: {})",
-                            endpoint.clientIdentifier(), activeConnections.get());
-                })
-                .onFailure(err -> {
-                    releaseSlot.run();
-                    log.warn("Client connection rejected: {} - {}",
-                            endpoint.clientIdentifier(), err.getMessage());
-                    try {
-                        endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE);
-                    } catch (IllegalStateException e) {
-                        // Endpoint already accepted or closed, ignore
-                        log.debug("Endpoint already closed for {}", endpoint.clientIdentifier());
-                    }
-                });
+            // Release slot if socket closes before ConnectHandler finishes
+            endpoint.closeHandler(v -> releaseSlot.run());
+
+            // Let ConnectHandler handle accept - do NOT accept here
+            connectHandler.handle(endpoint, localSessions, verticleId)
+                    .onSuccess(session -> withClientMdc(session.getClientId(), () -> {
+                        activeConnections.incrementAndGet();
+                        org.dynabot.metrics.MetricsVerticle.incrementActiveConnections();
+                        setupEndpointHandlers(endpoint, session, releaseSlot);
+                        log.info("Client connected: {} (active: {})",
+                                session.getClientId(), activeConnections.get());
+                    }))
+                    .onFailure(err -> withClientMdc(clientId, () -> {
+                        releaseSlot.run();
+                        org.dynabot.metrics.MetricsVerticle.incrementRejectedConnections();
+                        log.warn("Client connection rejected: {} - {}",
+                                clientId, err.getMessage());
+                        try {
+                            endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE);
+                        } catch (IllegalStateException e) {
+                            // Endpoint already accepted or closed, ignore
+                            log.debug("Endpoint already closed for {}", clientId);
+                        }
+                    }));
+        });
     }
 
     private void setupEndpointHandlers(MqttEndpoint endpoint, ClientSession session, Runnable releaseSlot) {
@@ -435,7 +456,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         io.vertx.core.eventbus.MessageConsumer<Object> disconnectConsumer = vertx.eventBus()
                 .localConsumer("mqtt.disconnect." + clientId);
 
-        disconnectConsumer.handler(message -> {
+        disconnectConsumer.handler(message -> withClientMdc(clientId, () -> {
             String targetConnectionId = null;
             if (message.body() instanceof io.vertx.core.json.JsonObject) {
                 targetConnectionId = ((io.vertx.core.json.JsonObject) message.body()).getString("connectionId");
@@ -483,69 +504,70 @@ public class MqttBrokerVerticle extends AbstractVerticle {
                 // Already superseded locally; release only our own epoch key if still present
                 sessionManager.releaseConnection(clientId, session.getConnectionId());
             }
-        });
+        }));
 
         // PUBLISH handler
-        endpoint.publishHandler(message -> handlePublish(endpoint, session, message));
+        endpoint.publishHandler(message -> withClientMdc(clientId, () -> handlePublish(endpoint, session, message)));
 
         // SUBSCRIBE handler
-        endpoint.subscribeHandler(message -> handleSubscribe(endpoint, session, message));
+        endpoint.subscribeHandler(message -> withClientMdc(clientId, () -> handleSubscribe(endpoint, session, message)));
 
         // UNSUBSCRIBE handler
-        endpoint.unsubscribeHandler(message -> handleUnsubscribe(endpoint, session, message));
+        endpoint.unsubscribeHandler(message -> withClientMdc(clientId, () -> handleUnsubscribe(endpoint, session, message)));
 
         // PINGREQ handler
-        endpoint.pingHandler(v -> {
-            log.trace("PING from: {}", endpoint.clientIdentifier());
+        endpoint.pingHandler(v -> withClientMdc(clientId, () -> {
+            log.trace("PING from: {}", clientId);
             session.touch();
             sessionManager.refreshConnectionTtl(session)
                     .onFailure(err -> log.debug("Failed to refresh connection TTL on PING for {}: {}",
                             clientId, err.getMessage()));
             // Vert.x automatically responds with PINGRESP
-        });
+        }));
 
         // QoS 2: PUBREL handler (client sends after receiving PUBREC)
-        endpoint.publishReleaseHandler(messageId -> handlePubrel(endpoint, session, messageId));
+        endpoint.publishReleaseHandler(messageId -> withClientMdc(clientId, () -> handlePubrel(endpoint, session, messageId)));
 
         // QoS 2: PUBCOMP handler (client sends after receiving PUBREL)
-        endpoint.publishCompletionHandler(messageId -> handlePubcomp(endpoint, session, messageId));
+        endpoint.publishCompletionHandler(messageId -> withClientMdc(clientId, () -> handlePubcomp(endpoint, session, messageId)));
 
         // QoS 1: PUBACK handler (confirmation from client for QoS 1 messages we sent)
-        endpoint.publishAcknowledgeHandler(messageId -> handlePuback(endpoint, session, messageId));
+        endpoint.publishAcknowledgeHandler(messageId -> withClientMdc(clientId, () -> handlePuback(endpoint, session, messageId)));
 
         // QoS 2: PUBREC handler (client received our QoS 2 message)
-        endpoint.publishReceivedHandler(messageId -> handlePubrec(endpoint, session, messageId));
+        endpoint.publishReceivedHandler(messageId -> withClientMdc(clientId, () -> handlePubrec(endpoint, session, messageId)));
 
         // DISCONNECT handler (graceful disconnect)
-        endpoint.disconnectHandler(v -> {
+        endpoint.disconnectHandler(v -> withClientMdc(clientId, () -> {
             releaseSlot.run();
             if (disconnected.compareAndSet(false, true)) {
                 disconnectConsumer.unregister();
                 handleDisconnect(endpoint, session, false);
             }
-        });
+        }));
 
         // Connection close handler (abnormal disconnect)
-        endpoint.closeHandler(v -> {
+        endpoint.closeHandler(v -> withClientMdc(clientId, () -> {
             releaseSlot.run();
             if (disconnected.compareAndSet(false, true)) {
                 disconnectConsumer.unregister();
                 handleDisconnect(endpoint, session, true);
             }
-        });
+        }));
 
         // Exception handler
-        endpoint.exceptionHandler(err -> {
-            log.error("Exception for client {}: {}", endpoint.clientIdentifier(), err.getMessage());
+        endpoint.exceptionHandler(err -> withClientMdc(clientId, () -> {
+            log.error("Exception for client {}: {}", clientId, err.getMessage());
             releaseSlot.run();
             if (disconnected.compareAndSet(false, true)) {
                 disconnectConsumer.unregister();
                 handleDisconnect(endpoint, session, true);
             }
-        });
+        }));
     }
 
     private void handlePublish(MqttEndpoint endpoint, ClientSession session, MqttPublishMessage message) {
+        String clientId = session.getClientId();
         // Update metrics with QoS level
         org.dynabot.metrics.MetricsVerticle.incrementMessagesReceived(message.qosLevel().value());
         totalMessagesReceived.incrementAndGet();
@@ -556,40 +578,38 @@ public class MqttBrokerVerticle extends AbstractVerticle {
                         session.getClientId(), err.getMessage()));
 
         log.debug("PUBLISH from {}: topic={}, qos={}, payload size={}",
-                endpoint.clientIdentifier(), message.topicName(),
+                clientId, message.topicName(),
                 message.qosLevel(), message.payload().length());
 
         publishHandler.handle(endpoint, session, message)
-                .onSuccess(v -> {
-                    org.dynabot.metrics.MetricsVerticle.incrementMessagesSent();
-                    totalMessagesSent.incrementAndGet();
-                })
-                .onFailure(err -> {
+                .onFailure(err -> withClientMdc(clientId, () -> {
                     log.error("Failed to process PUBLISH from {}: {}",
-                            endpoint.clientIdentifier(), err.getMessage());
-                });
+                            clientId, err.getMessage());
+                }));
     }
 
     private void handleSubscribe(MqttEndpoint endpoint, ClientSession session, MqttSubscribeMessage message) {
+        String clientId = session.getClientId();
         log.debug("SUBSCRIBE from {}: topics={}",
-                endpoint.clientIdentifier(), message.topicSubscriptions());
+                clientId, message.topicSubscriptions());
 
         subscribeHandler.handle(endpoint, session, message)
-                .onFailure(err -> {
+                .onFailure(err -> withClientMdc(clientId, () -> {
                     log.error("Failed to process SUBSCRIBE from {}: {}",
-                            endpoint.clientIdentifier(), err.getMessage());
-                });
+                            clientId, err.getMessage());
+                }));
     }
 
     private void handleUnsubscribe(MqttEndpoint endpoint, ClientSession session, MqttUnsubscribeMessage message) {
+        String clientId = session.getClientId();
         log.debug("UNSUBSCRIBE from {}: topics={}",
-                endpoint.clientIdentifier(), message.topics());
+                clientId, message.topics());
 
         subscribeHandler.handleUnsubscribe(endpoint, session, message)
-                .onFailure(err -> {
+                .onFailure(err -> withClientMdc(clientId, () -> {
                     log.error("Failed to process UNSUBSCRIBE from {}: {}",
-                            endpoint.clientIdentifier(), err.getMessage());
-                });
+                            clientId, err.getMessage());
+                }));
     }
 
     private void handleDisconnect(MqttEndpoint endpoint, ClientSession session, boolean abnormal) {
@@ -611,12 +631,11 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         }
 
         disconnectHandler.handle(endpoint, session, abnormal)
-                .onFailure(err -> {
+                .onFailure(err -> withClientMdc(clientId, () -> {
                     log.error("Error handling disconnect for {}: {}",
                             clientId, err.getMessage());
-                });
+                }));
     }
-
     // Metrics accessors
     public long getActiveConnections() {
         return activeConnections.get();

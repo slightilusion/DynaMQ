@@ -10,6 +10,8 @@ import io.vertx.ext.web.handler.BodyHandler;
 import io.vertx.ext.web.handler.CorsHandler;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
+import org.dynabot.health.HealthProbeService;
+import org.slf4j.MDC;
 
 import java.util.HashSet;
 import java.util.Set;
@@ -24,15 +26,27 @@ public class AdminApiVerticle extends AbstractVerticle {
     private HttpServer httpServer;
     private AppConfig appConfig;
     private AdminController adminController;
+    private HealthProbeService healthProbeService;
+
+    public AdminApiVerticle() {
+    }
+
+    public AdminApiVerticle(HealthProbeService healthProbeService) {
+        this.healthProbeService = healthProbeService;
+    }
 
     @Override
     public void start(Promise<Void> startPromise) {
         appConfig = new AppConfig(config());
+        MDC.put("nodeId", appConfig.getNodeName());
 
+        if (healthProbeService == null) {
+            healthProbeService = HealthProbeService.getShared(vertx, appConfig);
+        }
         int port = config().getInteger("admin.port", appConfig.getAdminPort());
 
         // Create admin controller
-        adminController = new AdminController(vertx, appConfig);
+        adminController = new AdminController(vertx, appConfig, healthProbeService);
 
         // Create router
         Router router = createRouter();
@@ -104,8 +118,8 @@ public class AdminApiVerticle extends AbstractVerticle {
         // Body handler for JSON parsing with configured size limit
         router.route().handler(BodyHandler.create().setBodyLimit(appConfig.getAdminMaxBodySize()));
 
-        // Health check (no auth required)
-        router.get("/health").handler(ctx -> ctx.response().end("{\"status\":\"UP\"}"));
+        // Health check (no auth required, dependency-aware)
+        router.get("/health").handler(adminController::getHealthStatus);
 
         // Admin API authentication handler
         AdminAuthHandler authHandler = new AdminAuthHandler(appConfig);

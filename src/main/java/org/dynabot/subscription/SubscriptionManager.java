@@ -63,12 +63,15 @@ public class SubscriptionManager {
 
     /**
      * Remove a subscription for a client
+     *
+     * @return true if a subscription existed and was removed
      */
-    public void removeSubscription(String clientId, String topicFilter) {
+    public boolean removeSubscription(String clientId, String topicFilter) {
         subscriptionTree.removeSubscription(clientId, topicFilter);
+        boolean removed = false;
         Map<String, Integer> topics = clientSubscriptions.get(clientId);
         if (topics != null) {
-            topics.remove(topicFilter);
+            removed = topics.remove(topicFilter) != null;
         }
         Map<String, Integer> persisted = persistedLocalSubscriptions.get(clientId);
         if (persisted != null) {
@@ -80,21 +83,26 @@ public class SubscriptionManager {
         log.debug("Removed subscription: client={}, topic={}", clientId, topicFilter);
 
         saveToRedis(clientId);
+        return removed;
     }
 
     /**
      * Remove all subscriptions for a client (both local routing and Redis persistence).
+     *
+     * @return number of subscriptions removed
      */
-    public void removeAllSubscriptions(String clientId) {
-        removeAllSubscriptions(clientId, true);
+    public int removeAllSubscriptions(String clientId) {
+        return removeAllSubscriptions(clientId, true);
     }
 
     /**
      * Remove only local in-memory routing entries for a client while preserving
      * persisted subscriptions in Redis (or local persistent map when Redis is disabled).
+     *
+     * @return number of local subscriptions removed
      */
-    public void removeLocalSubscriptions(String clientId) {
-        removeAllSubscriptions(clientId, false);
+    public int removeLocalSubscriptions(String clientId) {
+        return removeAllSubscriptions(clientId, false);
     }
 
     /**
@@ -102,10 +110,13 @@ public class SubscriptionManager {
      *
      * @param clientId        Client identifier
      * @param removeFromRedis If true, also delete persisted subscriptions from Redis
+     * @return number of subscriptions removed
      */
-    public void removeAllSubscriptions(String clientId, boolean removeFromRedis) {
+    public int removeAllSubscriptions(String clientId, boolean removeFromRedis) {
         Map<String, Integer> topics = clientSubscriptions.remove(clientId);
+        int removedCount = 0;
         if (topics != null) {
+            removedCount = topics.size();
             for (String topicFilter : topics.keySet()) {
                 subscriptionTree.removeSubscription(clientId, topicFilter);
             }
@@ -113,7 +124,7 @@ public class SubscriptionManager {
                 persistedLocalSubscriptions.put(clientId, new ConcurrentHashMap<>(topics));
             }
             log.debug("Removed {} subscriptions for client: {} ({} topics)",
-                    removeFromRedis ? "all" : "local", clientId, topics.size());
+                    removeFromRedis ? "all" : "local", clientId, removedCount);
         }
 
         if (removeFromRedis) {
@@ -124,6 +135,7 @@ public class SubscriptionManager {
                         .onFailure(err -> log.error("Failed to delete subscriptions from Redis: {}", err.getMessage()));
             }
         }
+        return removedCount;
     }
 
     /**

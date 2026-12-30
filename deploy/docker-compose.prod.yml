@@ -10,6 +10,8 @@ services:
     environment:
       - HOSTNAME=dynamq-1
       - JAVA_OPTS=-Xms256m -Xmx512m -Dvertx.hazelcast.config=/app/cluster.xml
+    expose:
+      - "9090"
     networks:
       - dynamq-network
 
@@ -20,6 +22,8 @@ services:
     environment:
       - HOSTNAME=dynamq-2
       - JAVA_OPTS=-Xms256m -Xmx512m -Dvertx.hazelcast.config=/app/cluster.xml
+    expose:
+      - "9090"
     networks:
       - dynamq-network
     depends_on:
@@ -32,6 +36,8 @@ services:
     environment:
       - HOSTNAME=dynamq-3
       - JAVA_OPTS=-Xms256m -Xmx512m -Dvertx.hazelcast.config=/app/cluster.xml
+    expose:
+      - "9090"
     networks:
       - dynamq-network
     depends_on:

@@ -1,7 +1,14 @@
 package org.dynabot;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.binder.jvm.ClassLoaderMetrics;
+import io.micrometer.core.instrument.binder.jvm.JvmGcMetrics;
+import io.micrometer.core.instrument.binder.jvm.JvmMemoryMetrics;
+import io.micrometer.core.instrument.binder.jvm.JvmThreadMetrics;
+import io.micrometer.core.instrument.binder.system.ProcessorMetrics;
 import io.micrometer.prometheus.PrometheusConfig;
 import io.micrometer.prometheus.PrometheusMeterRegistry;
+import org.slf4j.MDC;
 import io.vertx.config.ConfigRetriever;
 import io.vertx.config.ConfigRetrieverOptions;
 import io.vertx.config.ConfigStoreOptions;
@@ -49,6 +56,7 @@ public class DynaMQApplication {
                         System.exit(1);
                         return;
                     }
+                    MDC.put("nodeId", appConfig.getNodeName());
                     startApplication();
                     registerShutdownHook();
                 })
@@ -118,6 +126,7 @@ public class DynaMQApplication {
 
         if (appConfig.isMetricsEnabled()) {
             PrometheusMeterRegistry registry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
+            registerJvmMetrics(registry);
             vertxOptions.setMetricsOptions(new MicrometerMetricsOptions()
                     .setPrometheusOptions(new VertxPrometheusOptions().setEnabled(true))
                     .setMicrometerRegistry(registry)
@@ -254,6 +263,17 @@ public class DynaMQApplication {
             vertx.close();
         }
         System.exit(1);
+    }
+
+    /**
+     * Register Micrometer JVM and system metric binders on the given registry.
+     */
+    public static void registerJvmMetrics(MeterRegistry registry) {
+        new JvmMemoryMetrics().bindTo(registry);
+        new JvmGcMetrics().bindTo(registry);
+        new JvmThreadMetrics().bindTo(registry);
+        new ClassLoaderMetrics().bindTo(registry);
+        new ProcessorMetrics().bindTo(registry);
     }
 
     /**

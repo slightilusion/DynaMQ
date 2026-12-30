@@ -206,10 +206,12 @@ public class ClientSession {
 
     /**
      * Remove a subscription
+     *
+     * @return true if the subscription existed and was removed
      */
-    public void removeSubscription(String topicFilter) {
+    public boolean removeSubscription(String topicFilter) {
         ensureInitialized();
-        subscriptions.remove(topicFilter);
+        return subscriptions.remove(topicFilter) != null;
     }
 
     /**

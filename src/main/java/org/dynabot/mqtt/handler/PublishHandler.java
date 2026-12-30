@@ -11,6 +11,7 @@ import org.dynabot.acl.AclProvider;
 import org.dynabot.cluster.ClusterMessageRouter;
 import org.dynabot.config.AppConfig;
 import org.dynabot.kafka.KafkaPublisher;
+import org.dynabot.metrics.MetricsVerticle;
 import org.dynabot.mqtt.delivery.OutboundMessageDelivery;
 import org.dynabot.retain.RetainMessageStore;
 import org.dynabot.session.ClientSession;
@@ -110,6 +111,7 @@ public class PublishHandler {
      * Handle a PUBLISH message
      */
     public Future<Void> handle(MqttEndpoint endpoint, ClientSession session, MqttPublishMessage message) {
+        long startNanos = System.nanoTime();
         String topic = message.topicName();
         if (!isValidPublishTopic(topic)) {
             log.warn("Invalid PUBLISH topic: client={}, topic={}", session.getClientId(), topic);
@@ -160,7 +162,8 @@ public class PublishHandler {
                     handleQoSAck(endpoint, qos, messageId);
 
                     return publishInternal(session.getClientId(), topic, payload, qos, retain);
-                });
+                })
+                .onComplete(ar -> MetricsVerticle.recordPublishLatency(System.nanoTime() - startNanos));
     }
 
     /**
@@ -305,6 +308,9 @@ public class PublishHandler {
                                     }
                                     // MQTT 3.1.1 Section 3.3.1.3: live forwarded messages must always have retain=false
                                     outboundDelivery.deliver(session, topic, payload, qos, false);
+                                    if (session.getEndpoint() != null && session.getEndpoint().isConnected()) {
+                                        MetricsVerticle.incrementMessagesSent();
+                                    }
                                     log.trace("Delivered to local {}: topic={}, qos={}", clientId, topic, qos);
                                 })
                                 .onFailure(err -> log.warn("ACL check failed during delivery to {}: {}",

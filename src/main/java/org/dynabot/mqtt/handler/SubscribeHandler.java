@@ -171,11 +171,19 @@ public class SubscribeHandler {
      */
     public Future<Void> handleUnsubscribe(MqttEndpoint endpoint, ClientSession session,
             MqttUnsubscribeMessage message) {
+        int removedCount = 0;
         for (String topicFilter : message.topics()) {
-            subscriptionManager.removeSubscription(session.getClientId(), topicFilter);
-            session.removeSubscription(topicFilter);
+            boolean removedFromManager = subscriptionManager.removeSubscription(session.getClientId(), topicFilter);
+            boolean removedFromSession = session.removeSubscription(topicFilter);
+            if (removedFromManager || removedFromSession) {
+                removedCount++;
+            }
 
             log.debug("Subscription removed: client={}, topic={}", session.getClientId(), topicFilter);
+        }
+
+        if (removedCount > 0) {
+            MetricsVerticle.decrementSubscriptions(removedCount);
         }
 
         // Send UNSUBACK
