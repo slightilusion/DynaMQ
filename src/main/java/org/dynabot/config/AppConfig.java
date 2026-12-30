@@ -1,8 +1,13 @@
 package org.dynabot.config;
 
+import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 /**
  * Application configuration holder.
@@ -20,6 +25,7 @@ public class AppConfig {
     private final int websocketPort;
     private final int maxConnections;
     private final int verticleInstances;
+    private final boolean proxyProtocolEnabled;
 
     // MQTT configuration
     private final int maxMessageSize;
@@ -82,6 +88,7 @@ public class AppConfig {
     private final boolean rateLimitEnabled;
     private final int maxConnectionsPerIp;
     private final int connectRatePerSecond;
+    private final List<String> trustedProxies;
 
     public AppConfig(JsonObject config) {
         this.config = config;
@@ -96,6 +103,7 @@ public class AppConfig {
         this.maxConnections = server.getInteger("max-connections", 150000);
         this.verticleInstances = server.getInteger("verticle-instances",
                 Runtime.getRuntime().availableProcessors());
+        this.proxyProtocolEnabled = server.getBoolean("proxy-protocol-enabled", false);
 
         // MQTT
         JsonObject mqtt = dynamq.getJsonObject("mqtt", new JsonObject());
@@ -174,6 +182,7 @@ public class AppConfig {
         this.rateLimitEnabled = rateLimit.getBoolean("enabled", false);
         this.maxConnectionsPerIp = rateLimit.getInteger("max-connections-per-ip", 100);
         this.connectRatePerSecond = rateLimit.getInteger("connect-rate-per-second", 50);
+        this.trustedProxies = parseStringList(rateLimit.getValue("trusted-proxies"));
 
         log.info(
                 "Configuration loaded: port={}, ssl={}, websocket={}, auth={}, acl={}, cluster={}, redis={}, kafka={}, adminAuth={}",
@@ -204,5 +213,31 @@ public class AppConfig {
         String resolved = envValue != null ? envValue : defaultValue;
 
         return value.substring(0, start) + resolved + value.substring(end + 1);
+    }
+
+    private List<String> parseStringList(Object value) {
+        if (value instanceof JsonArray array) {
+            List<String> result = new ArrayList<>();
+            for (Object item : array) {
+                if (item != null) {
+                    String trimmed = item.toString().trim();
+                    if (!trimmed.isEmpty()) {
+                        result.add(trimmed);
+                    }
+                }
+            }
+            return Collections.unmodifiableList(result);
+        }
+        if (value instanceof String str) {
+            List<String> result = new ArrayList<>();
+            for (String part : str.split(",")) {
+                String trimmed = part.trim();
+                if (!trimmed.isEmpty()) {
+                    result.add(trimmed);
+                }
+            }
+            return Collections.unmodifiableList(result);
+        }
+        return Collections.emptyList();
     }
 }
