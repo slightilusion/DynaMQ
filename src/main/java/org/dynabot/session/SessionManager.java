@@ -74,6 +74,18 @@ public interface SessionManager {
     }
 
     /**
+     * Clear any persisted Last Will and Testament (LWT) entry for the given client
+     * only if it still belongs to the given connectionId epoch token.
+     *
+     * @param clientId     Client identifier
+     * @param connectionId Connection epoch token
+     * @return Future completing when clear attempt is done
+     */
+    default Future<Void> clearWillMessage(String clientId, String connectionId) {
+        return Future.succeededFuture();
+    }
+
+    /**
      * Asynchronously refresh the active connection TTL for a live session
      * (throttled to avoid saturating the backing store).
      *

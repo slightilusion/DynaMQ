@@ -7,6 +7,7 @@ import io.vertx.core.json.JsonObject;
 import io.vertx.kafka.client.consumer.KafkaConsumer;
 import io.vertx.kafka.client.consumer.KafkaConsumerRecord;
 import lombok.extern.slf4j.Slf4j;
+import org.dynabot.cluster.ClusterMessageRouter;
 import org.dynabot.config.AppConfig;
 import org.dynabot.metrics.MetricsVerticle;
 import org.dynabot.mqtt.delivery.OutboundMessageDelivery;
@@ -18,11 +19,14 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Kafka consumer for receiving commands from Kafka and delivering to MQTT
  * clients.
- * Listens to command topics and routes messages to connected devices.
+ * Listens to command topics and routes messages to connected devices locally
+ * or across the cluster.
  */
 @Slf4j
 public class KafkaCommandConsumer {
@@ -32,11 +36,25 @@ public class KafkaCommandConsumer {
     private final Vertx vertx;
     private final AppConfig config;
     private final SessionManager sessionManager;
+    private final ClusterMessageRouter clusterRouter;
     private final OutboundMessageDelivery outboundDelivery;
     private final KafkaConsumer<String, String> consumer;
 
+    private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final AtomicLong commandsReceived = new AtomicLong(0);
+    private final AtomicLong commandsDelivered = new AtomicLong(0);
+    private final AtomicLong commandsFailed = new AtomicLong(0);
+
     public KafkaCommandConsumer(Vertx vertx, AppConfig config, SessionManager sessionManager) {
-        this(vertx, config, sessionManager, new OutboundMessageDelivery(sessionManager, config),
+        this(vertx, config, sessionManager, null, new OutboundMessageDelivery(sessionManager, config),
+                createConsumer(vertx, config));
+    }
+
+    public static KafkaCommandConsumer create(Vertx vertx, AppConfig config, SessionManager sessionManager,
+            ClusterMessageRouter clusterRouter) {
+        return new KafkaCommandConsumer(vertx, config, sessionManager, clusterRouter,
+                new OutboundMessageDelivery(sessionManager, config),
                 createConsumer(vertx, config));
     }
 
@@ -45,14 +63,21 @@ public class KafkaCommandConsumer {
      */
     KafkaCommandConsumer(Vertx vertx, AppConfig config, SessionManager sessionManager,
             KafkaConsumer<String, String> consumer) {
-        this(vertx, config, sessionManager, new OutboundMessageDelivery(sessionManager, config), consumer);
+        this(vertx, config, sessionManager, null, new OutboundMessageDelivery(sessionManager, config), consumer);
     }
 
     KafkaCommandConsumer(Vertx vertx, AppConfig config, SessionManager sessionManager,
             OutboundMessageDelivery outboundDelivery, KafkaConsumer<String, String> consumer) {
+        this(vertx, config, sessionManager, null, outboundDelivery, consumer);
+    }
+
+    KafkaCommandConsumer(Vertx vertx, AppConfig config, SessionManager sessionManager,
+            ClusterMessageRouter clusterRouter,
+            OutboundMessageDelivery outboundDelivery, KafkaConsumer<String, String> consumer) {
         this.vertx = vertx;
         this.config = config;
         this.sessionManager = sessionManager;
+        this.clusterRouter = clusterRouter;
         this.outboundDelivery = outboundDelivery != null
                 ? outboundDelivery
                 : new OutboundMessageDelivery(sessionManager, config);
@@ -75,9 +100,19 @@ public class KafkaCommandConsumer {
     }
 
     /**
-     * Start consuming commands from Kafka
+     * Start consuming commands from Kafka (idempotent).
      */
     public Future<Void> start() {
+        if (closed.get()) {
+            return Future.failedFuture("KafkaCommandConsumer is already closed");
+        }
+        if (consumer == null) {
+            return Future.failedFuture("KafkaConsumer is not initialized");
+        }
+        if (!running.compareAndSet(false, true)) {
+            return Future.succeededFuture();
+        }
+
         // Set up message handler
         consumer.handler(this::handleMessage);
 
@@ -95,21 +130,54 @@ public class KafkaCommandConsumer {
 
         return consumer.subscribe(topics)
                 .onSuccess(v -> log.info("Subscribed to Kafka command topics: {}", topics))
-                .onFailure(err -> log.error("Failed to subscribe to Kafka topics: {}", err.getMessage()));
+                .onFailure(err -> {
+                    running.set(false);
+                    log.error("Failed to subscribe to Kafka topics: {}", err.getMessage());
+                });
     }
 
     /**
-     * Stop the consumer
+     * Stop the consumer cleanly (idempotent and null-safe).
      */
     public Future<Void> stop() {
+        if (!closed.compareAndSet(false, true)) {
+            return Future.succeededFuture();
+        }
+        running.set(false);
+        if (consumer == null) {
+            return Future.succeededFuture();
+        }
         return consumer.close()
-                .onSuccess(v -> log.info("Kafka command consumer stopped"));
+                .onSuccess(v -> log.info("Kafka command consumer stopped"))
+                .onFailure(err -> log.warn("Error closing Kafka command consumer: {}", err.getMessage()));
+    }
+
+    public boolean isRunning() {
+        return running.get() && !closed.get();
+    }
+
+    public long getCommandsReceived() {
+        return commandsReceived.get();
+    }
+
+    public long getCommandsDelivered() {
+        return commandsDelivered.get();
+    }
+
+    public long getCommandsFailed() {
+        return commandsFailed.get();
     }
 
     /**
      * Handle incoming Kafka message
      */
     void handleMessage(KafkaConsumerRecord<String, String> record) {
+        if (record == null) {
+            return;
+        }
+        commandsReceived.incrementAndGet();
+        MetricsVerticle.incrementKafkaCommandsReceived();
+
         log.debug("Received Kafka message: topic={}, partition={}, offset={}, key={}",
                 record.topic(), record.partition(), record.offset(), record.key());
 
@@ -120,7 +188,9 @@ public class KafkaCommandConsumer {
             String payloadBase64 = message.getString("payload");
             Integer qos = message.getInteger("qos", 1);
 
-            if (clientId == null || mqttTopic == null) {
+            if (clientId == null || clientId.isEmpty() || mqttTopic == null || mqttTopic.isEmpty()) {
+                commandsFailed.incrementAndGet();
+                MetricsVerticle.incrementKafkaCommandsFailed();
                 log.warn("Invalid command message, missing clientId or topic: {}", record.value());
                 return;
             }
@@ -144,6 +214,8 @@ public class KafkaCommandConsumer {
             deliverToClient(clientId, mqttTopic, payload, qos);
 
         } catch (Exception e) {
+            commandsFailed.incrementAndGet();
+            MetricsVerticle.incrementKafkaCommandsFailed();
             log.error("Failed to process Kafka message: {}", e.getMessage(), e);
         }
     }
@@ -161,32 +233,51 @@ public class KafkaCommandConsumer {
                             session.runOnContext(() -> {
                                 if (outboundDelivery.deliver(session, topic, payload, qos, false,
                                         MetricsVerticle::incrementMessagesSent)) {
+                                    commandsDelivered.incrementAndGet();
                                     log.info("Delivered command to {}: topic={}, qos={}, size={}",
                                             clientId, topic, qos, payload.length());
                                 }
                             });
                         } else {
-                            log.debug("Client {} endpoint not on consumer instance, routing via Event Bus", clientId);
+                            log.debug("Client {} endpoint not on consumer instance, routing via cluster/Event Bus", clientId);
                             routeViaEventBus(clientId, topic, payload, qos);
                         }
                     } else {
-                        log.debug("Session not found in consumer SessionManager for {}, routing via Event Bus", clientId);
+                        log.debug("Session not found in consumer SessionManager for {}, routing via cluster/Event Bus", clientId);
                         routeViaEventBus(clientId, topic, payload, qos);
                     }
                 })
                 .onFailure(err -> {
+                    commandsFailed.incrementAndGet();
+                    MetricsVerticle.incrementKafkaCommandsFailed();
                     log.error("Failed to get session for client {}: {}", clientId, err.getMessage());
                 });
     }
 
     /**
-     * Route message via Vert.x Event Bus for local or clustered delivery
+     * Route message via ClusterMessageRouter (for cross-node Redis/Event Bus delivery)
+     * or Vert.x Event Bus for local/clustered delivery.
      */
     private void routeViaEventBus(String clientId, String topic, Buffer payload, int qos) {
         sessionManager.getClientNode(clientId)
                 .onSuccess(optNode -> {
                     String targetNode = optNode.orElse(!config.isRedisEnabled() ? config.getNodeName() : null);
                     if (targetNode != null) {
+                        if (clusterRouter != null && !config.getNodeName().equals(targetNode)) {
+                            clusterRouter.routeToClient(clientId, topic, payload.getBytes(), qos, false)
+                                    .onSuccess(v -> {
+                                        commandsDelivered.incrementAndGet();
+                                        log.debug("Routed command via ClusterMessageRouter to node: {}", targetNode);
+                                    })
+                                    .onFailure(err -> {
+                                        commandsFailed.incrementAndGet();
+                                        MetricsVerticle.incrementKafkaCommandsFailed();
+                                        log.error("Failed to route command to node {} for client {}: {}",
+                                                targetNode, clientId, err.getMessage());
+                                    });
+                            return;
+                        }
+
                         JsonObject message = new JsonObject()
                                 .put("clientId", clientId)
                                 .put("topic", topic)
@@ -194,10 +285,16 @@ public class KafkaCommandConsumer {
                                 .put("qos", qos);
 
                         vertx.eventBus().publish("mqtt.deliver." + targetNode, message);
+                        commandsDelivered.incrementAndGet();
                         log.debug("Routed command via Event Bus to node: {}", targetNode);
                     } else {
                         log.warn("Client {} is not connected to any node", clientId);
                     }
+                })
+                .onFailure(err -> {
+                    commandsFailed.incrementAndGet();
+                    MetricsVerticle.incrementKafkaCommandsFailed();
+                    log.error("Failed to resolve target node for client {}: {}", clientId, err.getMessage());
                 });
     }
 }

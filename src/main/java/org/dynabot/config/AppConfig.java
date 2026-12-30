@@ -72,6 +72,7 @@ public class AppConfig {
     private final int kafkaProducerRetries;
     private final int kafkaProducerBatchSize;
     private final int kafkaProducerLingerMs;
+    private final boolean kafkaConsumerEnabled;
     private final String kafkaConsumerGroupId;
     private final String kafkaConsumerAutoOffsetReset;
     private final boolean kafkaConsumerEnableAutoCommit;
@@ -203,6 +204,7 @@ public class AppConfig {
         this.kafkaProducerLingerMs = producer.getInteger("linger-ms", 5);
 
         JsonObject consumer = kafka.getJsonObject("consumer", new JsonObject());
+        this.kafkaConsumerEnabled = consumer.getBoolean("enabled", true);
         this.kafkaConsumerGroupId = consumer.getString("group-id", "dynamq-broker");
         this.kafkaConsumerAutoOffsetReset = consumer.getString("auto-offset-reset", "latest");
         this.kafkaConsumerEnableAutoCommit = consumer.getBoolean("enable-auto-commit", true);

@@ -244,7 +244,7 @@ public class ConnectHandler {
                         session.setUsername(endpoint.auth().getUsername());
                     }
 
-                    // Handle Will message
+                    // Handle Will message (explicitly clear if absent so restored sessions don't retain stale LWT)
                     if (endpoint.will() != null && endpoint.will().isWillFlag()) {
                         session.setWillMessage(ClientSession.WillMessage.builder()
                                 .topic(endpoint.will().getWillTopic())
@@ -252,6 +252,8 @@ public class ConnectHandler {
                                 .qos(endpoint.will().getWillQos())
                                 .retain(endpoint.will().isWillRetain())
                                 .build());
+                    } else {
+                        session.setWillMessage(null);
                     }
 
                     // Store in local sessions

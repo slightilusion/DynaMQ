@@ -102,6 +102,7 @@ dynamq:
       batch-size: 32768
       linger-ms: 10
     consumer:
+      enabled: true
       group-id: dynamq-broker
       auto-offset-reset: latest
       enable-auto-commit: true

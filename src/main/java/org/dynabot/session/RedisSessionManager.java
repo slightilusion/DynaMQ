@@ -32,8 +32,9 @@ import java.util.regex.Pattern;
 @Slf4j
 public class RedisSessionManager implements SessionManager {
 
-    static final String SESSION_KEY_PREFIX = "dynamq:session:";
-    static final String CONNECTION_KEY_PREFIX = "dynamq:connection:";
+    public static final String SESSION_KEY_PREFIX = "dynamq:session:";
+    public static final String CONNECTION_KEY_PREFIX = "dynamq:connection:";
+    public static final String LWT_KEY_PREFIX = "dynamq:lwt:";
     private static final String SUBSCRIPTION_KEY_PREFIX = "dynamq:subscriptions:";
     private static final String OFFLINE_KEY_PREFIX = "dynamq:offline:";
     private static final String INFLIGHT_QOS1_KEY_PREFIX = "dynamq:inflight:qos1:";
@@ -58,6 +59,14 @@ public class RedisSessionManager implements SessionManager {
     static final String COMPARE_AND_EXPIRE_SCRIPT =
             "if redis.call('get', KEYS[1]) == ARGV[1] then " +
             "    return redis.call('expire', KEYS[1], tonumber(ARGV[2])) " +
+            "else " +
+            "    return 0 " +
+            "end";
+
+    static final String COMPARE_AND_DELETE_LWT_SCRIPT =
+            "local val = redis.call('get', KEYS[1]) " +
+            "if val and string.find(val, '\"connectionId\":\"' .. ARGV[1] .. '\"', 1, true) then " +
+            "    return redis.call('del', KEYS[1]) " +
             "else " +
             "    return 0 " +
             "end";
@@ -136,11 +145,11 @@ public class RedisSessionManager implements SessionManager {
         return "<redacted>";
     }
 
-    static String formatConnectionValue(String nodeId, String connectionId) {
+    public static String formatConnectionValue(String nodeId, String connectionId) {
         return nodeId + ":" + connectionId;
     }
 
-    static String extractNodeId(String connectionValue) {
+    public static String extractNodeId(String connectionValue) {
         if (connectionValue == null) {
             return null;
         }
@@ -148,7 +157,7 @@ public class RedisSessionManager implements SessionManager {
         return idx > 0 ? connectionValue.substring(0, idx) : connectionValue;
     }
 
-    static String extractConnectionId(String connectionValue) {
+    public static String extractConnectionId(String connectionValue) {
         if (connectionValue == null) {
             return null;
         }
@@ -333,6 +342,7 @@ public class RedisSessionManager implements SessionManager {
         return List.of(
                 SESSION_KEY_PREFIX + clientId,
                 CONNECTION_KEY_PREFIX + clientId,
+                LWT_KEY_PREFIX + clientId,
                 SUBSCRIPTION_KEY_PREFIX + clientId,
                 OFFLINE_KEY_PREFIX + clientId,
                 INFLIGHT_QOS1_KEY_PREFIX + clientId,
@@ -411,7 +421,26 @@ public class RedisSessionManager implements SessionManager {
             // Maintain O(1) index sets for Admin API counts
             Future<Response> connSetFuture = api.sadd(List.of(ACTIVE_CONNECTIONS_KEY, clientId));
 
-            return Future.all(sessionFuture, connectionFuture, sessionSetFuture, connSetFuture).mapEmpty();
+            // Persist or clear Last Will and Testament (LWT) metadata for cluster failover delivery
+            String lwtKey = LWT_KEY_PREFIX + clientId;
+            Future<Response> lwtFuture;
+            ClientSession.WillMessage will = session.getWillMessage();
+            if (will != null && will.getTopic() != null && !will.getTopic().isEmpty()) {
+                JsonObject lwtJson = new JsonObject()
+                        .put("clientId", clientId)
+                        .put("nodeId", session.getNodeId())
+                        .put("connectionId", session.getConnectionId())
+                        .put("topic", will.getTopic())
+                        .put("payload", will.getPayload() != null ? will.getPayload() : new byte[0])
+                        .put("qos", will.getQos())
+                        .put("retain", will.isRetain());
+                int lwtTtl = Math.max(connectionTtl * 2, MIN_CLEAN_SESSION_TTL_SECONDS);
+                lwtFuture = api.setex(lwtKey, String.valueOf(lwtTtl), lwtJson.encode());
+            } else {
+                lwtFuture = api.del(List.of(lwtKey));
+            }
+
+            return Future.all(sessionFuture, connectionFuture, sessionSetFuture, connSetFuture, lwtFuture).mapEmpty();
         } catch (Exception e) {
             return Future.failedFuture(e);
         }
@@ -466,10 +495,11 @@ public class RedisSessionManager implements SessionManager {
         }
 
         // Persistent disconnect: persist session state WITHOUT re-writing connection key,
-        // and delete the active connection key only if it still matches this epoch.
+        // and delete the active connection key and LWT entry only if they still match this epoch.
         Future<Void> saveFuture = saveSession(session, false);
         Future<Void> releaseFuture = releaseConnection(clientId, session.getConnectionId());
-        return Future.all(saveFuture, releaseFuture).mapEmpty();
+        Future<Void> lwtFuture = clearWillMessage(clientId, session.getConnectionId());
+        return Future.all(saveFuture, releaseFuture, lwtFuture).mapEmpty();
     }
 
     @Override
@@ -479,15 +509,40 @@ public class RedisSessionManager implements SessionManager {
         }
         String connectionKey = CONNECTION_KEY_PREFIX + clientId;
         String expectedValue = formatConnectionValue(config.getNodeName(), connectionId);
-        return compareAndDeleteConnection(connectionKey, expectedValue);
+        return compareAndDeleteConnection(connectionKey, expectedValue, clientId);
+    }
+
+    @Override
+    public Future<Void> clearWillMessage(String clientId, String connectionId) {
+        if (clientId == null || connectionId == null || connectionId.isEmpty()) {
+            return Future.succeededFuture();
+        }
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.succeededFuture();
+        }
+        String lwtKey = LWT_KEY_PREFIX + clientId;
+        return api.eval(List.of(COMPARE_AND_DELETE_LWT_SCRIPT, "1", lwtKey, connectionId))
+                .onFailure(err -> log.warn("Failed compare-and-delete on LWT {}: {}", lwtKey, err.getMessage()))
+                .mapEmpty();
     }
 
     private Future<Void> compareAndDeleteConnection(String connectionKey, String expectedValue) {
+        return compareAndDeleteConnection(connectionKey, expectedValue, null);
+    }
+
+    private Future<Void> compareAndDeleteConnection(String connectionKey, String expectedValue, String clientIdForIndex) {
         RedisAPI api = redis();
         if (api == null) {
             return Future.failedFuture("Redis client not connected");
         }
         return api.eval(List.of(COMPARE_AND_DELETE_SCRIPT, "1", connectionKey, expectedValue))
+                .compose(res -> {
+                    if (clientIdForIndex != null && res != null && res.toInteger() > 0) {
+                        return api.srem(List.of(ACTIVE_CONNECTIONS_KEY, clientIdForIndex)).mapEmpty();
+                    }
+                    return Future.<Void>succeededFuture();
+                })
                 .onFailure(err -> log.warn("Failed compare-and-delete on {}: {}", connectionKey, err.getMessage()))
                 .mapEmpty();
     }
@@ -521,6 +576,14 @@ public class RedisSessionManager implements SessionManager {
                         connectionKey,
                         expectedValue,
                         String.valueOf(ttlSeconds)))
+                .compose(res -> {
+                    if (res != null && res.toInteger() > 0 && session.getWillMessage() != null) {
+                        int lwtTtl = Math.max(ttlSeconds * 2, MIN_CLEAN_SESSION_TTL_SECONDS);
+                        return api.expire(List.of(LWT_KEY_PREFIX + session.getClientId(), String.valueOf(lwtTtl)))
+                                .mapEmpty();
+                    }
+                    return Future.<Void>succeededFuture();
+                })
                 .onFailure(err -> log.debug("Failed to refresh connection TTL for {}: {}",
                         session.getClientId(), err.getMessage()))
                 .mapEmpty();
