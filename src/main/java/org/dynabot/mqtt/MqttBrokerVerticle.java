@@ -25,7 +25,9 @@ import org.dynabot.session.ClientSession;
 import org.dynabot.session.SessionManager;
 import org.dynabot.subscription.SubscriptionManager;
 
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -41,6 +43,9 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
     // Local session storage (per verticle instance)
     private final ConcurrentHashMap<String, ClientSession> localSessions = new ConcurrentHashMap<>();
+
+    // Active rate-limiter slot release callbacks (for cleanup on verticle stop)
+    private final Set<Runnable> activeReleaseCallbacks = ConcurrentHashMap.newKeySet();
 
     // Handlers
     private ConnectHandler connectHandler;
@@ -87,7 +92,8 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         MqttServerOptions options = new MqttServerOptions()
                 .setPort(appConfig.getServerPort())
                 .setMaxMessageSize(appConfig.getMaxMessageSize())
-                .setTimeoutOnConnect(10);
+                .setTimeoutOnConnect(10)
+                .setUseProxyProtocol(appConfig.isProxyProtocolEnabled());
 
         mqttServer = MqttServer.create(vertx, options);
         mqttServer.endpointHandler(this::handleEndpoint);
@@ -146,6 +152,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
                     .setPort(appConfig.getSslPort())
                     .setMaxMessageSize(appConfig.getMaxMessageSize())
                     .setTimeoutOnConnect(10)
+                    .setUseProxyProtocol(appConfig.isProxyProtocolEnabled())
                     .setSsl(true)
                     .setPemKeyCertOptions(new io.vertx.core.net.PemKeyCertOptions()
                             .setCertPath(appConfig.getSslCertPath())
@@ -192,13 +199,15 @@ public class MqttBrokerVerticle extends AbstractVerticle {
             clusterRouter.stop();
         }
 
-        // Close all client connections gracefully
+        // Close all client connections gracefully and release any remaining rate limiter slots
         localSessions.values().forEach(session -> {
             if (session.getEndpoint() != null && session.getEndpoint().isConnected()) {
                 session.getEndpoint().close();
             }
         });
         localSessions.clear();
+        activeReleaseCallbacks.forEach(Runnable::run);
+        activeReleaseCallbacks.clear();
 
         // Stop MQTT server
         if (mqttServer != null) {
@@ -253,8 +262,8 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         // Initialize ACL provider
         aclProvider = AclProvider.create(vertx, appConfig);
 
-        // Initialize rate limiter
-        rateLimiter = new ConnectionRateLimiter(appConfig);
+        // Initialize shared rate limiter across all verticle instances
+        rateLimiter = ConnectionRateLimiter.getSharedInstance(appConfig);
 
         // If using Redis session manager, subscribe to kick commands
         if (sessionManager instanceof org.dynabot.session.RedisSessionManager) {
@@ -299,16 +308,32 @@ public class MqttBrokerVerticle extends AbstractVerticle {
             return;
         }
 
+        // Create an idempotent release callback for this endpoint's rate limiter slot
+        AtomicBoolean slotReleased = new AtomicBoolean(false);
+        Runnable[] releaseRef = new Runnable[1];
+        Runnable releaseSlot = () -> {
+            if (slotReleased.compareAndSet(false, true)) {
+                activeReleaseCallbacks.remove(releaseRef[0]);
+                rateLimiter.connectionClosed(remoteAddr);
+            }
+        };
+        releaseRef[0] = releaseSlot;
+        activeReleaseCallbacks.add(releaseSlot);
+
+        // Release slot if socket closes before ConnectHandler finishes
+        endpoint.closeHandler(v -> releaseSlot.run());
+
         // Let ConnectHandler handle accept - do NOT accept here
         connectHandler.handle(endpoint, localSessions)
                 .onSuccess(session -> {
                     activeConnections.incrementAndGet();
                     org.dynabot.metrics.MetricsVerticle.incrementActiveConnections();
-                    setupEndpointHandlers(endpoint, session);
+                    setupEndpointHandlers(endpoint, session, releaseSlot);
                     log.info("Client connected: {} (active: {})",
                             endpoint.clientIdentifier(), activeConnections.get());
                 })
                 .onFailure(err -> {
+                    releaseSlot.run();
                     log.warn("Client connection rejected: {} - {}",
                             endpoint.clientIdentifier(), err.getMessage());
                     try {
@@ -320,7 +345,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
                 });
     }
 
-    private void setupEndpointHandlers(MqttEndpoint endpoint, ClientSession session) {
+    private void setupEndpointHandlers(MqttEndpoint endpoint, ClientSession session, Runnable releaseSlot) {
         String clientId = session.getClientId();
 
         // Register Event Bus listener for force disconnect from cluster
@@ -334,9 +359,10 @@ public class MqttBrokerVerticle extends AbstractVerticle {
                     } catch (Exception e) {
                         log.warn("Error closing endpoint for {}", clientId, e);
                     }
-                    localSessions.remove(clientId);
+                    localSessions.remove(clientId, session);
                     activeConnections.decrementAndGet();
                     org.dynabot.metrics.MetricsVerticle.decrementActiveConnections();
+                    releaseSlot.run();
                 });
 
         // PUBLISH handler
@@ -369,12 +395,14 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         // DISCONNECT handler
         endpoint.disconnectHandler(v -> {
             disconnectConsumer.unregister(); // Clean up Event Bus consumer
+            releaseSlot.run();
             handleDisconnect(endpoint, session, false);
         });
 
         // Connection close handler (abnormal disconnect)
         endpoint.closeHandler(v -> {
             disconnectConsumer.unregister(); // Clean up Event Bus consumer
+            releaseSlot.run();
             if (localSessions.containsKey(session.getClientId())) {
                 handleDisconnect(endpoint, session, true);
             }
@@ -383,6 +411,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         // Exception handler
         endpoint.exceptionHandler(err -> {
             log.error("Exception for client {}: {}", endpoint.clientIdentifier(), err.getMessage());
+            releaseSlot.run();
             handleDisconnect(endpoint, session, true);
         });
     }

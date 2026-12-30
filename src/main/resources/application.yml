@@ -5,6 +5,7 @@ dynamq:
     websocket-port: 8083
     max-connections: 150000
     verticle-instances: 8
+    proxy-protocol-enabled: false
     
   mqtt:
     max-message-size: 65536
@@ -41,6 +42,7 @@ dynamq:
       enabled: true
       max-connections-per-ip: 10000
       connect-rate-per-second: 1000
+      trusted-proxies: []
     
   redis:
     enabled: true

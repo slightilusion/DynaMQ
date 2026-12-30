@@ -54,6 +54,22 @@ public class ConnectHandler {
         log.debug("CONNECT: clientId={}, cleanSession={}, username={}",
                 clientId, cleanSession, username);
 
+        // Validate keep-alive against configured maximum
+        int keepAliveSeconds = endpoint.keepAliveTimeSeconds();
+        int keepAliveMax = config.getKeepAliveMax();
+        if (keepAliveSeconds < 0
+                || (keepAliveMax > 0 && (keepAliveSeconds == 0 || keepAliveSeconds > keepAliveMax))) {
+            log.warn("Invalid keep-alive {}s for client {} (max allowed: {}s)",
+                    keepAliveSeconds, clientId, keepAliveMax);
+            try {
+                endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE);
+            } catch (IllegalStateException e) {
+                log.debug("Endpoint already closed for {}", clientId);
+            }
+            return Future.failedFuture(
+                    "Invalid keep-alive: " + keepAliveSeconds + "s (max allowed: " + keepAliveMax + "s)");
+        }
+
         // Validate client ID
         if (clientId == null || clientId.isEmpty()) {
             clientId = generateClientId();
