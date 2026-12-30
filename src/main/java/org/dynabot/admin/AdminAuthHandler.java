@@ -6,15 +6,17 @@ import io.vertx.ext.web.RoutingContext;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+
 /**
  * Admin API Authentication Handler.
- * Validates API Key from X-API-Key header or api-key query parameter.
+ * Validates API Key from the X-API-Key header using constant-time comparison.
  */
 @Slf4j
 public class AdminAuthHandler implements Handler<RoutingContext> {
 
     private static final String API_KEY_HEADER = "X-API-Key";
-    private static final String API_KEY_PARAM = "api-key";
 
     private final boolean enabled;
     private final String apiKey;
@@ -37,13 +39,8 @@ public class AdminAuthHandler implements Handler<RoutingContext> {
             return;
         }
 
-        // Check API key from header
+        // Check API key from X-API-Key header only
         String providedKey = ctx.request().getHeader(API_KEY_HEADER);
-
-        // Fall back to query parameter
-        if (providedKey == null || providedKey.isEmpty()) {
-            providedKey = ctx.request().getParam(API_KEY_PARAM);
-        }
 
         if (providedKey == null || providedKey.isEmpty()) {
             log.warn("Admin API access denied - no API key provided from {}",
@@ -58,7 +55,7 @@ public class AdminAuthHandler implements Handler<RoutingContext> {
             return;
         }
 
-        if (!apiKey.equals(providedKey)) {
+        if (!isApiKeyMatch(apiKey, providedKey)) {
             log.warn("Admin API access denied - invalid API key from {}",
                     ctx.request().remoteAddress());
             ctx.response()
@@ -73,5 +70,14 @@ public class AdminAuthHandler implements Handler<RoutingContext> {
 
         // API key valid, continue to next handler
         ctx.next();
+    }
+
+    static boolean isApiKeyMatch(String expectedKey, String providedKey) {
+        if (expectedKey == null || expectedKey.isEmpty() || providedKey == null || providedKey.isEmpty()) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                expectedKey.getBytes(StandardCharsets.UTF_8),
+                providedKey.getBytes(StandardCharsets.UTF_8));
     }
 }

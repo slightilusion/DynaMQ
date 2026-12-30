@@ -1,14 +1,45 @@
 import axios from 'axios'
 
 const API_BASE = import.meta.env.VITE_API_BASE || ''
-const API_KEY = import.meta.env.VITE_API_KEY || 'dynamq-admin-secret-key'
+export const ADMIN_API_KEY_STORAGE_KEY = 'dynamq_admin_api_key'
+
+export function getAdminApiKey() {
+    try {
+        return sessionStorage.getItem(ADMIN_API_KEY_STORAGE_KEY) || ''
+    } catch {
+        return ''
+    }
+}
+
+export function setAdminApiKey(key) {
+    try {
+        const trimmed = (key || '').trim()
+        if (trimmed) {
+            sessionStorage.setItem(ADMIN_API_KEY_STORAGE_KEY, trimmed)
+        } else {
+            sessionStorage.removeItem(ADMIN_API_KEY_STORAGE_KEY)
+        }
+    } catch {
+        // Ignore storage errors in restricted environments
+    }
+}
+
+export function clearAdminApiKey() {
+    setAdminApiKey('')
+}
 
 const api = axios.create({
     baseURL: API_BASE,
-    timeout: 10000,
-    headers: {
-        'X-API-Key': API_KEY
+    timeout: 10000
+})
+
+api.interceptors.request.use(config => {
+    const apiKey = getAdminApiKey()
+    if (apiKey) {
+        config.headers = config.headers || {}
+        config.headers['X-API-Key'] = apiKey
     }
+    return config
 })
 
 export default {

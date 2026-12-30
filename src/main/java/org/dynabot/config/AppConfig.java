@@ -1,8 +1,14 @@
 package org.dynabot.config;
 
+import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.function.Function;
 
 /**
  * Application configuration holder.
@@ -75,18 +81,30 @@ public class AppConfig {
     private final String aclProvider;
     private final boolean aclDefaultAllow;
 
+    // Security configuration
+    private final boolean allowInsecureDefaults;
+
     // Admin API configuration
     private final int adminPort;
     private final boolean adminAuthEnabled;
     private final String adminApiKey;
+    private final List<String> adminCorsAllowedOrigins;
+    private final long adminMaxBodySize;
     private final boolean rateLimitEnabled;
     private final int maxConnectionsPerIp;
     private final int connectRatePerSecond;
 
-    public AppConfig(JsonObject config) {
-        this.config = config;
+    private final Function<String, String> envLookup;
 
-        JsonObject dynamq = config.getJsonObject("dynamq", new JsonObject());
+    public AppConfig(JsonObject config) {
+        this(config, System::getenv);
+    }
+
+    public AppConfig(JsonObject config, Function<String, String> envLookup) {
+        this.config = config != null ? config : new JsonObject();
+        this.envLookup = envLookup != null ? envLookup : System::getenv;
+
+        JsonObject dynamq = this.config.getJsonObject("dynamq", new JsonObject());
 
         // Server
         JsonObject server = dynamq.getJsonObject("server", new JsonObject());
@@ -113,14 +131,14 @@ public class AppConfig {
         // Redis
         JsonObject redis = dynamq.getJsonObject("redis", new JsonObject());
         this.redisEnabled = redis.getBoolean("enabled", true);
-        this.redisConnectionString = redis.getString("connection-string", "redis://localhost:6379");
+        this.redisConnectionString = resolveEnvVar(redis.getString("connection-string", "redis://localhost:6379"));
         this.redisMaxPoolSize = redis.getInteger("max-pool-size", 32);
         this.redisMaxWaitingHandlers = redis.getInteger("max-waiting-handlers", 64);
 
         // Kafka
         JsonObject kafka = dynamq.getJsonObject("kafka", new JsonObject());
         this.kafkaEnabled = kafka.getBoolean("enabled", true);
-        this.kafkaBootstrapServers = kafka.getString("bootstrap-servers", "localhost:9092");
+        this.kafkaBootstrapServers = resolveEnvVar(kafka.getString("bootstrap-servers", "localhost:9092"));
         this.kafkaTopicPrefix = kafka.getString("topic-prefix", "dynamq.");
 
         JsonObject producer = kafka.getJsonObject("producer", new JsonObject());
@@ -153,32 +171,111 @@ public class AppConfig {
         this.websocketEnabled = websocket.getBoolean("enabled", false);
         this.websocketPath = websocket.getString("path", "/mqtt");
 
-        // Auth
+        // Auth (fail-closed defaults)
         JsonObject auth = dynamq.getJsonObject("auth", new JsonObject());
-        this.authEnabled = auth.getBoolean("enabled", false);
+        this.authEnabled = auth.getBoolean("enabled", true);
         this.authProvider = auth.getString("provider", "simple");
 
-        // ACL
+        // ACL (fail-closed defaults)
         JsonObject acl = dynamq.getJsonObject("acl", new JsonObject());
-        this.aclEnabled = acl.getBoolean("enabled", false);
+        this.aclEnabled = acl.getBoolean("enabled", true);
         this.aclProvider = acl.getString("provider", "simple");
-        this.aclDefaultAllow = acl.getBoolean("default-allow", true);
+        this.aclDefaultAllow = acl.getBoolean("default-allow", false);
 
-        // Admin API
+        // Security opt-in
+        JsonObject security = dynamq.getJsonObject("security", new JsonObject());
+        this.allowInsecureDefaults = security.getBoolean("allow-insecure-defaults", false);
+
+        // Admin API (fail-closed defaults)
         JsonObject admin = dynamq.getJsonObject("admin", new JsonObject());
         this.adminPort = admin.getInteger("port", 8080);
+        this.adminMaxBodySize = admin.getLong("max-body-size", 1024L * 1024L);
+        this.adminCorsAllowedOrigins = parseCorsAllowedOrigins(admin);
         JsonObject adminAuth = admin.getJsonObject("auth", new JsonObject());
-        this.adminAuthEnabled = adminAuth.getBoolean("enabled", false);
-        this.adminApiKey = resolveEnvVar(adminAuth.getString("api-key", "dynamq-admin-secret-key"));
+        this.adminAuthEnabled = adminAuth.getBoolean("enabled", true);
+        this.adminApiKey = resolveEnvVar(adminAuth.getString("api-key", ""));
         JsonObject rateLimit = admin.getJsonObject("rate-limit", new JsonObject());
         this.rateLimitEnabled = rateLimit.getBoolean("enabled", false);
         this.maxConnectionsPerIp = rateLimit.getInteger("max-connections-per-ip", 100);
         this.connectRatePerSecond = rateLimit.getInteger("connect-rate-per-second", 50);
 
+        validateSecurityConfig();
+
         log.info(
                 "Configuration loaded: port={}, ssl={}, websocket={}, auth={}, acl={}, cluster={}, redis={}, kafka={}, adminAuth={}",
                 serverPort, sslEnabled, websocketEnabled, authEnabled, aclEnabled, clusterEnabled, redisEnabled,
                 kafkaEnabled, adminAuthEnabled);
+    }
+
+    private void validateSecurityConfig() {
+        if (adminAuthEnabled && (adminApiKey == null || adminApiKey.isBlank())) {
+            throw new IllegalStateException(
+                    "Admin API authentication is enabled (dynamq.admin.auth.enabled=true) but no API key is configured. "
+                            + "Set ADMIN_API_KEY or dynamq.admin.auth.api-key.");
+        }
+
+        if (!allowInsecureDefaults) {
+            if (!authEnabled) {
+                throw new IllegalStateException(
+                        "MQTT authentication is disabled (dynamq.auth.enabled=false). "
+                                + "Enable authentication or explicitly set dynamq.security.allow-insecure-defaults=true for local development.");
+            }
+            if (!aclEnabled) {
+                throw new IllegalStateException(
+                        "MQTT ACL is disabled (dynamq.acl.enabled=false). "
+                                + "Enable ACL or explicitly set dynamq.security.allow-insecure-defaults=true for local development.");
+            }
+            if (!adminAuthEnabled) {
+                throw new IllegalStateException(
+                        "Admin API authentication is disabled (dynamq.admin.auth.enabled=false). "
+                                + "Enable Admin API authentication or explicitly set dynamq.security.allow-insecure-defaults=true for local development.");
+            }
+        } else if (!authEnabled || !aclEnabled || !adminAuthEnabled) {
+            log.warn("Starting with insecure defaults enabled (dynamq.security.allow-insecure-defaults=true): auth={}, acl={}, adminAuth={}",
+                    authEnabled, aclEnabled, adminAuthEnabled);
+        }
+    }
+
+    private List<String> parseCorsAllowedOrigins(JsonObject admin) {
+        Object rawOrigins = null;
+        JsonObject cors = admin.getJsonObject("cors");
+        if (cors != null && cors.containsKey("allowed-origins")) {
+            rawOrigins = cors.getValue("allowed-origins");
+        } else if (admin.containsKey("cors-allowed-origins")) {
+            rawOrigins = admin.getValue("cors-allowed-origins");
+        }
+
+        if (rawOrigins == null) {
+            return Collections.emptyList();
+        }
+
+        List<String> origins = new ArrayList<>();
+        if (rawOrigins instanceof JsonArray) {
+            JsonArray arr = (JsonArray) rawOrigins;
+            for (int i = 0; i < arr.size(); i++) {
+                Object item = arr.getValue(i);
+                if (item != null) {
+                    addResolvedOrigins(origins, item.toString());
+                }
+            }
+        } else {
+            addResolvedOrigins(origins, rawOrigins.toString());
+        }
+
+        return Collections.unmodifiableList(origins);
+    }
+
+    private void addResolvedOrigins(List<String> origins, String rawValue) {
+        String resolved = resolveEnvVar(rawValue);
+        if (resolved == null || resolved.isBlank()) {
+            return;
+        }
+        for (String part : resolved.split(",")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                origins.add(trimmed);
+            }
+        }
     }
 
     /**
@@ -189,20 +286,34 @@ public class AppConfig {
             return value;
         }
 
-        int start = value.indexOf("${");
-        int end = value.indexOf("}", start);
-        if (end == -1) {
-            return value;
+        StringBuilder result = new StringBuilder();
+        int index = 0;
+        while (index < value.length()) {
+            int start = value.indexOf("${", index);
+            if (start == -1) {
+                result.append(value.substring(index));
+                break;
+            }
+            int end = value.indexOf("}", start);
+            if (end == -1) {
+                result.append(value.substring(index));
+                break;
+            }
+
+            result.append(value, index, start);
+
+            String placeholder = value.substring(start + 2, end);
+            String[] parts = placeholder.split(":", 2);
+            String envVar = parts[0];
+            String defaultValue = parts.length > 1 ? parts[1] : "";
+
+            String envValue = envLookup.apply(envVar);
+            String resolved = envValue != null ? envValue : defaultValue;
+            result.append(resolved);
+
+            index = end + 1;
         }
 
-        String placeholder = value.substring(start + 2, end);
-        String[] parts = placeholder.split(":", 2);
-        String envVar = parts[0];
-        String defaultValue = parts.length > 1 ? parts[1] : "";
-
-        String envValue = System.getenv(envVar);
-        String resolved = envValue != null ? envValue : defaultValue;
-
-        return value.substring(0, start) + resolved + value.substring(end + 1);
+        return result.toString();
     }
 }

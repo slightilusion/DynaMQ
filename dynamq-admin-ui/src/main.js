@@ -6,10 +6,18 @@ import * as ElementPlusIconsVue from '@element-plus/icons-vue'
 import axios from 'axios'
 import App from './App.vue'
 import router from './router'
+import { getAdminApiKey } from './api'
 
-// Configure axios with API key
-const API_KEY = import.meta.env.VITE_API_KEY || 'dynamq-admin-secret-key'
-axios.defaults.headers.common['X-API-Key'] = API_KEY
+// Attach runtime operator API key from sessionStorage if configured
+// (otherwise rely on a reverse proxy to inject X-API-Key server-side)
+axios.interceptors.request.use(config => {
+    const apiKey = getAdminApiKey()
+    if (apiKey) {
+        config.headers = config.headers || {}
+        config.headers['X-API-Key'] = apiKey
+    }
+    return config
+})
 
 // Add response interceptor for auth errors
 axios.interceptors.response.use(
