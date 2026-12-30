@@ -1,7 +1,9 @@
 version: '3.8'
 
-# 服务器 B: dynamq-3 + admin-ui + nginx
-# 部署到第二台服务器
+# Server B: dynamq-3 + admin-ui (Multi-host cluster deployment)
+# Set ADMIN_API_KEY, REDIS_URL, KAFKA_BOOTSTRAP_SERVERS, DYNAMQ_HAZELCAST_MEMBERS,
+# and VITE_API_BASE in deploy/.env before running:
+#   docker compose -f docker-compose-server-b.yml up -d --build
 
 services:
   # DynaMQ Broker Node 3
@@ -10,24 +12,44 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     container_name: dynamq-3
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       - NODE_NAME=dynamq-3
       - MQTT_PORT=1883
       - ADMIN_PORT=8080
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY must be set}
+      - ADMIN_VIEWER_API_KEY=${ADMIN_VIEWER_API_KEY:-}
+      - ADMIN_CORS_ALLOWED_ORIGINS=${ADMIN_CORS_ALLOWED_ORIGINS:-}
+      - REDIS_URL=${REDIS_URL:?REDIS_URL must be set}
+      - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS:-localhost:9092}
+      - DYNAMQ_HAZELCAST_CLUSTER_NAME=${DYNAMQ_HAZELCAST_CLUSTER_NAME:-dynamq-cluster}
+      - DYNAMQ_HAZELCAST_MEMBERS=${DYNAMQ_HAZELCAST_MEMBERS:?Set comma-separated cluster member IPs/hostnames}
+      - DYNAMQ_HAZELCAST_SPLIT_BRAIN_ENABLED=${DYNAMQ_HAZELCAST_SPLIT_BRAIN_ENABLED:-true}
+      - DYNAMQ_HAZELCAST_QUORUM_SIZE=${DYNAMQ_HAZELCAST_QUORUM_SIZE:-2}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms512m -Xmx1g -XX:+UseZGC -XX:MaxDirectMemorySize=256m -Dvertx.hazelcast.config=/app/cluster.xml}
     ports:
       - "1885:1883"
       - "8082:8080"
       - "9092:9090"
-    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
 
-  # Admin UI
+  # Admin UI (non-root)
   admin-ui:
     build:
       context: ../dynamq-admin-ui
       dockerfile: ../deploy/Dockerfile.admin-ui
     container_name: dynamq-admin-ui
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
-      - VITE_API_BASE=http://yelc.eu.org:8080
+      - VITE_API_BASE=${VITE_API_BASE:-http://localhost:8082}
     ports:
       - "3000:8080"
-    restart: unless-stopped

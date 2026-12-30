@@ -1,53 +1,99 @@
 version: '3.8'
 
-# Portainer GitHub 部署版本 - 使用 GitHub Container Registry 镜像
+# Production Docker Compose stack using pre-published GHCR images.
+# Required environment variables (see deploy/.env.example):
+#   ADMIN_API_KEY (required, no insecure default)
+#   REDIS_URL, KAFKA_BOOTSTRAP_SERVERS (override defaults for your infrastructure)
+#
+# For strict TLS-only production mode, mount ./application.prod.yml:/app/application.yml:ro
+# and your TLS certificates to /app/certs:ro on each broker service.
+
+x-dynamq-common: &dynamq-common
+  image: ghcr.io/slightilusion/dynamq:latest
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  expose:
+    - "1883"
+    - "8883"
+    - "8080"
+    - "9090"
+  networks:
+    - dynamq-network
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 30s
 
 services:
   # DynaMQ Broker Node 1
   dynamq-1:
-    image: ghcr.io/slightilusion/dynamq:latest
+    <<: *dynamq-common
     hostname: dynamq-1
     environment:
       - HOSTNAME=dynamq-1
-      - JAVA_OPTS=-Xms256m -Xmx512m -Dvertx.hazelcast.config=/app/cluster.xml
-    expose:
-      - "9090"
-    networks:
-      - dynamq-network
+      - NODE_NAME=dynamq-1
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY must be set in production}
+      - ADMIN_VIEWER_API_KEY=${ADMIN_VIEWER_API_KEY:-}
+      - ADMIN_CORS_ALLOWED_ORIGINS=${ADMIN_CORS_ALLOWED_ORIGINS:-}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379}
+      - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      - DYNAMQ_HAZELCAST_CLUSTER_NAME=${DYNAMQ_HAZELCAST_CLUSTER_NAME:-dynamq-cluster}
+      - DYNAMQ_HAZELCAST_MEMBERS=${DYNAMQ_HAZELCAST_MEMBERS:-dynamq-1,dynamq-2,dynamq-3}
+      - DYNAMQ_HAZELCAST_SPLIT_BRAIN_ENABLED=${DYNAMQ_HAZELCAST_SPLIT_BRAIN_ENABLED:-true}
+      - DYNAMQ_HAZELCAST_QUORUM_SIZE=${DYNAMQ_HAZELCAST_QUORUM_SIZE:-2}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms512m -Xmx1g -XX:+UseZGC -XX:MaxDirectMemorySize=256m -Dvertx.hazelcast.config=/app/cluster.xml}
 
   # DynaMQ Broker Node 2
   dynamq-2:
-    image: ghcr.io/slightilusion/dynamq:latest
+    <<: *dynamq-common
     hostname: dynamq-2
     environment:
       - HOSTNAME=dynamq-2
-      - JAVA_OPTS=-Xms256m -Xmx512m -Dvertx.hazelcast.config=/app/cluster.xml
-    expose:
-      - "9090"
-    networks:
-      - dynamq-network
+      - NODE_NAME=dynamq-2
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY must be set in production}
+      - ADMIN_VIEWER_API_KEY=${ADMIN_VIEWER_API_KEY:-}
+      - ADMIN_CORS_ALLOWED_ORIGINS=${ADMIN_CORS_ALLOWED_ORIGINS:-}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379}
+      - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      - DYNAMQ_HAZELCAST_CLUSTER_NAME=${DYNAMQ_HAZELCAST_CLUSTER_NAME:-dynamq-cluster}
+      - DYNAMQ_HAZELCAST_MEMBERS=${DYNAMQ_HAZELCAST_MEMBERS:-dynamq-1,dynamq-2,dynamq-3}
+      - DYNAMQ_HAZELCAST_SPLIT_BRAIN_ENABLED=${DYNAMQ_HAZELCAST_SPLIT_BRAIN_ENABLED:-true}
+      - DYNAMQ_HAZELCAST_QUORUM_SIZE=${DYNAMQ_HAZELCAST_QUORUM_SIZE:-2}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms512m -Xmx1g -XX:+UseZGC -XX:MaxDirectMemorySize=256m -Dvertx.hazelcast.config=/app/cluster.xml}
     depends_on:
       - dynamq-1
 
   # DynaMQ Broker Node 3
   dynamq-3:
-    image: ghcr.io/slightilusion/dynamq:latest
+    <<: *dynamq-common
     hostname: dynamq-3
     environment:
       - HOSTNAME=dynamq-3
-      - JAVA_OPTS=-Xms256m -Xmx512m -Dvertx.hazelcast.config=/app/cluster.xml
-    expose:
-      - "9090"
-    networks:
-      - dynamq-network
+      - NODE_NAME=dynamq-3
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY must be set in production}
+      - ADMIN_VIEWER_API_KEY=${ADMIN_VIEWER_API_KEY:-}
+      - ADMIN_CORS_ALLOWED_ORIGINS=${ADMIN_CORS_ALLOWED_ORIGINS:-}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379}
+      - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      - DYNAMQ_HAZELCAST_CLUSTER_NAME=${DYNAMQ_HAZELCAST_CLUSTER_NAME:-dynamq-cluster}
+      - DYNAMQ_HAZELCAST_MEMBERS=${DYNAMQ_HAZELCAST_MEMBERS:-dynamq-1,dynamq-2,dynamq-3}
+      - DYNAMQ_HAZELCAST_SPLIT_BRAIN_ENABLED=${DYNAMQ_HAZELCAST_SPLIT_BRAIN_ENABLED:-true}
+      - DYNAMQ_HAZELCAST_QUORUM_SIZE=${DYNAMQ_HAZELCAST_QUORUM_SIZE:-2}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms512m -Xmx1g -XX:+UseZGC -XX:MaxDirectMemorySize=256m -Dvertx.hazelcast.config=/app/cluster.xml}
     depends_on:
       - dynamq-1
 
-  # Admin UI
+  # Admin UI (non-root nginxinc/nginx-unprivileged)
   admin-ui:
     image: ghcr.io/slightilusion/dynamq-admin-ui:latest
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
-      - VITE_API_BASE=http://localhost:8000
+      - VITE_API_BASE=${VITE_API_BASE:-}
     ports:
       - "3000:8080"
     depends_on:
@@ -58,6 +104,9 @@ services:
   # Nginx Load Balancer
   nginx:
     image: nginx:alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "1880:1883"
       - "8000:8080"
