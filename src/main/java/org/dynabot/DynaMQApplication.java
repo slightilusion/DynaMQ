@@ -382,7 +382,7 @@ public class DynaMQApplication {
         log.info("Deploying AdminApiVerticle...");
         DeploymentOptions options = new DeploymentOptions()
                 .setConfig(appConfig.getConfig());
-        return vertx.deployVerticle(new AdminApiVerticle(), options);
+        return vertx.deployVerticle(new AdminApiVerticle(null, sharedRetainMessageStore), options);
     }
 
     private static void logStartupComplete() {

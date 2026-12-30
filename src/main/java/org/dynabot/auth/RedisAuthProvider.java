@@ -17,7 +17,7 @@ import java.util.List;
 @Slf4j
 public class RedisAuthProvider implements AuthProvider {
 
-    private static final String USER_KEY_PREFIX = "dynamq:user:";
+    public static final String USER_KEY_PREFIX = "dynamq:user:";
 
     private final Vertx vertx;
     private final ResilientRedisClient redisClient;
@@ -140,12 +140,22 @@ public class RedisAuthProvider implements AuthProvider {
      * Remove a user
      */
     public Future<Void> removeUser(String username) {
+        return deleteUser(username).mapEmpty();
+    }
+
+    /**
+     * Delete a user from Redis and return whether an entry was removed.
+     */
+    public Future<Boolean> deleteUser(String username) {
+        if (username == null || username.isBlank()) {
+            return Future.failedFuture(new IllegalArgumentException("Username must not be null/blank"));
+        }
         RedisAPI redis = getRedis();
         if (redis == null) {
             return Future.failedFuture("Redis client not connected");
         }
         String key = USER_KEY_PREFIX + username;
         return redis.del(List.of(key))
-                .mapEmpty();
+                .map(resp -> resp != null && resp.toLong() > 0);
     }
 }

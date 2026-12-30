@@ -13,14 +13,21 @@ import io.vertx.redis.client.Response;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.acl.AclRule;
 import org.dynabot.acl.RedisAclProvider;
+import org.dynabot.auth.RedisAuthProvider;
 import org.dynabot.config.AppConfig;
 import org.dynabot.health.HealthProbeService;
 import org.dynabot.metrics.MetricsVerticle;
+import org.dynabot.retain.LocalRetainMessageStore;
+import org.dynabot.retain.RedisRetainMessageStore;
+import org.dynabot.retain.RetainMessageStore;
+import org.dynabot.retain.RetainedMessage;
 import org.dynabot.routing.DataRoute;
 import org.dynabot.routing.RouteManager;
 import org.dynabot.session.RedisSessionManager;
 import org.dynabot.session.ResilientRedisClient;
 
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.*;
 
@@ -82,6 +89,8 @@ public class AdminController {
     private static final int MAX_SCAN_LIMIT = 500;
     private static final int MAX_SCAN_ITERATIONS = 10;
 
+    private static final String RETAINED_ROUTE_PREFIX = "/api/admin/retained/";
+
     private final Vertx vertx;
     private final ResilientRedisClient redisClient;
     private final RedisAPI directRedis;
@@ -89,27 +98,50 @@ public class AdminController {
     private final AppConfig config;
     private final RouteManager routeManager;
     private final HealthProbeService healthProbeService;
+    private final RetainMessageStore retainMessageStore;
+    private final boolean ownsRetainStore;
+    private final AdminAuditStore auditStore;
+    private volatile RedisAuthProvider authProvider;
 
     public AdminController(Vertx vertx, AppConfig config) {
-        this(vertx, config, HealthProbeService.getShared(vertx, config));
+        this(vertx, config, HealthProbeService.getShared(vertx, config), null, null);
     }
 
     public AdminController(Vertx vertx, AppConfig config, HealthProbeService healthProbeService) {
+        this(vertx, config, healthProbeService, null, null);
+    }
+
+    public AdminController(Vertx vertx, AppConfig config, HealthProbeService healthProbeService,
+            RetainMessageStore retainMessageStore, AdminAuditStore auditStore) {
         this.vertx = vertx;
         this.config = config;
         this.objectMapper = new ObjectMapper();
         this.healthProbeService = healthProbeService;
         this.redisClient = ResilientRedisClient.getShared(vertx, config);
         this.directRedis = null;
-
-        // Initialize RouteManager
         this.routeManager = new RouteManager(vertx, config);
+        if (retainMessageStore != null) {
+            this.retainMessageStore = retainMessageStore;
+            this.ownsRetainStore = false;
+        } else {
+            this.retainMessageStore = RetainMessageStore.create(vertx, config);
+            this.ownsRetainStore = true;
+        }
+        this.auditStore = auditStore != null ? auditStore : new AdminAuditStore(vertx, config);
     }
 
     /**
      * Package-private constructor for unit testing with injected RedisAPI and RouteManager.
      */
     AdminController(Vertx vertx, AppConfig config, RedisAPI directRedis, RouteManager routeManager) {
+        this(vertx, config, directRedis, routeManager, null, null);
+    }
+
+    /**
+     * Package-private constructor for unit testing with injected dependencies.
+     */
+    AdminController(Vertx vertx, AppConfig config, RedisAPI directRedis, RouteManager routeManager,
+            RetainMessageStore retainMessageStore, AdminAuditStore auditStore) {
         this.vertx = vertx;
         this.config = config;
         this.objectMapper = new ObjectMapper();
@@ -117,10 +149,44 @@ public class AdminController {
         this.directRedis = directRedis;
         this.routeManager = routeManager;
         this.healthProbeService = HealthProbeService.getShared(vertx, config);
+        if (retainMessageStore != null) {
+            this.retainMessageStore = retainMessageStore;
+            this.ownsRetainStore = false;
+        } else {
+            this.retainMessageStore = directRedis != null
+                    ? new RedisRetainMessageStore(vertx, config, directRedis)
+                    : new LocalRetainMessageStore(config);
+            this.ownsRetainStore = true;
+        }
+        this.auditStore = auditStore != null ? auditStore : new AdminAuditStore(config, directRedis);
     }
 
     private RedisAPI redis() {
         return directRedis != null ? directRedis : (redisClient != null ? redisClient.api() : null);
+    }
+
+    private RedisAuthProvider getAuthProvider() {
+        RedisAuthProvider provider = authProvider;
+        if (provider == null) {
+            synchronized (this) {
+                provider = authProvider;
+                if (provider == null) {
+                    provider = directRedis != null
+                            ? new RedisAuthProvider(vertx, directRedis, config)
+                            : new RedisAuthProvider(vertx, config);
+                    authProvider = provider;
+                }
+            }
+        }
+        return provider;
+    }
+
+    AdminAuditStore getAuditStore() {
+        return auditStore;
+    }
+
+    RetainMessageStore getRetainMessageStore() {
+        return retainMessageStore;
     }
 
     /**
@@ -129,6 +195,9 @@ public class AdminController {
     public void stop() {
         if (routeManager != null) {
             routeManager.stop();
+        }
+        if (ownsRetainStore && retainMessageStore instanceof RedisRetainMessageStore redisRetainStore) {
+            redisRetainStore.stop();
         }
     }
 
@@ -1013,6 +1082,217 @@ public class AdminController {
                     sendJson(ctx, statusCode, health);
                 })
                 .onFailure(err -> sendError(ctx, 503, err.getMessage()));
+    }
+
+    // ========== Retained Messages API ==========
+
+    /**
+     * GET /api/admin/retained
+     * Lists retained MQTT messages using cursor-based pagination and optional topic prefix filter.
+     */
+    public void getRetainedMessages(RoutingContext ctx) {
+        String prefix = Optional.ofNullable(ctx.request().getParam("prefix")).orElse("");
+        String cursor = Optional.ofNullable(ctx.request().getParam("cursor")).filter(s -> !s.isBlank()).orElse("0");
+        int limit = parseScanLimit(ctx.request().getParam("limit"));
+
+        retainMessageStore.list(prefix, cursor, limit)
+                .onSuccess(page -> {
+                    JsonArray messagesArray = new JsonArray();
+                    for (RetainedMessage msg : page.messages()) {
+                        byte[] payloadBytes = msg.getPayload() != null ? msg.getPayload() : new byte[0];
+                        messagesArray.add(new JsonObject()
+                                .put("topic", msg.getTopic())
+                                .put("payload", new String(payloadBytes, StandardCharsets.UTF_8))
+                                .put("payloadBase64", Base64.getEncoder().encodeToString(payloadBytes))
+                                .put("payloadSize", payloadBytes.length)
+                                .put("qos", msg.getQos())
+                                .put("timestamp", msg.getTimestamp()));
+                    }
+                    sendJson(ctx, new JsonObject()
+                            .put("messages", messagesArray)
+                            .put("cursor", page.nextCursor())
+                            .put("nextCursor", page.nextCursor())
+                            .put("limit", limit)
+                            .put("hasMore", page.hasMore()));
+                })
+                .onFailure(err -> {
+                    int status = err.getMessage() != null && err.getMessage().contains("not connected") ? 503 : 500;
+                    sendError(ctx, status, err.getMessage());
+                });
+    }
+
+    /**
+     * DELETE /api/admin/retained/* or DELETE /api/admin/retained?topic=...
+     * Deletes a retained message through RetainMessageStore (propagating cluster cache invalidation).
+     */
+    public void deleteRetainedMessage(RoutingContext ctx) {
+        String topic = extractRetainedTopic(ctx);
+        if (topic == null || topic.isBlank()) {
+            sendError(ctx, 400, "Topic is required");
+            return;
+        }
+
+        retainMessageStore.remove(topic)
+                .onSuccess(v -> sendJson(ctx, new JsonObject()
+                        .put("success", true)
+                        .put("topic", topic)
+                        .put("message", "Retained message deleted: " + topic)))
+                .onFailure(err -> {
+                    int status = err.getMessage() != null && err.getMessage().contains("not connected") ? 503 : 500;
+                    sendError(ctx, status, err.getMessage());
+                });
+    }
+
+    private String extractRetainedTopic(RoutingContext ctx) {
+        String queryTopic = ctx.request().getParam("topic");
+        if (queryTopic != null && !queryTopic.isBlank()) {
+            return queryTopic;
+        }
+        String path = ctx.request().path();
+        if (path != null && path.startsWith(RETAINED_ROUTE_PREFIX)) {
+            String raw = path.substring(RETAINED_ROUTE_PREFIX.length());
+            if (!raw.isEmpty()) {
+                return percentDecodePathSegment(raw);
+            }
+        }
+        return null;
+    }
+
+    private static String percentDecodePathSegment(String raw) {
+        try {
+            // Preserve literal '+' characters in MQTT topics while decoding %XX sequences
+            return URLDecoder.decode(raw.replace("+", "%2B"), StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            return raw;
+        }
+    }
+
+    // ========== MQTT Users API ==========
+
+    /**
+     * GET /api/admin/users
+     * Lists MQTT users using non-blocking Redis SCAN pagination. Never exposes passwords or hashes.
+     */
+    public void getUsers(RoutingContext ctx) {
+        RedisAPI api = redis();
+        if (api == null) {
+            sendError(ctx, 503, "Redis unavailable");
+            return;
+        }
+
+        String cursor = Optional.ofNullable(ctx.request().getParam("cursor")).filter(s -> !s.isBlank()).orElse("0");
+        int limit = parseScanLimit(ctx.request().getParam("limit"));
+
+        scanKeys(api, RedisAuthProvider.USER_KEY_PREFIX + "*", cursor, limit)
+                .onSuccess(scanResult -> {
+                    boolean hasMore = !"0".equals(scanResult.nextCursor);
+                    JsonArray users = new JsonArray();
+                    for (String key : scanResult.keys) {
+                        String username = key.startsWith(RedisAuthProvider.USER_KEY_PREFIX)
+                                ? key.substring(RedisAuthProvider.USER_KEY_PREFIX.length())
+                                : key;
+                        users.add(new JsonObject().put("username", username));
+                    }
+                    sendJson(ctx, new JsonObject()
+                            .put("users", users)
+                            .put("cursor", scanResult.nextCursor)
+                            .put("nextCursor", scanResult.nextCursor)
+                            .put("limit", limit)
+                            .put("hasMore", hasMore));
+                })
+                .onFailure(err -> sendError(ctx, 500, err.getMessage()));
+    }
+
+    /**
+     * POST /api/admin/users
+     * Creates or updates an MQTT user with off-event-loop BCrypt password hashing.
+     * Returns a sanitized response with zero password or hash fields.
+     */
+    public void createUser(RoutingContext ctx) {
+        JsonObject body = parseJsonBody(ctx);
+        if (body == null) {
+            sendError(ctx, 400, "Request body must be a valid JSON object");
+            return;
+        }
+
+        String rawUsername = readOptionalString(body, "username");
+        if (rawUsername == null || rawUsername.isBlank()) {
+            sendError(ctx, 400, "username is required and must be a non-empty string");
+            return;
+        }
+        String username = rawUsername.trim();
+        if (username.length() > 128 || username.chars().anyMatch(Character::isWhitespace)) {
+            sendError(ctx, 400, "username must be at most 128 characters and contain no whitespace");
+            return;
+        }
+
+        String password = readOptionalString(body, "password");
+        if (password == null || password.isEmpty()) {
+            sendError(ctx, 400, "password is required and must be a non-empty string");
+            return;
+        }
+
+        RedisAPI api = redis();
+        if (api == null) {
+            sendError(ctx, 503, "Redis unavailable");
+            return;
+        }
+
+        getAuthProvider().addUser(username, password)
+                .onSuccess(v -> sendJson(ctx, 201, new JsonObject()
+                        .put("success", true)
+                        .put("user", new JsonObject().put("username", username))))
+                .onFailure(err -> sendError(ctx, 500, err.getMessage()));
+    }
+
+    /**
+     * DELETE /api/admin/users/:username
+     * Removes an MQTT user from RedisAuthProvider.
+     */
+    public void deleteUser(RoutingContext ctx) {
+        RedisAPI api = redis();
+        if (api == null) {
+            sendError(ctx, 503, "Redis unavailable");
+            return;
+        }
+
+        String username = ctx.pathParam("username");
+        if (username == null || username.isBlank()) {
+            sendError(ctx, 400, "username is required");
+            return;
+        }
+
+        getAuthProvider().deleteUser(username)
+                .onSuccess(deleted -> {
+                    if (!deleted) {
+                        sendError(ctx, 404, "User not found: " + username);
+                        return;
+                    }
+                    sendJson(ctx, new JsonObject()
+                            .put("success", true)
+                            .put("message", "User deleted: " + username));
+                })
+                .onFailure(err -> sendError(ctx, 500, err.getMessage()));
+    }
+
+    // ========== Operation Audit Log API ==========
+
+    /**
+     * GET /api/admin/audit
+     * Returns paginated Admin API audit log entries (newest first).
+     */
+    public void getAuditLogs(RoutingContext ctx) {
+        String cursor = Optional.ofNullable(ctx.request().getParam("cursor")).filter(s -> !s.isBlank()).orElse("0");
+        int limit = parseScanLimit(ctx.request().getParam("limit"));
+
+        auditStore.list(cursor, limit)
+                .onSuccess(page -> sendJson(ctx, new JsonObject()
+                        .put("entries", new JsonArray(page.entries()))
+                        .put("cursor", page.nextCursor())
+                        .put("nextCursor", page.nextCursor())
+                        .put("limit", limit)
+                        .put("hasMore", page.hasMore())))
+                .onFailure(err -> sendError(ctx, 500, err.getMessage()));
     }
 
     // ========== Helper Methods ==========

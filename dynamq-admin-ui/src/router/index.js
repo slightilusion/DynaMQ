@@ -36,6 +36,21 @@ const routes = [
         path: '/monitoring',
         name: 'Monitoring',
         component: () => import('../views/Monitoring.vue')
+    },
+    {
+        path: '/retained',
+        name: 'RetainedMessages',
+        component: () => import('../views/RetainedMessages.vue')
+    },
+    {
+        path: '/users',
+        name: 'MqttUsers',
+        component: () => import('../views/MqttUsers.vue')
+    },
+    {
+        path: '/audit',
+        name: 'AuditLogs',
+        component: () => import('../views/AuditLogs.vue')
     }
 ]
 

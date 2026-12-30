@@ -59,4 +59,14 @@ public interface RetainMessageStore {
      * @return Future containing list of matching retained messages
      */
     Future<List<RetainedMessage>> getMatching(String topicFilter);
+
+    /**
+     * List retained messages using cursor-based pagination with an optional topic prefix filter.
+     *
+     * @param prefix Optional topic prefix filter (null or empty for all topics)
+     * @param cursor Pagination cursor ("0" or null/blank to start from the beginning)
+     * @param limit  Maximum number of items to return
+     * @return Future containing a paginated slice of retained messages
+     */
+    Future<RetainedMessagePage> list(String prefix, String cursor, int limit);
 }

@@ -2,7 +2,7 @@
 import { ref, onMounted, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Plus, Refresh, Edit, Delete, Share } from '@element-plus/icons-vue'
-import api from '../api'
+import api, { getApiErrorMessage } from '../api'
 
 const routes = ref([])
 const loading = ref(false)
@@ -66,7 +66,7 @@ const saveRoute = async () => {
     dialogVisible.value = false
     fetchRoutes()
   } catch (err) {
-    ElMessage.error('保存失败: ' + (err.response?.data?.message || err.message))
+    ElMessage.error(getApiErrorMessage(err, '保存失败'))
   } finally {
     saving.value = false
   }
@@ -78,7 +78,7 @@ const toggleRoute = async (route) => {
     ElMessage.success(route.enabled ? '路由已启用' : '路由已禁用')
   } catch (err) {
     route.enabled = !route.enabled
-    ElMessage.error('切换状态失败')
+    ElMessage.error(getApiErrorMessage(err, '切换状态失败'))
   }
 }
 
@@ -88,7 +88,7 @@ const deleteRoute = async (id) => {
     ElMessage.success('路由已删除')
     fetchRoutes()
   } catch (err) {
-    ElMessage.error('删除失败')
+    ElMessage.error(getApiErrorMessage(err, '删除失败'))
   }
 }
 

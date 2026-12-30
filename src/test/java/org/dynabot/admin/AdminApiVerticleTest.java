@@ -178,7 +178,7 @@ class AdminApiVerticleTest {
                     return sendRequest(HttpMethod.GET, "/api/admin/kafka/config", "wrong-key", null);
                 })
                 .compose(wrongKey -> {
-                    assertEquals(403, wrongKey.statusCode);
+                    assertEquals(401, wrongKey.statusCode);
                     assertTrue(new JsonObject(wrongKey.body).getBoolean("error"));
                     return sendRequest(HttpMethod.GET, "/api/admin/kafka/config", API_KEY, null);
                 })
@@ -239,6 +239,118 @@ class AdminApiVerticleTest {
                     assertTrue(new JsonObject(notFound.body).getBoolean("error"));
                     testContext.completeNow();
                 })));
+    }
+
+    @Test
+    void auditMiddlewareRecordsMutatingCallsAndExcludesSecretsAndEnforcesBounds(Vertx vertx, VertxTestContext testContext) {
+        String adminKey = "audit-admin-secret-999";
+        String viewerKey = "audit-viewer-secret-888";
+        JsonObject config = new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("redis", new JsonObject().put("enabled", false))
+                        .put("kafka", new JsonObject().put("enabled", false))
+                        .put("admin", new JsonObject()
+                                .put("port", 0)
+                                .put("audit", new JsonObject().put("max-entries", 3))
+                                .put("auth", new JsonObject()
+                                        .put("enabled", true)
+                                        .put("keys", new JsonArray()
+                                                .add(new JsonObject().put("name", "sec-admin").put("key", adminKey).put("role", "ADMIN"))
+                                                .add(new JsonObject().put("name", "sec-viewer").put("key", viewerKey).put("role", "VIEWER"))))));
+
+        AdminApiVerticle verticle = new AdminApiVerticle();
+        vertx.deployVerticle(verticle, new DeploymentOptions().setConfig(config))
+                .compose(id -> {
+                    int port = verticle.getActualPort();
+                    HttpClient client = vertx.createHttpClient();
+                    JsonObject routeBody = new JsonObject()
+                            .put("mqttTopicPattern", "devices/+/telemetry")
+                            .put("kafkaTopic", "iot-events")
+                            .put("description", "super-secret-password-should-not-leak");
+
+                    // 1. GET request should NOT be audited
+                    return sendToPort(client, port, HttpMethod.GET, "/api/admin/routes", viewerKey, null)
+                            .compose(r -> {
+                                testContext.verify(() -> assertEquals(200, r.statusCode));
+                                // 2. VIEWER POST -> 403 DENIED (audited #1)
+                                return sendToPort(client, port, HttpMethod.POST, "/api/admin/routes", viewerKey, routeBody);
+                            })
+                            .compose(r -> {
+                                testContext.verify(() -> assertEquals(403, r.statusCode));
+                                // 3. ADMIN POST -> 200 SUCCESS (audited #2)
+                                return sendToPort(client, port, HttpMethod.POST, "/api/admin/routes", adminKey, routeBody);
+                            })
+                            .compose(created -> {
+                                testContext.verify(() -> assertEquals(200, created.statusCode));
+                                String routeId = new JsonObject(created.body).getJsonObject("route").getString("id");
+                                // 4. ADMIN PUT toggle -> 200 SUCCESS (audited #3)
+                                return sendToPort(client, port, HttpMethod.PUT, "/api/admin/routes/" + routeId + "/toggle", adminKey, null)
+                                        .compose(toggled -> {
+                                            testContext.verify(() -> assertEquals(200, toggled.statusCode));
+                                            // 5. ADMIN DELETE -> 200 SUCCESS (audited #4 -> evicts #1 since max-entries=3)
+                                            return sendToPort(client, port, HttpMethod.DELETE, "/api/admin/routes/" + routeId, adminKey, null);
+                                        });
+                            })
+                            .compose(deleted -> {
+                                testContext.verify(() -> assertEquals(200, deleted.statusCode));
+                                return sendToPort(client, port, HttpMethod.GET, "/api/admin/audit?cursor=0&limit=2", viewerKey, null);
+                            })
+                            .compose(page1 -> {
+                                testContext.verify(() -> {
+                                    assertEquals(200, page1.statusCode);
+                                    assertFalse(page1.body.contains(adminKey), "Audit response must never contain raw admin API key");
+                                    assertFalse(page1.body.contains(viewerKey), "Audit response must never contain raw viewer API key");
+                                    assertFalse(page1.body.contains("super-secret-password-should-not-leak"),
+                                            "Audit response must never contain request body secrets");
+
+                                    JsonObject json = new JsonObject(page1.body);
+                                    JsonArray entries = json.getJsonArray("entries");
+                                    assertEquals(2, entries.size());
+                                    assertTrue(json.getBoolean("hasMore"));
+                                    assertEquals("2", json.getString("nextCursor"));
+                                    // Newest first: DELETE then PUT
+                                    assertEquals("DELETE", entries.getJsonObject(0).getString("method"));
+                                    assertEquals("sec-admin", entries.getJsonObject(0).getString("actor"));
+                                    assertEquals("ADMIN", entries.getJsonObject(0).getString("role"));
+                                    assertEquals("SUCCESS", entries.getJsonObject(0).getString("outcome"));
+                                    assertEquals(200, entries.getJsonObject(0).getInteger("statusCode"));
+                                    assertEquals("PUT", entries.getJsonObject(1).getString("method"));
+                                });
+                                return sendToPort(client, port, HttpMethod.GET, "/api/admin/audit?cursor=2&limit=2", viewerKey, null);
+                            })
+                            .compose(page2 -> {
+                                testContext.verify(() -> {
+                                    assertEquals(200, page2.statusCode);
+                                    JsonObject json = new JsonObject(page2.body);
+                                    JsonArray entries = json.getJsonArray("entries");
+                                    // Bounded to max-entries=3, so page 2 has only 1 entry (the ADMIN POST)
+                                    assertEquals(1, entries.size());
+                                    assertFalse(json.getBoolean("hasMore"));
+                                    assertEquals("0", json.getString("nextCursor"));
+                                    assertEquals("POST", entries.getJsonObject(0).getString("method"));
+                                    assertEquals("sec-admin", entries.getJsonObject(0).getString("actor"));
+                                });
+                                return vertx.undeploy(id);
+                            });
+                })
+                .onComplete(testContext.succeedingThenComplete());
+    }
+
+    private Future<ResponseData> sendToPort(HttpClient client, int port, HttpMethod method, String path,
+            String apiKey, JsonObject body) {
+        return client.request(method, port, "127.0.0.1", path)
+                .compose(req -> {
+                    if (apiKey != null) {
+                        req.putHeader("X-API-Key", apiKey);
+                    }
+                    if (body != null) {
+                        req.putHeader("Content-Type", "application/json");
+                        return req.send(Buffer.buffer(body.encode()));
+                    }
+                    return req.send();
+                })
+                .compose((HttpClientResponse resp) -> resp.body()
+                        .map(buf -> new ResponseData(resp.statusCode(), buf.toString())));
     }
 
     @Test
