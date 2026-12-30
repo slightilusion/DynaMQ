@@ -1,6 +1,8 @@
 package org.dynabot.session;
 
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
+import io.vertx.mqtt.MqttEndpoint;
 import lombok.extern.slf4j.Slf4j;
 
 import java.time.Instant;
@@ -26,7 +28,9 @@ public class LocalSessionManager implements SessionManager {
         if (existingSession != null) {
             if (cleanSession) {
                 // Clean session requested, remove old session
-                sessions.remove(clientId);
+                if (sessions.remove(clientId) != null) {
+                    sessionCount.decrementAndGet();
+                }
                 log.debug("Removed existing session for client: {}", clientId);
             } else {
                 // Restore existing session
@@ -95,7 +99,20 @@ public class LocalSessionManager implements SessionManager {
     public Future<Void> forceDisconnect(String clientId) {
         ClientSession session = sessions.get(clientId);
         if (session != null && session.getEndpoint() != null) {
-            session.getEndpoint().close();
+            Promise<Void> promise = Promise.promise();
+            session.runOnContext(() -> {
+                try {
+                    MqttEndpoint ep = session.getEndpoint();
+                    if (ep != null && ep.isConnected()) {
+                        ep.close();
+                    }
+                } catch (Exception e) {
+                    log.warn("Error closing endpoint for {}", clientId, e);
+                } finally {
+                    promise.tryComplete();
+                }
+            });
+            return promise.future();
         }
         return Future.succeededFuture();
     }

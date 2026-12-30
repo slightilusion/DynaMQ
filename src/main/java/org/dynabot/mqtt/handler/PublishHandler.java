@@ -147,13 +147,14 @@ public class PublishHandler {
                 .onSuccess(optSession -> {
                     if (optSession.isPresent()) {
                         ClientSession session = optSession.get();
-                        MqttEndpoint endpoint = session.getEndpoint();
-
-                        if (endpoint != null && endpoint.isConnected()) {
-                            int messageId = qos > 0 ? session.nextMessageId() : 0;
-                            endpoint.publish(topic, payload, MqttQoS.valueOf(qos), false, retain, messageId);
-                            log.trace("Delivered to local {}: topic={}, qos={}", clientId, topic, qos);
-                        }
+                        session.runOnContext(() -> {
+                            MqttEndpoint endpoint = session.getEndpoint();
+                            if (endpoint != null && endpoint.isConnected()) {
+                                int messageId = qos > 0 ? session.nextMessageId() : 0;
+                                endpoint.publish(topic, payload, MqttQoS.valueOf(qos), false, retain, messageId);
+                                log.trace("Delivered to local {}: topic={}, qos={}", clientId, topic, qos);
+                            }
+                        });
                     }
                 })
                 .onFailure(err -> log.warn("Failed to deliver to {}: {}", clientId, err.getMessage()));

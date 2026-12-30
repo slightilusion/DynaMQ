@@ -11,11 +11,14 @@ import io.vertx.micrometer.MicrometerMetricsOptions;
 import io.vertx.micrometer.VertxPrometheusOptions;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.admin.AdminApiVerticle;
+import org.dynabot.cluster.ClusterMessageRouter;
 import org.dynabot.cluster.NodeHealthMonitor;
 import org.dynabot.config.AppConfig;
 import org.dynabot.metrics.MetricsVerticle;
 import org.dynabot.mqtt.MqttBrokerVerticle;
+import org.dynabot.session.RedisSessionManager;
 import org.dynabot.session.SessionManager;
+import org.dynabot.subscription.SubscriptionManager;
 
 /**
  * DynaMQ Application Entry Point.
@@ -27,6 +30,9 @@ public class DynaMQApplication {
     private static Vertx vertx;
     private static AppConfig appConfig;
     private static NodeHealthMonitor nodeHealthMonitor;
+    private static SessionManager sharedSessionManager;
+    private static SubscriptionManager sharedSubscriptionManager;
+    private static ClusterMessageRouter sharedClusterRouter;
 
     public static void main(String[] args) {
         log.info("Starting DynaMQ MQTT Broker...");
@@ -62,6 +68,14 @@ public class DynaMQApplication {
                     // Stop NodeHealthMonitor first
                     if (nodeHealthMonitor != null) {
                         nodeHealthMonitor.stop();
+                    }
+
+                    // Stop node-shared cluster router and kick subscriber
+                    if (sharedClusterRouter != null) {
+                        sharedClusterRouter.stop();
+                    }
+                    if (sharedSessionManager instanceof RedisSessionManager) {
+                        ((RedisSessionManager) sharedSessionManager).stop();
                     }
 
                     vertx.close()
@@ -128,6 +142,9 @@ public class DynaMQApplication {
     }
 
     private static void deployVerticles() {
+        // Create node-shared routing state once per JVM
+        initializeSharedManagers();
+
         // Deploy Metrics Verticle first if enabled
         Future<String> metricsFuture = appConfig.isMetricsEnabled()
                 ? deployMetricsVerticle()
@@ -138,16 +155,49 @@ public class DynaMQApplication {
                 .compose(v -> deployMqttBrokerVerticles())
                 .compose(v -> deployAdminApiVerticle())
                 .onSuccess(v -> {
-                    // Start NodeHealthMonitor for cluster node registration
+                    // Start NodeHealthMonitor for cluster node registration (reusing shared SessionManager)
                     if (appConfig.isClusterEnabled() && appConfig.isRedisEnabled()) {
-                        SessionManager sessionManager = SessionManager.create(vertx, appConfig);
-                        nodeHealthMonitor = new NodeHealthMonitor(vertx, appConfig, sessionManager);
+                        nodeHealthMonitor = new NodeHealthMonitor(vertx, appConfig, sharedSessionManager);
                         nodeHealthMonitor.start();
                         log.info("NodeHealthMonitor started for cluster node registration");
                     }
                     logStartupComplete();
                 })
                 .onFailure(DynaMQApplication::handleDeploymentFailure);
+    }
+
+    private static void initializeSharedManagers() {
+        sharedSessionManager = SessionManager.create(vertx, appConfig);
+        if (sharedSessionManager instanceof RedisSessionManager) {
+            ((RedisSessionManager) sharedSessionManager).subscribeToKickCommands();
+        }
+
+        sharedSubscriptionManager = createSharedSubscriptionManager(vertx, appConfig);
+        sharedClusterRouter = new ClusterMessageRouter(
+                vertx, sharedSessionManager, sharedSubscriptionManager, appConfig);
+
+        log.info("Initialized node-shared SessionManager, SubscriptionManager, and ClusterMessageRouter");
+    }
+
+    public static SubscriptionManager createSharedSubscriptionManager(Vertx vertx, AppConfig config) {
+        SubscriptionManager subscriptionManager = SubscriptionManager.create(vertx);
+        if (config.isRedisEnabled()) {
+            try {
+                io.vertx.redis.client.RedisOptions options = new io.vertx.redis.client.RedisOptions()
+                        .setConnectionString(config.getRedisConnectionString());
+                io.vertx.redis.client.Redis.createClient(vertx, options)
+                        .connect()
+                        .onSuccess(conn -> {
+                            subscriptionManager.setRedis(io.vertx.redis.client.RedisAPI.api(conn));
+                            log.info("Shared SubscriptionManager connected to Redis for persistence");
+                        })
+                        .onFailure(err -> log.warn("Failed to connect shared SubscriptionManager to Redis: {}",
+                                err.getMessage()));
+            } catch (Exception e) {
+                log.warn("Failed to setup Redis for shared SubscriptionManager: {}", e.getMessage());
+            }
+        }
+        return subscriptionManager;
     }
 
     private static Future<String> deployMetricsVerticle() {
@@ -158,13 +208,16 @@ public class DynaMQApplication {
     }
 
     private static Future<String> deployMqttBrokerVerticles() {
-        log.info("Deploying {} MqttBrokerVerticle instances...", appConfig.getVerticleInstances());
+        log.info("Deploying {} MqttBrokerVerticle instances with shared node routing state...",
+                appConfig.getVerticleInstances());
 
         DeploymentOptions options = new DeploymentOptions()
                 .setInstances(appConfig.getVerticleInstances())
                 .setConfig(appConfig.getConfig());
 
-        return vertx.deployVerticle(MqttBrokerVerticle.class.getName(), options);
+        return vertx.deployVerticle(
+                () -> new MqttBrokerVerticle(sharedSessionManager, sharedSubscriptionManager, sharedClusterRouter),
+                options);
     }
 
     private static Future<String> deployAdminApiVerticle() {

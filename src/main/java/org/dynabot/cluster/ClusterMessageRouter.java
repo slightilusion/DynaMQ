@@ -6,7 +6,9 @@ import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.eventbus.DeliveryOptions;
+import io.vertx.core.eventbus.MessageConsumer;
 import io.vertx.core.json.JsonObject;
+import io.vertx.mqtt.MqttEndpoint;
 import io.vertx.redis.client.Redis;
 import io.vertx.redis.client.RedisAPI;
 import io.vertx.redis.client.RedisConnection;
@@ -15,8 +17,10 @@ import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
 import org.dynabot.session.ClientSession;
 import org.dynabot.session.SessionManager;
+import org.dynabot.subscription.SubscriptionManager;
 import org.dynabot.util.JsonUtils;
 
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
@@ -37,6 +41,7 @@ public class ClusterMessageRouter {
 
     private final Vertx vertx;
     private final SessionManager sessionManager;
+    private final SubscriptionManager subscriptionManager;
     private final AppConfig config;
     private final String nodeId;
     private final boolean clusterEnabled;
@@ -45,14 +50,20 @@ public class ClusterMessageRouter {
     private RedisAPI redis;
     private RedisConnection pubsubConnection;
     private ObjectMapper objectMapper;
+    private final List<MessageConsumer<?>> eventBusConsumers = new ArrayList<>();
 
-    public ClusterMessageRouter(Vertx vertx, SessionManager sessionManager, AppConfig config) {
+    public ClusterMessageRouter(Vertx vertx, SessionManager sessionManager, SubscriptionManager subscriptionManager,
+            AppConfig config) {
         this.vertx = vertx;
         this.sessionManager = sessionManager;
+        this.subscriptionManager = subscriptionManager;
         this.config = config;
         this.nodeId = config.getNodeName();
         this.clusterEnabled = config.isClusterEnabled();
         this.redisEnabled = config.isRedisEnabled();
+
+        // Register direct node delivery consumer once per node (used by KafkaCommandConsumer)
+        registerDirectDeliveryConsumer();
 
         if (clusterEnabled) {
             this.objectMapper = JsonUtils.getMapper();
@@ -154,29 +165,80 @@ public class ClusterMessageRouter {
     }
 
     /**
-     * Handle broadcast message to local subscribers
+     * Handle broadcast message directly to local subscribers using the node-shared SubscriptionManager.
+     * Never re-publishes to a clustered Event Bus address.
      */
     private void handleBroadcastMessage(String topic, byte[] payload, int qos, boolean retain, String excludeClientId) {
-        // This message is for local processing
-        // The PublishHandler should handle routing to local subscribers
-        vertx.eventBus().publish("mqtt.local.publish", new JsonObject()
-                .put("topic", topic)
-                .put("payload", payload)
-                .put("qos", qos)
-                .put("retain", retain)
-                .put("excludeClientId", excludeClientId));
+        if (subscriptionManager == null) {
+            return;
+        }
+
+        Map<String, Integer> subscribers = subscriptionManager.findMatchingSubscribers(topic);
+        if (subscribers.isEmpty()) {
+            return;
+        }
+
+        for (Map.Entry<String, Integer> entry : subscribers.entrySet()) {
+            String subscriberClientId = entry.getKey();
+            if (subscriberClientId.equals(excludeClientId)) {
+                continue;
+            }
+
+            int subscriberQos = entry.getValue();
+            int effectiveQos = Math.min(qos, subscriberQos);
+            deliverLocally(subscriberClientId, topic, payload, effectiveQos, retain);
+        }
     }
 
     /**
-     * Register Event Bus handlers for same-JVM communication
+     * Register direct node delivery consumer (e.g., for KafkaCommandConsumer) once per node
+     */
+    private void registerDirectDeliveryConsumer() {
+        MessageConsumer<JsonObject> deliverConsumer = vertx.eventBus()
+                .<JsonObject>consumer("mqtt.deliver." + nodeId, message -> {
+                    JsonObject body = message.body();
+                    String clientId = body.getString("clientId");
+                    String topic = body.getString("topic");
+                    byte[] payload = body.getBinary("payload");
+                    int qos = body.getInteger("qos", 0);
+                    deliverLocally(clientId, topic, payload != null ? payload : new byte[0], qos, false);
+                });
+        eventBusConsumers.add(deliverConsumer);
+    }
+
+    /**
+     * Register Event Bus handlers once per node for cluster communication
      */
     private void registerEventBusHandlers() {
         // Handle messages addressed to this specific node via Event Bus
-        vertx.eventBus().<JsonObject>consumer(EVENT_BUS_PREFIX + nodeId, message -> {
-            handleEventBusMessage(message.body());
-        });
+        MessageConsumer<JsonObject> nodeConsumer = vertx.eventBus()
+                .<JsonObject>consumer(EVENT_BUS_PREFIX + nodeId, message -> {
+                    handleEventBusMessage(message.body());
+                });
+        eventBusConsumers.add(nodeConsumer);
 
-        log.debug("Registered Event Bus handler at: {}{}", EVENT_BUS_PREFIX, nodeId);
+        // Broadcast address for Event Bus clustering (fallback if Redis PubSub is disabled)
+        // Consumed once per node and routed directly to local subscribers without re-publishing
+        MessageConsumer<JsonObject> broadcastConsumer = vertx.eventBus()
+                .<JsonObject>consumer("dynamq.cluster.broadcast", message -> {
+                    JsonObject body = message.body();
+                    String sourceNode = body.getString("sourceNode");
+                    if (nodeId.equals(sourceNode)) {
+                        return; // Skip our own broadcast
+                    }
+
+                    String topic = body.getString("topic");
+                    byte[] payload = body.getBinary("payload");
+                    int qos = body.getInteger("qos", 0);
+                    boolean retain = body.getBoolean("retain", false);
+                    String excludeClientId = body.getString("excludeClientId");
+
+                    handleBroadcastMessage(topic, payload != null ? payload : new byte[0], qos, retain,
+                            excludeClientId);
+                });
+        eventBusConsumers.add(broadcastConsumer);
+
+        log.debug("Registered Event Bus handlers at: {}{} and dynamq.cluster.broadcast", EVENT_BUS_PREFIX, nodeId);
     }
 
     /**
@@ -196,20 +258,25 @@ public class ClusterMessageRouter {
     }
 
     /**
-     * Deliver message to a local client
+     * Deliver message to a local client on its owning Vert.x event loop context
      */
     private void deliverToClient(ClientSession session, String topic, byte[] payload, int qos, boolean retain) {
-        int messageId = qos > 0 ? session.nextMessageId() : 0;
+        session.runOnContext(() -> {
+            MqttEndpoint endpoint = session.getEndpoint();
+            if (endpoint != null && endpoint.isConnected()) {
+                int messageId = qos > 0 ? session.nextMessageId() : 0;
 
-        session.getEndpoint().publish(
-                topic,
-                Buffer.buffer(payload),
-                MqttQoS.valueOf(qos),
-                false,
-                retain,
-                messageId);
+                endpoint.publish(
+                        topic,
+                        Buffer.buffer(payload),
+                        MqttQoS.valueOf(qos),
+                        false,
+                        retain,
+                        messageId);
 
-        log.debug("Delivered message to {}: topic={}", session.getClientId(), topic);
+                log.debug("Delivered message to {}: topic={}", session.getClientId(), topic);
+            }
+        });
     }
 
     /**
@@ -389,6 +456,11 @@ public class ClusterMessageRouter {
      * Stop the router and cleanup resources
      */
     public void stop() {
+        for (MessageConsumer<?> consumer : eventBusConsumers) {
+            consumer.unregister();
+        }
+        eventBusConsumers.clear();
+
         if (pubsubConnection != null) {
             pubsubConnection.close();
             pubsubConnection = null;

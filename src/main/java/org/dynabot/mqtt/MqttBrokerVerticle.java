@@ -3,7 +3,6 @@ package org.dynabot.mqtt;
 import io.netty.handler.codec.mqtt.MqttConnectReturnCode;
 import io.vertx.core.AbstractVerticle;
 import io.vertx.core.Promise;
-import io.vertx.core.buffer.Buffer;
 import io.vertx.mqtt.MqttEndpoint;
 import io.vertx.mqtt.MqttServer;
 import io.vertx.mqtt.MqttServerOptions;
@@ -25,6 +24,7 @@ import org.dynabot.session.ClientSession;
 import org.dynabot.session.SessionManager;
 import org.dynabot.subscription.SubscriptionManager;
 
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -39,7 +39,11 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     private MqttServer mqttServer;
     private AppConfig appConfig;
 
-    // Local session storage (per verticle instance)
+    // Unique identifier per verticle instance (deploymentID() is shared across instances)
+    private final String verticleId = UUID.randomUUID().toString();
+    private final boolean ownsSharedManagers;
+
+    // Local session storage (connections owned by this verticle instance)
     private final ConcurrentHashMap<String, ClientSession> localSessions = new ConcurrentHashMap<>();
 
     // Handlers
@@ -48,7 +52,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     private SubscribeHandler subscribeHandler;
     private DisconnectHandler disconnectHandler;
 
-    // Shared managers (accessed via Vert.x shared data or Event Bus)
+    // Shared managers (injected once per node by DynaMQApplication)
     private SessionManager sessionManager;
     private SubscriptionManager subscriptionManager;
     private RetainMessageStore retainMessageStore;
@@ -63,9 +67,21 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     private final AtomicLong totalMessagesReceived = new AtomicLong(0);
     private final AtomicLong totalMessagesSent = new AtomicLong(0);
 
+    public MqttBrokerVerticle() {
+        this(null, null, null);
+    }
+
+    public MqttBrokerVerticle(SessionManager sessionManager, SubscriptionManager subscriptionManager,
+            ClusterMessageRouter clusterRouter) {
+        this.sessionManager = sessionManager;
+        this.subscriptionManager = subscriptionManager;
+        this.clusterRouter = clusterRouter;
+        this.ownsSharedManagers = (sessionManager == null && subscriptionManager == null && clusterRouter == null);
+    }
+
     @Override
     public void start(Promise<Void> startPromise) {
-        log.info("Starting MqttBrokerVerticle on thread: {}", Thread.currentThread().getName());
+        log.info("Starting MqttBrokerVerticle ({}) on thread: {}", verticleId, Thread.currentThread().getName());
 
         // Load configuration
         appConfig = new AppConfig(config());
@@ -78,8 +94,6 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
         // Start MQTT servers
         startMqttServers(startPromise);
-
-        registerEventBusHandlers();
     }
 
     private void startMqttServers(Promise<Void> startPromise) {
@@ -187,9 +201,14 @@ public class MqttBrokerVerticle extends AbstractVerticle {
             publishHandler.closeKafkaPublisher();
         }
 
-        // Close cluster router
-        if (clusterRouter != null) {
-            clusterRouter.stop();
+        // Close cluster router and kick subscriber only if owned by this verticle
+        if (ownsSharedManagers) {
+            if (clusterRouter != null) {
+                clusterRouter.stop();
+            }
+            if (sessionManager instanceof org.dynabot.session.RedisSessionManager) {
+                ((org.dynabot.session.RedisSessionManager) sessionManager).stop();
+            }
         }
 
         // Close all client connections gracefully
@@ -213,27 +232,31 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     }
 
     private void initializeManagers() {
-        // Initialize session manager
-        sessionManager = SessionManager.create(vertx, appConfig);
+        // Use injected node-shared managers when provided; fall back to local creation if standalone
+        if (sessionManager == null) {
+            sessionManager = SessionManager.create(vertx, appConfig);
+            if (sessionManager instanceof org.dynabot.session.RedisSessionManager) {
+                ((org.dynabot.session.RedisSessionManager) sessionManager).subscribeToKickCommands();
+            }
+        }
 
-        // Initialize subscription manager
-        subscriptionManager = SubscriptionManager.create(vertx);
-
-        // Connect subscription manager to Redis if enabled
-        if (appConfig.isRedisEnabled()) {
-            try {
-                io.vertx.redis.client.RedisOptions options = new io.vertx.redis.client.RedisOptions()
-                        .setConnectionString(appConfig.getRedisConnectionString());
-                io.vertx.redis.client.Redis.createClient(vertx, options)
-                        .connect()
-                        .onSuccess(conn -> {
-                            subscriptionManager.setRedis(io.vertx.redis.client.RedisAPI.api(conn));
-                            log.info("SubscriptionManager connected to Redis for persistence");
-                        })
-                        .onFailure(err -> log.warn("Failed to connect SubscriptionManager to Redis: {}",
-                                err.getMessage()));
-            } catch (Exception e) {
-                log.warn("Failed to setup Redis for SubscriptionManager: {}", e.getMessage());
+        if (subscriptionManager == null) {
+            subscriptionManager = SubscriptionManager.create(vertx);
+            if (appConfig.isRedisEnabled()) {
+                try {
+                    io.vertx.redis.client.RedisOptions options = new io.vertx.redis.client.RedisOptions()
+                            .setConnectionString(appConfig.getRedisConnectionString());
+                    io.vertx.redis.client.Redis.createClient(vertx, options)
+                            .connect()
+                            .onSuccess(conn -> {
+                                subscriptionManager.setRedis(io.vertx.redis.client.RedisAPI.api(conn));
+                                log.info("SubscriptionManager connected to Redis for persistence");
+                            })
+                            .onFailure(err -> log.warn("Failed to connect SubscriptionManager to Redis: {}",
+                                    err.getMessage()));
+                } catch (Exception e) {
+                    log.warn("Failed to setup Redis for SubscriptionManager: {}", e.getMessage());
+                }
             }
         }
 
@@ -247,8 +270,10 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         // Initialize auth provider
         authProvider = AuthProvider.create(vertx, appConfig);
 
-        // Initialize cluster router
-        clusterRouter = new ClusterMessageRouter(vertx, sessionManager, appConfig);
+        // Use injected node-shared cluster router when provided
+        if (clusterRouter == null) {
+            clusterRouter = new ClusterMessageRouter(vertx, sessionManager, subscriptionManager, appConfig);
+        }
 
         // Initialize ACL provider
         aclProvider = AclProvider.create(vertx, appConfig);
@@ -256,12 +281,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         // Initialize rate limiter
         rateLimiter = new ConnectionRateLimiter(appConfig);
 
-        // If using Redis session manager, subscribe to kick commands
-        if (sessionManager instanceof org.dynabot.session.RedisSessionManager) {
-            ((org.dynabot.session.RedisSessionManager) sessionManager).subscribeToKickCommands();
-        }
-
-        log.debug("Managers initialized");
+        log.debug("Managers initialized for verticle: {}", verticleId);
     }
 
     private void initializeHandlers() {
@@ -300,7 +320,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         }
 
         // Let ConnectHandler handle accept - do NOT accept here
-        connectHandler.handle(endpoint, localSessions)
+        connectHandler.handle(endpoint, localSessions, verticleId)
                 .onSuccess(session -> {
                     activeConnections.incrementAndGet();
                     org.dynabot.metrics.MetricsVerticle.incrementActiveConnections();
@@ -323,10 +343,10 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     private void setupEndpointHandlers(MqttEndpoint endpoint, ClientSession session) {
         String clientId = session.getClientId();
 
-        // Register Event Bus listener for force disconnect from cluster
+        // Register local Event Bus listener for force disconnect (e.g., Admin API or remote kick)
         io.vertx.core.eventbus.MessageConsumer<Object> disconnectConsumer = vertx.eventBus()
-                .consumer("mqtt.disconnect." + clientId, message -> {
-                    log.info("Force disconnecting client {} due to duplicate connection on another node", clientId);
+                .localConsumer("mqtt.disconnect." + clientId, message -> {
+                    log.info("Force disconnecting client {} due to duplicate connection or admin kick", clientId);
                     try {
                         if (endpoint.isConnected()) {
                             endpoint.close();
@@ -334,9 +354,6 @@ public class MqttBrokerVerticle extends AbstractVerticle {
                     } catch (Exception e) {
                         log.warn("Error closing endpoint for {}", clientId, e);
                     }
-                    localSessions.remove(clientId);
-                    activeConnections.decrementAndGet();
-                    org.dynabot.metrics.MetricsVerticle.decrementActiveConnections();
                 });
 
         // PUBLISH handler
@@ -369,13 +386,15 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         // DISCONNECT handler
         endpoint.disconnectHandler(v -> {
             disconnectConsumer.unregister(); // Clean up Event Bus consumer
-            handleDisconnect(endpoint, session, false);
+            if (localSessions.remove(clientId, session)) {
+                handleDisconnect(endpoint, session, false);
+            }
         });
 
         // Connection close handler (abnormal disconnect)
         endpoint.closeHandler(v -> {
             disconnectConsumer.unregister(); // Clean up Event Bus consumer
-            if (localSessions.containsKey(session.getClientId())) {
+            if (localSessions.remove(clientId, session)) {
                 handleDisconnect(endpoint, session, true);
             }
         });
@@ -383,7 +402,10 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         // Exception handler
         endpoint.exceptionHandler(err -> {
             log.error("Exception for client {}: {}", endpoint.clientIdentifier(), err.getMessage());
-            handleDisconnect(endpoint, session, true);
+            disconnectConsumer.unregister();
+            if (localSessions.remove(clientId, session)) {
+                handleDisconnect(endpoint, session, true);
+            }
         });
     }
 
@@ -434,88 +456,12 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
         activeConnections.decrementAndGet();
         org.dynabot.metrics.MetricsVerticle.decrementActiveConnections();
-        localSessions.remove(session.getClientId());
 
         disconnectHandler.handle(endpoint, session, abnormal)
                 .onFailure(err -> {
                     log.error("Error handling disconnect for {}: {}",
                             endpoint.clientIdentifier(), err.getMessage());
                 });
-    }
-
-    private void registerEventBusHandlers() {
-
-        // Handle local publish from cluster router
-        vertx.eventBus().<io.vertx.core.json.JsonObject>consumer("mqtt.local.publish", message -> {
-            io.vertx.core.json.JsonObject body = message.body();
-            String topic = body.getString("topic");
-            Buffer payload = Buffer.buffer(body.getBinary("payload"));
-            int qos = body.getInteger("qos");
-            boolean retain = body.getBoolean("retain");
-            String excludeClientId = body.getString("excludeClientId");
-
-            // Route to local subscribers (excluding original publisher)
-            java.util.Map<String, Integer> subscribers = subscriptionManager.findMatchingSubscribers(topic);
-            for (java.util.Map.Entry<String, Integer> entry : subscribers.entrySet()) {
-                String subscriberClientId = entry.getKey();
-                if (subscriberClientId.equals(excludeClientId))
-                    continue;
-
-                int subscriberQos = entry.getValue();
-                int effectiveQos = Math.min(qos, subscriberQos);
-
-                // Deliver to local subscriber
-                sessionManager.getSession(subscriberClientId).onSuccess(optSession -> {
-                    if (optSession.isPresent() && optSession.get().isConnected()
-                            && optSession.get().getEndpoint() != null) {
-                        ClientSession session = optSession.get();
-                        int messageId = effectiveQos > 0 ? session.nextMessageId() : 0;
-                        session.getEndpoint().publish(topic, payload,
-                                io.netty.handler.codec.mqtt.MqttQoS.valueOf(effectiveQos), false, retain, messageId);
-                    }
-                });
-            }
-        });
-
-        // Broadcast address for Event Bus clustering (fallback if no Redis PubSub)
-        vertx.eventBus().<io.vertx.core.json.JsonObject>consumer("dynamq.cluster.broadcast", message -> {
-            io.vertx.core.json.JsonObject body = message.body();
-            String sourceNode = body.getString("sourceNode");
-            if (appConfig.getNodeName().equals(sourceNode))
-                return; // Skip our own broadcast
-
-            String topic = body.getString("topic");
-            Buffer payload = Buffer.buffer(body.getBinary("payload"));
-            int qos = body.getInteger("qos");
-            boolean retain = body.getBoolean("retain");
-            String excludeClientId = body.getString("excludeClientId");
-
-            // Trigger local publish
-            vertx.eventBus().publish("mqtt.local.publish", new io.vertx.core.json.JsonObject()
-                    .put("topic", topic).put("payload", payload.getBytes()).put("qos", qos).put("retain", retain)
-                    .put("excludeClientId", excludeClientId));
-        });
-
-        // Deliver specific message directly to node
-        vertx.eventBus().<io.vertx.core.json.JsonObject>consumer("mqtt.deliver." + appConfig.getNodeName(), message -> {
-            io.vertx.core.json.JsonObject body = message.body();
-            String clientId = body.getString("clientId");
-            String topic = body.getString("topic");
-            Buffer payload = Buffer.buffer(body.getBinary("payload"));
-            int qos = body.getInteger("qos");
-
-            sessionManager.getSession(clientId).onSuccess(optSession -> {
-                if (optSession.isPresent() && optSession.get().isConnected()
-                        && optSession.get().getEndpoint() != null) {
-                    ClientSession session = optSession.get();
-                    int messageId = qos > 0 ? session.nextMessageId() : 0;
-                    session.getEndpoint().publish(topic, payload, io.netty.handler.codec.mqtt.MqttQoS.valueOf(qos),
-                            false, false, messageId);
-                }
-            });
-        });
-
-        log.debug("Event bus handlers registered for verticle: {}", deploymentID());
     }
 
     // Metrics accessors
