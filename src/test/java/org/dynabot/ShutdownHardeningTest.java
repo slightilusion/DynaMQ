@@ -80,4 +80,64 @@ class ShutdownHardeningTest {
 
         assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));
     }
+
+    @Test
+    void startKafkaCommandConsumerReturnsNullWhenDisabled(Vertx vertx) {
+        AppConfig kafkaDisabled = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("redis", new JsonObject().put("enabled", false))
+                        .put("kafka", new JsonObject().put("enabled", false)))));
+        SessionManager sessionManager = SessionManager.create(vertx, kafkaDisabled);
+        assertNull(DynaMQApplication.startKafkaCommandConsumer(vertx, kafkaDisabled, sessionManager, null),
+                "KafkaCommandConsumer must not start when dynamq.kafka.enabled=false");
+
+        AppConfig consumerDisabled = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("redis", new JsonObject().put("enabled", false))
+                        .put("kafka", new JsonObject()
+                                .put("enabled", true)
+                                .put("consumer", new JsonObject().put("enabled", false))))));
+        assertNull(DynaMQApplication.startKafkaCommandConsumer(vertx, consumerDisabled, sessionManager, null),
+                "KafkaCommandConsumer must not start when dynamq.kafka.consumer.enabled=false");
+    }
+
+    @Test
+    void applicationShutdownStopsKafkaCommandConsumerBeforeNodeHealthMonitor(VertxTestContext testContext)
+            throws Throwable {
+        Vertx dedicatedVertx = Vertx.vertx();
+        FakeRedisSupport.InMemoryRedis redis = new FakeRedisSupport.InMemoryRedis();
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("cluster", new JsonObject().put("node-name", "node-kafka-shutdown"))
+                        .put("redis", new JsonObject().put("enabled", false))
+                        .put("kafka", new JsonObject().put("enabled", true)))));
+
+        SessionManager sessionManager = SessionManager.create(dedicatedVertx, config);
+        NodeHealthMonitor monitor = new NodeHealthMonitor(dedicatedVertx, config, sessionManager, redis.api());
+        redis.api().set(List.of("dynamq:node:node-kafka-shutdown", "99999"));
+        redis.api().sadd(List.of("dynamq:nodes:active", "node-kafka-shutdown"));
+
+        java.util.concurrent.atomic.AtomicBoolean kafkaStopped = new java.util.concurrent.atomic.AtomicBoolean(false);
+        org.dynabot.kafka.KafkaCommandConsumer mockConsumer =
+                new org.dynabot.kafka.KafkaCommandConsumer(dedicatedVertx, config, sessionManager) {
+                    @Override
+                    public Future<Void> stop() {
+                        kafkaStopped.set(true);
+                        // Verify NodeHealthMonitor has NOT yet unregistered when KafkaCommandConsumer stops
+                        assertTrue(redis.strings.containsKey("dynamq:node:node-kafka-shutdown"),
+                                "KafkaCommandConsumer must stop before NodeHealthMonitor unregisters");
+                        return Future.succeededFuture();
+                    }
+                };
+
+        DynaMQApplication.shutdownAsync(dedicatedVertx, mockConsumer, monitor, sessionManager, Collections.emptyList())
+                .onComplete(testContext.succeeding(v -> testContext.verify(() -> {
+                    assertTrue(kafkaStopped.get(), "KafkaCommandConsumer.stop() must be invoked during shutdown");
+                    assertFalse(redis.strings.containsKey("dynamq:node:node-kafka-shutdown"),
+                            "NodeHealthMonitor must unregister after KafkaCommandConsumer stops");
+                    testContext.completeNow();
+                })));
+
+        assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));
+    }
 }

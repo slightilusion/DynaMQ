@@ -52,6 +52,10 @@ public class MetricsVerticle extends AbstractVerticle {
     private static volatile Counter backpressureDisconnectsCounter;
     private static volatile Counter retainEvictionsCounter;
     private static volatile Counter rejectedSubscriptionsCounter;
+    private static volatile Counter failoverConnectionsCleanedCounter;
+    private static volatile Counter failoverLwtPublishedCounter;
+    private static volatile Counter kafkaCommandsReceivedCounter;
+    private static volatile Counter kafkaCommandsFailedCounter;
 
     // Micrometer Timers for latency histograms
     private static volatile Timer mqttPublishLatencyTimer;
@@ -89,6 +93,10 @@ public class MetricsVerticle extends AbstractVerticle {
     private static final AtomicLong backpressureDisconnects = new AtomicLong(0);
     private static final AtomicLong retainEvictions = new AtomicLong(0);
     private static final AtomicLong rejectedSubscriptions = new AtomicLong(0);
+    private static final AtomicLong failoverConnectionsCleaned = new AtomicLong(0);
+    private static final AtomicLong failoverLwtPublished = new AtomicLong(0);
+    private static final AtomicLong kafkaCommandsReceived = new AtomicLong(0);
+    private static final AtomicLong kafkaCommandsFailed = new AtomicLong(0);
 
     // Rate calculation (ephemeral)
     private static final AtomicLong lastMessagesReceived = new AtomicLong(0);
@@ -296,6 +304,18 @@ public class MetricsVerticle extends AbstractVerticle {
         rejectedSubscriptionsCounter = Counter.builder("dynamq.subscriptions.rejected.total")
                 .description("Total number of subscriptions rejected due to cap, ACL, or invalid filter")
                 .register(registry);
+        failoverConnectionsCleanedCounter = Counter.builder("dynamq.cluster.failover.connections.cleaned")
+                .description("Total number of stale client connections cleaned up on cluster node failure")
+                .register(registry);
+        failoverLwtPublishedCounter = Counter.builder("dynamq.cluster.failover.lwt.published")
+                .description("Total number of Last Will messages published during cluster node failover")
+                .register(registry);
+        kafkaCommandsReceivedCounter = Counter.builder("dynamq.kafka.commands.received")
+                .description("Total number of commands received by KafkaCommandConsumer")
+                .register(registry);
+        kafkaCommandsFailedCounter = Counter.builder("dynamq.kafka.commands.failed")
+                .description("Total number of commands that failed processing in KafkaCommandConsumer")
+                .register(registry);
 
         // Latency histogram timers
         mqttPublishLatencyTimer = Timer.builder("dynamq.mqtt.publish.latency")
@@ -484,6 +504,26 @@ public class MetricsVerticle extends AbstractVerticle {
         incrementCounter(rejectedSubscriptionsCounter);
     }
 
+    public static void incrementFailoverConnectionsCleaned() {
+        incrementAndPersist(failoverConnectionsCleaned, "failoverConnectionsCleaned");
+        incrementCounter(failoverConnectionsCleanedCounter);
+    }
+
+    public static void incrementFailoverLwtPublished() {
+        incrementAndPersist(failoverLwtPublished, "failoverLwtPublished");
+        incrementCounter(failoverLwtPublishedCounter);
+    }
+
+    public static void incrementKafkaCommandsReceived() {
+        incrementAndPersist(kafkaCommandsReceived, "kafkaCommandsReceived");
+        incrementCounter(kafkaCommandsReceivedCounter);
+    }
+
+    public static void incrementKafkaCommandsFailed() {
+        incrementAndPersist(kafkaCommandsFailed, "kafkaCommandsFailed");
+        incrementCounter(kafkaCommandsFailedCounter);
+    }
+
     public static void incrementSubscriptions(int count) {
         if (count <= 0) {
             return;
@@ -535,6 +575,10 @@ public class MetricsVerticle extends AbstractVerticle {
         backpressureDisconnects.set(0);
         retainEvictions.set(0);
         rejectedSubscriptions.set(0);
+        failoverConnectionsCleaned.set(0);
+        failoverLwtPublished.set(0);
+        kafkaCommandsReceived.set(0);
+        kafkaCommandsFailed.set(0);
         pendingDeltas.clear();
     }
 
@@ -601,6 +645,22 @@ public class MetricsVerticle extends AbstractVerticle {
 
     public static long getRejectedSubscriptions() {
         return rejectedSubscriptions.get();
+    }
+
+    public static long getFailoverConnectionsCleaned() {
+        return failoverConnectionsCleaned.get();
+    }
+
+    public static long getFailoverLwtPublished() {
+        return failoverLwtPublished.get();
+    }
+
+    public static long getKafkaCommandsReceived() {
+        return kafkaCommandsReceived.get();
+    }
+
+    public static long getKafkaCommandsFailed() {
+        return kafkaCommandsFailed.get();
     }
 
     public static double getReceiveRate() {

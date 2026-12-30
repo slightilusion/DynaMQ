@@ -37,7 +37,9 @@ public class InMemoryRedisAPI {
     }
 
     private final ConcurrentHashMap<String, Entry> store = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Set<String>> sets = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, List<String>> publishedMessages = new ConcurrentHashMap<>();
+    private final Object luaLock = new Object();
     private final AtomicLong nowMillis = new AtomicLong(System.currentTimeMillis());
     private final AtomicInteger evalCount = new AtomicInteger(0);
     private final RedisAPI proxy;
@@ -99,6 +101,11 @@ public class InMemoryRedisAPI {
 
     public List<String> getPublishedMessages(String channel) {
         return publishedMessages.getOrDefault(channel, Collections.emptyList());
+    }
+
+    public Set<String> getSetMembers(String key) {
+        Set<String> s = sets.get(key);
+        return s != null ? new LinkedHashSet<>(s) : Collections.emptySet();
     }
 
     private Entry getLiveEntry(String key) {
@@ -201,13 +208,59 @@ public class InMemoryRedisAPI {
                     }
                     return Future.succeededFuture(multi(List.of(bulkString("0"), multi(matched))));
                 }
-                case "sadd":
-                case "srem":
+                case "sadd": {
+                    List<String> list = (List<String>) args[0];
+                    String key = list.get(0);
+                    Set<String> set = sets.computeIfAbsent(key, k -> ConcurrentHashMap.newKeySet());
+                    int added = 0;
+                    for (int i = 1; i < list.size(); i++) {
+                        if (set.add(list.get(i))) {
+                            added++;
+                        }
+                    }
+                    return Future.succeededFuture(integer(added));
+                }
+                case "srem": {
+                    List<String> list = (List<String>) args[0];
+                    String key = list.get(0);
+                    Set<String> set = sets.get(key);
+                    int removed = 0;
+                    if (set != null) {
+                        for (int i = 1; i < list.size(); i++) {
+                            if (set.remove(list.get(i))) {
+                                removed++;
+                            }
+                        }
+                    }
+                    return Future.succeededFuture(integer(removed));
+                }
+                case "expire": {
+                    List<String> list = (List<String>) args[0];
+                    String key = list.get(0);
+                    long seconds = Long.parseLong(list.get(1));
+                    Entry e = getLiveEntry(key);
+                    if (e != null) {
+                        e.expiresAtMillis = seconds > 0 ? nowMillis.get() + seconds * 1000L : -1;
+                        return Future.succeededFuture(integer(1));
+                    }
+                    return Future.succeededFuture(integer(0));
+                }
                 case "hset":
                 case "hdel": {
                     return Future.succeededFuture(integer(1));
                 }
-                case "smembers":
+                case "smembers": {
+                    String key = (String) args[0];
+                    Set<String> set = sets.get(key);
+                    if (set == null || set.isEmpty()) {
+                        return Future.succeededFuture(multi(List.of()));
+                    }
+                    List<Response> items = new ArrayList<>();
+                    for (String member : set) {
+                        items.add(bulkString(member));
+                    }
+                    return Future.succeededFuture(multi(items));
+                }
                 case "hgetall": {
                     return Future.succeededFuture(multi(List.of()));
                 }
@@ -248,74 +301,115 @@ public class InMemoryRedisAPI {
         }
 
         private Future<Response> handleEval(List<String> evalArgs) {
-            String script = evalArgs.get(0);
-            String key = evalArgs.get(2);
+            synchronized (luaLock) {
+                String script = evalArgs.get(0);
+                String key = evalArgs.get(2);
 
-            if (script.contains("redis.call('del', KEYS[1])") && script.contains("redis.call('get', KEYS[1])")) {
-                // Compare-and-delete
-                String expected = evalArgs.get(3);
-                Entry e = getLiveEntry(key);
-                if (e != null && expected.equals(e.value)) {
+                if (script.contains("redis.call('srem', KEYS[2], ARGV[2])")
+                        && script.contains("redis.call('get', KEYS[3])")) {
+                    // Atomic failover claim: KEYS[1]=connKey, KEYS[2]=activeConnectionsKey, KEYS[3]=lwtKey
+                    // ARGV[1]=expectedConnVal, ARGV[2]=clientId
+                    String connKey = evalArgs.get(2);
+                    String activeSetKey = evalArgs.get(3);
+                    String lwtKey = evalArgs.get(4);
+                    String expectedConnVal = evalArgs.get(5);
+                    String clientId = evalArgs.get(6);
+
+                    Entry connEntry = getLiveEntry(connKey);
+                    if (connEntry == null || !expectedConnVal.equals(connEntry.value)) {
+                        return Future.succeededFuture(multi(List.of(integer(0), bulkString(""))));
+                    }
+                    store.remove(connKey);
+                    Set<String> activeSet = sets.get(activeSetKey);
+                    if (activeSet != null) {
+                        activeSet.remove(clientId);
+                    }
+                    Entry lwtEntry = getLiveEntry(lwtKey);
+                    if (lwtEntry != null && lwtEntry.value != null) {
+                        store.remove(lwtKey);
+                        return Future.succeededFuture(multi(List.of(integer(1), bulkString(lwtEntry.value))));
+                    }
+                    return Future.succeededFuture(multi(List.of(integer(1), bulkString(""))));
+                }
+
+                if (script.contains("string.find(val") && script.contains("connectionId")) {
+                    // Compare-and-delete LWT by connectionId
+                    String expectedConnId = evalArgs.get(3);
+                    Entry e = getLiveEntry(key);
+                    if (e != null && e.value != null
+                            && e.value.contains("\"connectionId\":\"" + expectedConnId + "\"")) {
+                        store.remove(key);
+                        return Future.succeededFuture(integer(1));
+                    }
+                    return Future.succeededFuture(integer(0));
+                }
+
+                if (script.contains("redis.call('del', KEYS[1])") && script.contains("redis.call('get', KEYS[1])")) {
+                    // Compare-and-delete
+                    String expected = evalArgs.get(3);
+                    Entry e = getLiveEntry(key);
+                    if (e != null && expected.equals(e.value)) {
+                        store.remove(key);
+                        return Future.succeededFuture(integer(1));
+                    }
+                    return Future.succeededFuture(integer(0));
+                }
+
+                if (script.contains("redis.call('expire', KEYS[1]") && script.contains("redis.call('get', KEYS[1])")) {
+                    // Compare-and-expire
+                    String expected = evalArgs.get(3);
+                    long ttlSeconds = Long.parseLong(evalArgs.get(4));
+                    Entry e = getLiveEntry(key);
+                    if (e != null && expected.equals(e.value)) {
+                        e.expiresAtMillis = nowMillis.get() + ttlSeconds * 1000L;
+                        return Future.succeededFuture(integer(1));
+                    }
+                    return Future.succeededFuture(integer(0));
+                }
+
+                if (script.contains("RPUSH") && script.contains("LTRIM")) {
+                    // Bounded FIFO enqueue + EXPIRE
+                    String item = evalArgs.get(3);
+                    int maxLen = Integer.parseInt(evalArgs.get(4));
+                    long ttlSeconds = Long.parseLong(evalArgs.get(5));
+                    Entry e = getLiveEntry(key);
+                    if (e == null || e.list == null) {
+                        e = new Entry(new ArrayList<>(), -1);
+                        store.put(key, e);
+                    }
+                    int len;
+                    synchronized (e.list) {
+                        e.list.add(item);
+                        if (maxLen > 0 && e.list.size() > maxLen) {
+                            int excess = e.list.size() - maxLen;
+                            e.list.subList(0, excess).clear();
+                        }
+                        len = e.list.size();
+                    }
+                    if (ttlSeconds > 0) {
+                        e.expiresAtMillis = nowMillis.get() + ttlSeconds * 1000L;
+                    }
+                    return Future.succeededFuture(integer(len));
+                }
+
+                if (script.contains("LRANGE") && script.contains("DEL")) {
+                    // Atomic FIFO drain
+                    Entry e = getLiveEntry(key);
                     store.remove(key);
-                    return Future.succeededFuture(integer(1));
-                }
-                return Future.succeededFuture(integer(0));
-            }
-
-            if (script.contains("redis.call('expire', KEYS[1]") && script.contains("redis.call('get', KEYS[1])")) {
-                // Compare-and-expire
-                String expected = evalArgs.get(3);
-                long ttlSeconds = Long.parseLong(evalArgs.get(4));
-                Entry e = getLiveEntry(key);
-                if (e != null && expected.equals(e.value)) {
-                    e.expiresAtMillis = nowMillis.get() + ttlSeconds * 1000L;
-                    return Future.succeededFuture(integer(1));
-                }
-                return Future.succeededFuture(integer(0));
-            }
-
-            if (script.contains("RPUSH") && script.contains("LTRIM")) {
-                // Bounded FIFO enqueue + EXPIRE
-                String item = evalArgs.get(3);
-                int maxLen = Integer.parseInt(evalArgs.get(4));
-                long ttlSeconds = Long.parseLong(evalArgs.get(5));
-                Entry e = getLiveEntry(key);
-                if (e == null || e.list == null) {
-                    e = new Entry(new ArrayList<>(), -1);
-                    store.put(key, e);
-                }
-                int len;
-                synchronized (e.list) {
-                    e.list.add(item);
-                    if (maxLen > 0 && e.list.size() > maxLen) {
-                        int excess = e.list.size() - maxLen;
-                        e.list.subList(0, excess).clear();
+                    if (e == null || e.list == null) {
+                        return Future.succeededFuture(multi(Collections.emptyList()));
                     }
-                    len = e.list.size();
-                }
-                if (ttlSeconds > 0) {
-                    e.expiresAtMillis = nowMillis.get() + ttlSeconds * 1000L;
-                }
-                return Future.succeededFuture(integer(len));
-            }
-
-            if (script.contains("LRANGE") && script.contains("DEL")) {
-                // Atomic FIFO drain
-                Entry e = getLiveEntry(key);
-                store.remove(key);
-                if (e == null || e.list == null) {
-                    return Future.succeededFuture(multi(Collections.emptyList()));
-                }
-                List<Response> items = new ArrayList<>();
-                synchronized (e.list) {
-                    for (String s : e.list) {
-                        items.add(bulkString(s));
+                    List<Response> items = new ArrayList<>();
+                    synchronized (e.list) {
+                        for (String s : e.list) {
+                            items.add(bulkString(s));
+                        }
                     }
+                    return Future.succeededFuture(multi(items));
                 }
-                return Future.succeededFuture(multi(items));
-            }
 
-            throw new UnsupportedOperationException("Unsupported Lua script in InMemoryRedisAPI: " + script);
+                throw new UnsupportedOperationException("Unsupported Lua script in InMemoryRedisAPI: " + script);
+            }
         }
     }
 

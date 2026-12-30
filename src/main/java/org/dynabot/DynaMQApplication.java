@@ -19,6 +19,8 @@ import io.vertx.micrometer.MicrometerMetricsOptions;
 import io.vertx.micrometer.VertxPrometheusOptions;
 import io.vertx.spi.cluster.hazelcast.HazelcastClusterManager;
 import lombok.extern.slf4j.Slf4j;
+import org.dynabot.acl.AclProvider;
+import org.dynabot.acl.RedisAclProvider;
 import org.dynabot.admin.AdminApiVerticle;
 import org.dynabot.cluster.ClusterConfigLoader;
 import org.dynabot.cluster.ClusterMessageRouter;
@@ -27,8 +29,11 @@ import org.dynabot.config.AppConfig;
 import org.dynabot.kafka.KafkaCommandConsumer;
 import org.dynabot.metrics.MetricsVerticle;
 import org.dynabot.mqtt.MqttBrokerVerticle;
+import org.dynabot.mqtt.delivery.OutboundMessageDelivery;
+import org.dynabot.mqtt.handler.PublishHandler;
 import org.dynabot.retain.RedisRetainMessageStore;
 import org.dynabot.retain.RetainMessageStore;
+import org.dynabot.session.OfflineMessageStore;
 import org.dynabot.session.RedisSessionManager;
 import org.dynabot.session.ResilientRedisClient;
 import org.dynabot.session.SessionManager;
@@ -52,6 +57,9 @@ public class DynaMQApplication {
     private static SubscriptionManager sharedSubscriptionManager;
     private static ClusterMessageRouter sharedClusterRouter;
     private static RetainMessageStore sharedRetainMessageStore;
+    private static AclProvider sharedAclProvider;
+    private static OfflineMessageStore sharedOfflineMessageStore;
+    private static PublishHandler failoverPublishHandler;
     private static KafkaCommandConsumer kafkaCommandConsumer;
     private static String metricsDeploymentId;
     private static String mqttDeploymentId;
@@ -132,6 +140,9 @@ public class DynaMQApplication {
         }
         if (sharedRetainMessageStore instanceof RedisRetainMessageStore) {
             ((RedisRetainMessageStore) sharedRetainMessageStore).stop();
+        }
+        if (sharedAclProvider instanceof RedisAclProvider) {
+            ((RedisAclProvider) sharedAclProvider).stop();
         }
         return shutdownAsync(vertx, kafkaCommandConsumer, nodeHealthMonitor, sharedSessionManager, deploymentIds);
     }
@@ -262,20 +273,19 @@ public class DynaMQApplication {
                 .compose(v -> deployMqttBrokerVerticles().onSuccess(id -> mqttDeploymentId = id))
                 .compose(v -> deployAdminApiVerticle().onSuccess(id -> adminDeploymentId = id))
                 .onSuccess(v -> {
-                    // Start NodeHealthMonitor for cluster node registration (reusing shared SessionManager)
+                    // Start NodeHealthMonitor for cluster node registration and failover LWT delivery
                     if (appConfig.isClusterEnabled() && appConfig.isRedisEnabled()) {
-                        nodeHealthMonitor = new NodeHealthMonitor(vertx, appConfig, sharedSessionManager);
+                        NodeHealthMonitor.WillMessagePublisher willPublisher = failoverPublishHandler != null
+                                ? failoverPublishHandler::publishInternal
+                                : null;
+                        nodeHealthMonitor = new NodeHealthMonitor(vertx, appConfig, sharedSessionManager, willPublisher);
                         nodeHealthMonitor.start();
-                        log.info("NodeHealthMonitor started for cluster node registration");
+                        log.info("NodeHealthMonitor started for cluster node registration and failover LWT delivery");
                     }
 
-                    // Start single node-level KafkaCommandConsumer when Kafka is enabled
-                    if (appConfig.isKafkaEnabled()) {
-                        kafkaCommandConsumer = new KafkaCommandConsumer(vertx, appConfig, sharedSessionManager);
-                        kafkaCommandConsumer.start()
-                                .onSuccess(ignored -> log.info("KafkaCommandConsumer started (single instance per node)"))
-                                .onFailure(err -> log.error("Failed to start KafkaCommandConsumer: {}", err.getMessage()));
-                    }
+                    // Start single node-level KafkaCommandConsumer when Kafka and its consumer are enabled
+                    kafkaCommandConsumer = startKafkaCommandConsumer(
+                            vertx, appConfig, sharedSessionManager, sharedClusterRouter);
 
                     logStartupComplete();
                 })
@@ -292,8 +302,46 @@ public class DynaMQApplication {
         sharedClusterRouter = new ClusterMessageRouter(
                 vertx, sharedSessionManager, sharedSubscriptionManager, appConfig);
         sharedRetainMessageStore = RetainMessageStore.create(vertx, appConfig);
+        sharedAclProvider = AclProvider.create(vertx, appConfig);
+        sharedOfflineMessageStore = OfflineMessageStore.create(vertx, appConfig);
+        failoverPublishHandler = new PublishHandler(
+                sharedSessionManager,
+                sharedSubscriptionManager,
+                sharedRetainMessageStore,
+                sharedClusterRouter,
+                sharedAclProvider,
+                new OutboundMessageDelivery(sharedSessionManager, appConfig),
+                sharedOfflineMessageStore,
+                null);
 
-        log.info("Initialized node-shared SessionManager, SubscriptionManager, ClusterMessageRouter, and RetainMessageStore");
+        log.info("Initialized node-shared SessionManager, SubscriptionManager, ClusterMessageRouter, RetainMessageStore, and failover PublishHandler");
+    }
+
+    /**
+     * Conditionally create and start the single node-level KafkaCommandConsumer.
+     * Returns null when Kafka or the Kafka command consumer is disabled in configuration.
+     */
+    static KafkaCommandConsumer startKafkaCommandConsumer(
+            Vertx targetVertx,
+            AppConfig config,
+            SessionManager sessionManager,
+            ClusterMessageRouter clusterRouter) {
+        if (config == null || !config.isKafkaEnabled() || !config.isKafkaConsumerEnabled()) {
+            log.info("KafkaCommandConsumer is disabled (kafka.enabled={}, kafka.consumer.enabled={})",
+                    config != null && config.isKafkaEnabled(),
+                    config != null && config.isKafkaConsumerEnabled());
+            return null;
+        }
+        try {
+            KafkaCommandConsumer consumer = KafkaCommandConsumer.create(targetVertx, config, sessionManager, clusterRouter);
+            consumer.start()
+                    .onSuccess(ignored -> log.info("KafkaCommandConsumer started (single instance per node)"))
+                    .onFailure(err -> log.error("Failed to start KafkaCommandConsumer: {}", err.getMessage()));
+            return consumer;
+        } catch (Exception e) {
+            log.error("Failed to initialize KafkaCommandConsumer: {}", e.getMessage(), e);
+            return null;
+        }
     }
 
     public static SubscriptionManager createSharedSubscriptionManager(Vertx vertx, AppConfig config) {

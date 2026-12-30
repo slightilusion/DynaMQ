@@ -178,6 +178,15 @@ public class InMemoryRedisAPI {
                             List<String> evalArgs = (List<String>) args[0];
                             String script = evalArgs.get(0);
                             String key = evalArgs.get(2);
+                            if (script.contains("string.find(val") && script.contains("connectionId")) {
+                                String expectedConnId = evalArgs.get(3);
+                                String current = strings.get(key);
+                                if (current != null && current.contains("\"connectionId\":\"" + expectedConnId + "\"")) {
+                                    strings.remove(key);
+                                    return Future.succeededFuture(NumberType.create(1));
+                                }
+                                return Future.succeededFuture(NumberType.create(0));
+                            }
                             if (script.contains("redis.call('del', KEYS[1])")
                                     && script.contains("redis.call('get', KEYS[1])")) {
                                 String expected = evalArgs.get(3);

@@ -60,6 +60,11 @@ public class DisconnectHandler {
                     }
 
                     // Handle Will message: publish on abnormal disconnect, clear on graceful disconnect
+                    Future<Void> clearWillFuture = sessionManager.clearWillMessage(clientId, session.getConnectionId())
+                            .recover(err -> {
+                                log.warn("Failed to clear persisted Will for {}: {}", clientId, err.getMessage());
+                                return Future.succeededFuture();
+                            });
                     Future<Void> willFuture = Future.succeededFuture();
                     if (abnormal && session.getWillMessage() != null) {
                         ClientSession.WillMessage will = session.getWillMessage();
@@ -88,7 +93,7 @@ public class DisconnectHandler {
                         MetricsVerticle.decrementSubscriptions(removedSubscriptions);
                     }
 
-                    return Future.all(willFuture, sessionFuture).mapEmpty();
+                    return Future.all(clearWillFuture, willFuture, sessionFuture).mapEmpty();
                 });
     }
 

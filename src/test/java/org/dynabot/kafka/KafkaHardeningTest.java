@@ -212,4 +212,102 @@ class KafkaHardeningTest {
 
         assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));
     }
+
+    @Test
+    void commandConsumerStartStopAndIdempotentCloseLifecycle(Vertx vertx, VertxTestContext testContext)
+            throws Throwable {
+        java.util.concurrent.atomic.AtomicInteger subscribeCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.atomic.AtomicInteger closeCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.atomic.AtomicReference<java.util.Set<String>> subscribedTopics =
+                new java.util.concurrent.atomic.AtomicReference<>();
+
+        @SuppressWarnings("unchecked")
+        io.vertx.kafka.client.consumer.KafkaConsumer<String, String> fakeConsumer =
+                (io.vertx.kafka.client.consumer.KafkaConsumer<String, String>) Proxy.newProxyInstance(
+                        io.vertx.kafka.client.consumer.KafkaConsumer.class.getClassLoader(),
+                        new Class<?>[] { io.vertx.kafka.client.consumer.KafkaConsumer.class },
+                        (proxy, method, args) -> switch (method.getName()) {
+                            case "handler", "exceptionHandler" -> proxy;
+                            case "subscribe" -> {
+                                subscribeCalls.incrementAndGet();
+                                subscribedTopics.set((java.util.Set<String>) args[0]);
+                                yield Future.succeededFuture();
+                            }
+                            case "close" -> {
+                                closeCalls.incrementAndGet();
+                                yield Future.succeededFuture();
+                            }
+                            default -> null;
+                        });
+
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("redis", new JsonObject().put("enabled", false))
+                        .put("kafka", new JsonObject()
+                                .put("enabled", true)
+                                .put("topic-prefix", "iot.")))));
+        SessionManager sessionManager = SessionManager.create(vertx, config);
+
+        KafkaCommandConsumer consumer = new KafkaCommandConsumer(vertx, config, sessionManager, fakeConsumer);
+        assertFalse(consumer.isRunning());
+
+        consumer.start()
+                .compose(v -> {
+                    testContext.verify(() -> {
+                        assertTrue(consumer.isRunning());
+                        assertEquals(1, subscribeCalls.get());
+                        assertTrue(subscribedTopics.get().contains("dynamq.commands"));
+                        assertTrue(subscribedTopics.get().contains("iot.commands"));
+                    });
+                    // Calling start() a second time is a no-op
+                    return consumer.start();
+                })
+                .compose(v -> {
+                    testContext.verify(() -> assertEquals(1, subscribeCalls.get()));
+                    return consumer.stop();
+                })
+                .compose(v -> {
+                    testContext.verify(() -> {
+                        assertFalse(consumer.isRunning());
+                        assertEquals(1, closeCalls.get());
+                    });
+                    // Calling stop() a second time is idempotent
+                    return consumer.stop();
+                })
+                .onComplete(testContext.succeeding(v -> testContext.verify(() -> {
+                    assertEquals(1, closeCalls.get(), "close() must only be called once");
+                    testContext.completeNow();
+                })));
+
+        assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void commandConsumerTracksFailedCommandsOnInvalidPayload(Vertx vertx) {
+        MetricsVerticle.resetInMemoryMetrics();
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("redis", new JsonObject().put("enabled", false))
+                        .put("kafka", new JsonObject().put("enabled", true)))));
+        SessionManager sessionManager = SessionManager.create(vertx, config);
+        KafkaCommandConsumer consumer = new KafkaCommandConsumer(vertx, config, sessionManager, null);
+
+        @SuppressWarnings("unchecked")
+        KafkaConsumerRecord<String, String> badRecord = (KafkaConsumerRecord<String, String>) Proxy.newProxyInstance(
+                KafkaConsumerRecord.class.getClassLoader(),
+                new Class<?>[] { KafkaConsumerRecord.class },
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "topic" -> "dynamq.commands";
+                    case "value" -> "not-json";
+                    case "partition" -> 0;
+                    case "offset" -> 1L;
+                    default -> null;
+                });
+
+        consumer.handleMessage(badRecord);
+        assertEquals(1L, consumer.getCommandsReceived());
+        assertEquals(1L, consumer.getCommandsFailed());
+        assertEquals(1L, MetricsVerticle.getKafkaCommandsReceived());
+        assertEquals(1L, MetricsVerticle.getKafkaCommandsFailed());
+    }
 }
