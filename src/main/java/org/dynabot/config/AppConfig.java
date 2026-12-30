@@ -20,6 +20,8 @@ import java.util.function.Function;
 @Getter
 public class AppConfig {
 
+    public static final int MIN_ADMIN_API_KEY_LENGTH = 32;
+
     private final JsonObject config;
 
     // Server configuration
@@ -293,10 +295,25 @@ public class AppConfig {
     }
 
     private void validateSecurityConfig() {
-        if (adminAuthEnabled && (adminApiKey == null || adminApiKey.isBlank())) {
+        if (adminAuthEnabled) {
+            if (adminApiKey == null || adminApiKey.isBlank()) {
+                throw new IllegalStateException(
+                        "Admin API authentication is enabled (dynamq.admin.auth.enabled=true) but no API key is configured. "
+                                + "Set ADMIN_API_KEY or dynamq.admin.auth.api-key to a secret of at least "
+                                + MIN_ADMIN_API_KEY_LENGTH + " characters.");
+            }
+            if (adminApiKey.trim().length() < MIN_ADMIN_API_KEY_LENGTH) {
+                throw new IllegalStateException(
+                        "Admin API key must be at least " + MIN_ADMIN_API_KEY_LENGTH
+                                + " characters when dynamq.admin.auth.enabled=true. "
+                                + "Set ADMIN_API_KEY or dynamq.admin.auth.api-key to a stronger secret.");
+            }
+        }
+
+        if (adminCorsAllowedOrigins.contains("*")) {
             throw new IllegalStateException(
-                    "Admin API authentication is enabled (dynamq.admin.auth.enabled=true) but no API key is configured. "
-                            + "Set ADMIN_API_KEY or dynamq.admin.auth.api-key.");
+                    "Wildcard CORS origin '*' is not allowed in dynamq.admin.cors.allowed-origins. "
+                            + "Configure explicit trusted origins or leave empty for same-origin only.");
         }
 
         if (!allowInsecureDefaults) {
@@ -330,21 +347,26 @@ public class AppConfig {
             rawOrigins = admin.getValue("cors-allowed-origins");
         }
 
-        if (rawOrigins == null) {
-            return Collections.emptyList();
+        List<String> origins = new ArrayList<>();
+        if (rawOrigins != null) {
+            if (rawOrigins instanceof JsonArray) {
+                JsonArray arr = (JsonArray) rawOrigins;
+                for (int i = 0; i < arr.size(); i++) {
+                    Object item = arr.getValue(i);
+                    if (item != null) {
+                        addResolvedOrigins(origins, item.toString());
+                    }
+                }
+            } else {
+                addResolvedOrigins(origins, rawOrigins.toString());
+            }
         }
 
-        List<String> origins = new ArrayList<>();
-        if (rawOrigins instanceof JsonArray) {
-            JsonArray arr = (JsonArray) rawOrigins;
-            for (int i = 0; i < arr.size(); i++) {
-                Object item = arr.getValue(i);
-                if (item != null) {
-                    addResolvedOrigins(origins, item.toString());
-                }
+        if (origins.isEmpty()) {
+            String fallbackEnv = envLookup.apply("ADMIN_CORS_ORIGINS");
+            if (fallbackEnv != null && !fallbackEnv.isBlank()) {
+                addResolvedOrigins(origins, fallbackEnv);
             }
-        } else {
-            addResolvedOrigins(origins, rawOrigins.toString());
         }
 
         return Collections.unmodifiableList(origins);

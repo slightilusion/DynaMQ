@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.*;
 @ExtendWith(VertxExtension.class)
 class AdminAuthHandlerTest {
 
-    private static final String VALID_API_KEY = "test-admin-api-key-987654";
+    private static final String VALID_API_KEY = "test-admin-api-key-0123456789abcdef";
 
     private HttpServer server;
     private int port;
