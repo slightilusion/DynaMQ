@@ -80,6 +80,24 @@ public class OutboundMessageDelivery {
      * @return true if the message was written or queued; false if dropped due to backpressure or full queue
      */
     public boolean deliver(ClientSession session, String topic, Buffer payload, int qos, boolean retain) {
+        return deliver(session, topic, payload, qos, retain, null);
+    }
+
+    /**
+     * Deliver a message to a target client session, invoking {@code onAccepted} strictly before
+     * writing to the network endpoint (or immediately upon queueing) so outbound counters are
+     * visible before any subscriber can observe the delivered frame.
+     *
+     * @param session    Target client session
+     * @param topic      MQTT topic
+     * @param payload    Message payload
+     * @param qos        Effective QoS (0, 1, or 2)
+     * @param retain     Retain flag (must be false for live deliveries, true for retained deliveries on subscribe)
+     * @param onAccepted Optional callback invoked when the message is accepted for delivery/queueing
+     * @return true if the message was written or queued; false if dropped due to backpressure or full queue
+     */
+    public boolean deliver(ClientSession session, String topic, Buffer payload, int qos, boolean retain,
+            Runnable onAccepted) {
         if (session == null || topic == null) {
             return false;
         }
@@ -97,6 +115,9 @@ public class OutboundMessageDelivery {
                 return false;
             }
             session.getConsecutiveBackpressureDrops().set(0);
+            if (onAccepted != null) {
+                onAccepted.run();
+            }
             writeToEndpoint(session, endpoint, topic, safePayload, MqttQoS.AT_MOST_ONCE, false, retain, 0);
             log.trace("Delivered QoS 0 to {}: topic={}, retain={}", session.getClientId(), topic, retain);
             return true;
@@ -107,10 +128,17 @@ public class OutboundMessageDelivery {
                     && !isBackpressured(session)
                     && session.getInflightCount() < maxInflightMessages) {
                 session.getConsecutiveBackpressureDrops().set(0);
+                if (onAccepted != null) {
+                    onAccepted.run();
+                }
                 sendTrackedQoSMessage(session, topic, safePayload.getBytes(), qos, retain);
                 return true;
             } else if (session.isConnected() || !session.isCleanSession()) {
-                return enqueueMessage(session, topic, safePayload.getBytes(), qos, retain);
+                boolean queued = enqueueMessage(session, topic, safePayload.getBytes(), qos, retain);
+                if (queued && onAccepted != null) {
+                    onAccepted.run();
+                }
+                return queued;
             } else {
                 log.trace("Dropping QoS {} message for disconnected clean session {}: topic={}",
                         qos, session.getClientId(), topic);

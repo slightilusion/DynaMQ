@@ -213,4 +213,45 @@ class OutboundBackpressureTest {
             ctx.completeNow();
         }));
     }
+
+    @Test
+    void invokesOnAcceptedBeforeEndpointPublishAndSkipsWhenDropped() {
+        LocalSessionManager sessionManager = new LocalSessionManager();
+        AppConfig config = buildConfig(10, 10, 1, 10);
+        OutboundMessageDelivery delivery = new OutboundMessageDelivery(sessionManager, config);
+
+        List<String> events = new ArrayList<>();
+        List<Promise<Integer>> pending = new ArrayList<>();
+        MqttEndpoint endpoint = (MqttEndpoint) Proxy.newProxyInstance(
+                MqttEndpoint.class.getClassLoader(),
+                new Class<?>[]{MqttEndpoint.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "clientIdentifier" -> "order-client";
+                    case "isConnected" -> true;
+                    case "publish" -> {
+                        events.add("publish:" + args[0]);
+                        Promise<Integer> p = Promise.promise();
+                        pending.add(p);
+                        yield p.future();
+                    }
+                    default -> null;
+                });
+
+        ClientSession session = ClientSession.builder()
+                .clientId("order-client")
+                .cleanSession(true)
+                .endpoint(endpoint)
+                .build();
+        session.ensureInitialized();
+
+        // First QoS 0 write is accepted: onAccepted must execute strictly before endpoint.publish
+        assertTrue(delivery.deliver(session, "sensors/1", Buffer.buffer("a"), 0, false,
+                () -> events.add("accepted:sensors/1")));
+        assertEquals(List.of("accepted:sensors/1", "publish:sensors/1"), events);
+
+        // Second QoS 0 write is dropped under backpressure: onAccepted must NOT execute
+        assertFalse(delivery.deliver(session, "sensors/2", Buffer.buffer("b"), 0, false,
+                () -> events.add("accepted:sensors/2")));
+        assertEquals(List.of("accepted:sensors/1", "publish:sensors/1"), events);
+    }
 }

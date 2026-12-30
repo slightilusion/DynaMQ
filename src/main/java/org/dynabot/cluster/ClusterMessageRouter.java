@@ -286,8 +286,8 @@ public class ClusterMessageRouter {
      */
     private void deliverToClient(ClientSession session, String topic, byte[] payload, int qos, boolean retain) {
         Runnable doDeliver = () -> session.runOnContext(() -> {
-            if (outboundDelivery.deliver(session, topic, Buffer.buffer(payload), qos, false)) {
-                MetricsVerticle.incrementMessagesSent();
+            if (outboundDelivery.deliver(session, topic, Buffer.buffer(payload), qos, false,
+                    MetricsVerticle::incrementMessagesSent)) {
                 log.debug("Delivered message to {}: topic={}", session.getClientId(), topic);
             }
         });

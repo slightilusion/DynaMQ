@@ -159,8 +159,8 @@ public class KafkaCommandConsumer {
 
                         if (session.isConnected() && session.getEndpoint() != null) {
                             session.runOnContext(() -> {
-                                if (outboundDelivery.deliver(session, topic, payload, qos, false)) {
-                                    MetricsVerticle.incrementMessagesSent();
+                                if (outboundDelivery.deliver(session, topic, payload, qos, false,
+                                        MetricsVerticle::incrementMessagesSent)) {
                                     log.info("Delivered command to {}: topic={}, qos={}, size={}",
                                             clientId, topic, qos, payload.length());
                                 }
