@@ -48,10 +48,10 @@ class AdminControllerTest {
             redis.api().set(List.of("dynamq:subscriptions:" + cid, subsJson.encode()));
         }
 
-        AppConfig config = new AppConfig(new JsonObject()
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
                 .put("dynamq", new JsonObject()
                         .put("redis", new JsonObject().put("enabled", true))
-                        .put("cluster", new JsonObject().put("node-name", "node-1"))));
+                        .put("cluster", new JsonObject().put("node-name", "node-1")))));
 
         AdminController controller = new AdminController(vertx, config, redis.api(), null);
 

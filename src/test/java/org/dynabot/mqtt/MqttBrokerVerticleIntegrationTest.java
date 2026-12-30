@@ -46,7 +46,7 @@ class MqttBrokerVerticleIntegrationTest {
     @Test
     void endToEndQoS2AndRetainFlagAcrossLiveClusterDirectAndRetainedPaths(Vertx vertx, VertxTestContext ctx) throws Exception {
         int port = findFreePort();
-        DeploymentOptions options = new DeploymentOptions().setConfig(brokerConfig(port));
+        DeploymentOptions options = new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(brokerConfig(port)));
 
         CopyOnWriteArrayList<String> liveEvents = new CopyOnWriteArrayList<>();
         CopyOnWriteArrayList<Boolean> liveRetainFlags = new CopyOnWriteArrayList<>();
@@ -129,7 +129,7 @@ class MqttBrokerVerticleIntegrationTest {
     @Test
     void inboundPubrelDoesNotCollideWithOutboundPendingQoS2SamePacketId(Vertx vertx, VertxTestContext ctx) throws Exception {
         int port = findFreePort();
-        DeploymentOptions options = new DeploymentOptions().setConfig(brokerConfig(port));
+        DeploymentOptions options = new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(brokerConfig(port)));
 
         CopyOnWriteArrayList<String> receivedByDual = new CopyOnWriteArrayList<>();
 

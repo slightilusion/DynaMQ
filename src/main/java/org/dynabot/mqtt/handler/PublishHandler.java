@@ -307,10 +307,12 @@ public class PublishHandler {
                                         return;
                                     }
                                     // MQTT 3.1.1 Section 3.3.1.3: live forwarded messages must always have retain=false
-                                    outboundDelivery.deliver(session, topic, payload, qos, false);
-                                    if (session.getEndpoint() != null && session.getEndpoint().isConnected()) {
-                                        MetricsVerticle.incrementMessagesSent();
-                                    }
+                                    session.runOnContext(() -> {
+                                        outboundDelivery.deliver(session, topic, payload, qos, false);
+                                        if (session.getEndpoint() != null && session.getEndpoint().isConnected()) {
+                                            MetricsVerticle.incrementMessagesSent();
+                                        }
+                                    });
                                     log.trace("Delivered to local {}: topic={}, qos={}", clientId, topic, qos);
                                 })
                                 .onFailure(err -> log.warn("ACL check failed during delivery to {}: {}",

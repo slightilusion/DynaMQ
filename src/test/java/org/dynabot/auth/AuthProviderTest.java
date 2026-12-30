@@ -64,7 +64,7 @@ class AuthProviderTest {
                                                 .put("username", "legacy-bob")
                                                 .put("password", "bob-plaintext"))))));
 
-        SimpleAuthProvider provider = new SimpleAuthProvider(vertx, new AppConfig(cfg));
+        SimpleAuthProvider provider = new SimpleAuthProvider(vertx, new AppConfig(org.dynabot.TestConfigs.withTestSecurity(cfg)));
 
         // Zero plaintext stored in memory; legacy-bob was refused
         assertEquals(aliceHash, provider.getStoredHash("alice"));
@@ -101,7 +101,7 @@ class AuthProviderTest {
                                                 .put("username", "migrated-user")
                                                 .put("password", "legacy-secret"))))));
 
-        SimpleAuthProvider provider = new SimpleAuthProvider(vertx, new AppConfig(cfg));
+        SimpleAuthProvider provider = new SimpleAuthProvider(vertx, new AppConfig(org.dynabot.TestConfigs.withTestSecurity(cfg)));
 
         String stored = provider.getStoredHash("migrated-user");
         assertNotNull(stored);
@@ -129,7 +129,7 @@ class AuthProviderTest {
                         .put("allow-legacy-plaintext", false)
                         .put("bcrypt-cost", 4)));
 
-        RedisAuthProvider provider = new RedisAuthProvider(vertx, fakeRedis, new AppConfig(cfg));
+        RedisAuthProvider provider = new RedisAuthProvider(vertx, fakeRedis, new AppConfig(org.dynabot.TestConfigs.withTestSecurity(cfg)));
 
         AtomicBoolean ranOnEventLoop = new AtomicBoolean(true);
 
@@ -169,7 +169,7 @@ class AuthProviderTest {
                         .put("provider", "redis")
                         .put("allow-legacy-plaintext", false)
                         .put("bcrypt-cost", 4)));
-        RedisAuthProvider strictProvider = new RedisAuthProvider(vertx, fakeRedis, new AppConfig(strictCfg));
+        RedisAuthProvider strictProvider = new RedisAuthProvider(vertx, fakeRedis, new AppConfig(org.dynabot.TestConfigs.withTestSecurity(strictCfg)));
 
         JsonObject migrateCfg = new JsonObject().put("dynamq", new JsonObject()
                 .put("auth", new JsonObject()
@@ -177,7 +177,7 @@ class AuthProviderTest {
                         .put("provider", "redis")
                         .put("allow-legacy-plaintext", true)
                         .put("bcrypt-cost", 4)));
-        RedisAuthProvider migrateProvider = new RedisAuthProvider(vertx, fakeRedis, new AppConfig(migrateCfg));
+        RedisAuthProvider migrateProvider = new RedisAuthProvider(vertx, fakeRedis, new AppConfig(org.dynabot.TestConfigs.withTestSecurity(migrateCfg)));
 
         // 1. Strict mode rejects legacy plaintext in Redis
         strictProvider.authenticate("c1", "olduser", "old-plaintext-pass")

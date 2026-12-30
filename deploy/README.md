@@ -95,7 +95,7 @@ docker compose build --no-cache
 | `ADMIN_PORT` | `8080` | Admin REST API port (overrides `dynamq.admin.port`) |
 | `REDIS_HOST` | From `dynamq.redis.connection-string` (`localhost`) | Overrides the host in the Redis connection URI while preserving credentials |
 | `REDIS_PORT` | From `dynamq.redis.connection-string` (`6379`) | Overrides the port in the Redis connection URI |
-| `ADMIN_API_KEY` | `dynamq-admin-secret-key` | API key required in `X-API-Key` for `/api/admin/*` routes |
+| `ADMIN_API_KEY` | `""` (required when admin auth is enabled) | API key required in `X-API-Key` for `/api/admin/*` routes |
 | `JAVA_OPTS` | See `deploy/Dockerfile` | JVM heap, GC, and Hazelcast config flags |
 
 #### Admin UI (`admin-ui`)
@@ -103,4 +103,4 @@ docker compose build --no-cache
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `VITE_API_BASE` | `""` (same-origin `/api/` proxy) | Runtime Admin API base URL injected into `/config.js` at container startup |
-| `VITE_API_KEY` | `dynamq-admin-secret-key` | Optional runtime Admin API key injected into `/config.js` at container startup |
+| `VITE_API_KEY` | `""` (optional) | Optional runtime Admin API key injected into `/config.js` at container startup |

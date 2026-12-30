@@ -106,6 +106,7 @@ class ClusteredRoutingTest {
                                 .put("port", mqttPort)
                                 .put("verticle-instances", VERTICLE_INSTANCES))
                         .put("auth", new JsonObject().put("enabled", false))
+                        .put("acl", new JsonObject().put("enabled", false))
                         .put("cluster", new JsonObject()
                                 .put("enabled", true)
                                 .put("type", "hazelcast")
@@ -120,7 +121,7 @@ class ClusteredRoutingTest {
             ClusterMessageRouter router) {
         DeploymentOptions options = new DeploymentOptions()
                 .setInstances(VERTICLE_INSTANCES)
-                .setConfig(rawConfig);
+                .setConfig(org.dynabot.TestConfigs.withTestSecurity(rawConfig));
         return vertx.deployVerticle(
                 () -> new MqttBrokerVerticle(sessionManager, subscriptionManager, router),
                 options);
@@ -159,8 +160,8 @@ class ClusteredRoutingTest {
 
                     JsonObject cfgA = createClusterNodeConfig(mqttPortA, "node-A");
                     JsonObject cfgB = createClusterNodeConfig(mqttPortB, "node-B");
-                    AppConfig appCfgA = new AppConfig(cfgA);
-                    AppConfig appCfgB = new AppConfig(cfgB);
+                    AppConfig appCfgA = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(cfgA));
+                    AppConfig appCfgB = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(cfgB));
 
                     SessionManager smA = SessionManager.create(nodeAVertx, appCfgA);
                     SubscriptionManager subA = SubscriptionManager.create(nodeAVertx);

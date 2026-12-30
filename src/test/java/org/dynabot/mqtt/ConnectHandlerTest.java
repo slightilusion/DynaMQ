@@ -30,7 +30,7 @@ class ConnectHandlerTest {
                 .put("dynamq", new JsonObject()
                         .put("mqtt", new JsonObject()
                                 .put("keep-alive-max", keepAliveMax)));
-        AppConfig config = new AppConfig(root);
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(root));
         return new ConnectHandler(
                 vertx,
                 new LocalSessionManager(),

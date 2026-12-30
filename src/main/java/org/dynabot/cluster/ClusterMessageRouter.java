@@ -12,7 +12,10 @@ import io.vertx.mqtt.MqttEndpoint;
 import io.vertx.redis.client.RedisAPI;
 import io.vertx.redis.client.RedisConnection;
 import lombok.extern.slf4j.Slf4j;
+import org.dynabot.acl.AclProvider;
 import org.dynabot.config.AppConfig;
+import org.dynabot.metrics.MetricsVerticle;
+import org.dynabot.mqtt.delivery.OutboundMessageDelivery;
 import org.dynabot.session.ClientSession;
 import org.dynabot.session.ResilientRedisClient;
 import org.dynabot.session.SessionManager;
@@ -50,6 +53,20 @@ public class ClusterMessageRouter {
     private volatile RedisConnection pubsubConnection;
     private ObjectMapper objectMapper;
     private final List<MessageConsumer<?>> eventBusConsumers = new ArrayList<>();
+    private volatile AclProvider aclProvider;
+    private volatile OutboundMessageDelivery outboundDelivery;
+
+    public void setAclProvider(AclProvider aclProvider) {
+        this.aclProvider = aclProvider;
+    }
+
+    public void setOutboundDelivery(OutboundMessageDelivery outboundDelivery) {
+        this.outboundDelivery = outboundDelivery;
+    }
+
+    public ClusterMessageRouter(Vertx vertx, SessionManager sessionManager, AppConfig config) {
+        this(vertx, sessionManager, null, config);
+    }
 
     public ClusterMessageRouter(Vertx vertx, SessionManager sessionManager, SubscriptionManager subscriptionManager,
             AppConfig config) {
@@ -196,6 +213,18 @@ public class ClusterMessageRouter {
                     deliverLocally(clientId, topic, payload != null ? payload : new byte[0], qos, false);
                 });
         eventBusConsumers.add(deliverConsumer);
+
+        MessageConsumer<JsonObject> localPublishConsumer = vertx.eventBus()
+                .<JsonObject>consumer("mqtt.local.publish", message -> {
+                    JsonObject body = message.body();
+                    String topic = body.getString("topic");
+                    byte[] payload = body.getBinary("payload");
+                    int qos = body.getInteger("qos", 0);
+                    String excludeClientId = body.getString("excludeClientId");
+                    handleBroadcastMessage(topic, payload != null ? payload : new byte[0], qos, false,
+                            excludeClientId);
+                });
+        eventBusConsumers.add(localPublishConsumer);
     }
 
     /**
@@ -253,7 +282,14 @@ public class ClusterMessageRouter {
      * Deliver message to a local client on its owning Vert.x event loop context
      */
     private void deliverToClient(ClientSession session, String topic, byte[] payload, int qos, boolean retain) {
-        session.runOnContext(() -> {
+        Runnable doDeliver = () -> session.runOnContext(() -> {
+            OutboundMessageDelivery delivery = this.outboundDelivery;
+            if (delivery != null) {
+                delivery.deliver(session, topic, Buffer.buffer(payload), qos, false);
+                MetricsVerticle.incrementMessagesSent();
+                log.debug("Delivered message to {}: topic={}", session.getClientId(), topic);
+                return;
+            }
             MqttEndpoint endpoint = session.getEndpoint();
             if (endpoint != null && endpoint.isConnected()) {
                 int messageId = qos > 0 ? session.nextMessageId() : 0;
@@ -263,12 +299,29 @@ public class ClusterMessageRouter {
                         Buffer.buffer(payload),
                         MqttQoS.valueOf(qos),
                         false,
-                        retain,
+                        false,
                         messageId);
+                MetricsVerticle.incrementMessagesSent();
 
                 log.debug("Delivered message to {}: topic={}", session.getClientId(), topic);
             }
         });
+
+        AclProvider acl = this.aclProvider;
+        if (acl != null) {
+            acl.checkPermission(session.getClientId(), session.getUsername(), AclProvider.ACTION_SUBSCRIBE, topic)
+                    .onSuccess(allowed -> {
+                        if (Boolean.TRUE.equals(allowed)) {
+                            doDeliver.run();
+                        } else {
+                            log.debug("ACL denied delivery to {} on topic {}", session.getClientId(), topic);
+                        }
+                    })
+                    .onFailure(err -> log.warn("ACL check failed for delivery to {} on topic {}: {}",
+                            session.getClientId(), topic, err.getMessage()));
+        } else {
+            doDeliver.run();
+        }
     }
 
     /**

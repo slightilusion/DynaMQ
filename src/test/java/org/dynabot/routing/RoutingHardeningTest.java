@@ -64,9 +64,9 @@ class RoutingHardeningTest {
     void sameNodeRouteManagerReloadsOnSyncMessageAndAtomicallySwapsCache(Vertx vertx, VertxTestContext testContext)
             throws Throwable {
         FakeRedisSupport.InMemoryRedis redis = new FakeRedisSupport.InMemoryRedis();
-        AppConfig config = new AppConfig(new JsonObject()
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
                 .put("cluster", new JsonObject().put("node-name", "node-1"))
-                .put("redis", new JsonObject().put("enabled", true)));
+                .put("redis", new JsonObject().put("enabled", true))));
 
         // Both instances share the EXACT same nodeId ("node-1"), simulating AdminApiVerticle and MqttBrokerVerticle
         RouteManager adminManager = new RouteManager(vertx, config, redis.api());

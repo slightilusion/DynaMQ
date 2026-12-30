@@ -174,6 +174,22 @@ public class InMemoryRedisAPI {
                         }
                         case "publish":
                             return Future.succeededFuture(NumberType.create(1));
+                        case "eval": {
+                            List<String> evalArgs = (List<String>) args[0];
+                            String script = evalArgs.get(0);
+                            String key = evalArgs.get(2);
+                            if (script.contains("redis.call('del', KEYS[1])")
+                                    && script.contains("redis.call('get', KEYS[1])")) {
+                                String expected = evalArgs.get(3);
+                                String current = strings.get(key);
+                                if (expected != null && expected.equals(current)) {
+                                    strings.remove(key);
+                                    return Future.succeededFuture(NumberType.create(1));
+                                }
+                                return Future.succeededFuture(NumberType.create(0));
+                            }
+                            return Future.succeededFuture(NumberType.create(0));
+                        }
                         default:
                             throw new UnsupportedOperationException("Unimplemented RedisAPI method: " + name);
                     }

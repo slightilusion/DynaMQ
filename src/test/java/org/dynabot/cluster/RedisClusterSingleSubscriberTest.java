@@ -274,6 +274,7 @@ class RedisClusterSingleSubscriberTest {
                                 .put("port", mqttPort)
                                 .put("verticle-instances", VERTICLE_INSTANCES))
                         .put("auth", new JsonObject().put("enabled", false))
+                        .put("acl", new JsonObject().put("enabled", false))
                         .put("cluster", new JsonObject()
                                 .put("enabled", true)
                                 .put("type", "hazelcast")
@@ -283,7 +284,7 @@ class RedisClusterSingleSubscriberTest {
                                 .put("connection-string", "redis://127.0.0.1:" + redisPort))
                         .put("kafka", new JsonObject().put("enabled", false))
                         .put("metrics", new JsonObject().put("enabled", false)));
-        AppConfig appConfig = new AppConfig(rawConfig);
+        AppConfig appConfig = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(rawConfig));
 
         int numSubs = 4;
         Map<String, AtomicInteger> receivedCounts = new ConcurrentHashMap<>();
@@ -305,7 +306,7 @@ class RedisClusterSingleSubscriberTest {
 
                     DeploymentOptions options = new DeploymentOptions()
                             .setInstances(VERTICLE_INSTANCES)
-                            .setConfig(rawConfig);
+                            .setConfig(org.dynabot.TestConfigs.withTestSecurity(rawConfig));
 
                     return vertx.deployVerticle(
                             () -> new MqttBrokerVerticle(sessionManager, subscriptionManager, clusterRouter),

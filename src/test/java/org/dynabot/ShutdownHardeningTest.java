@@ -25,10 +25,10 @@ class ShutdownHardeningTest {
     void nodeHealthMonitorStopReturnsFutureAndAwaitsRedisUnregistration(Vertx vertx, VertxTestContext testContext)
             throws Throwable {
         FakeRedisSupport.InMemoryRedis redis = new FakeRedisSupport.InMemoryRedis();
-        AppConfig config = new AppConfig(new JsonObject()
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
                 .put("dynamq", new JsonObject()
                         .put("cluster", new JsonObject().put("node-name", "node-shutdown-test"))
-                        .put("redis", new JsonObject().put("enabled", false))));
+                        .put("redis", new JsonObject().put("enabled", false)))));
 
         SessionManager sessionManager = SessionManager.create(vertx, config);
         NodeHealthMonitor monitor = new NodeHealthMonitor(vertx, config, sessionManager, redis.api());
@@ -58,10 +58,10 @@ class ShutdownHardeningTest {
             throws Throwable {
         Vertx dedicatedVertx = Vertx.vertx();
         FakeRedisSupport.InMemoryRedis redis = new FakeRedisSupport.InMemoryRedis();
-        AppConfig config = new AppConfig(new JsonObject()
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
                 .put("dynamq", new JsonObject()
                         .put("cluster", new JsonObject().put("node-name", "node-app-shutdown"))
-                        .put("redis", new JsonObject().put("enabled", false))));
+                        .put("redis", new JsonObject().put("enabled", false)))));
 
         SessionManager sessionManager = SessionManager.create(dedicatedVertx, config);
         NodeHealthMonitor monitor = new NodeHealthMonitor(dedicatedVertx, config, sessionManager, redis.api());

@@ -68,10 +68,10 @@ class MetricsVerticleTest {
                         .put("kafka", new JsonObject().put("enabled", false))
                         .put("metrics", new JsonObject().put("enabled", true).put("port", metricsPort).put("path", "/metrics")));
 
-        AppConfig appConfig = new AppConfig(config);
+        AppConfig appConfig = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(config));
         HealthProbeService probeService = new HealthProbeService(metricsVertx, appConfig);
 
-        metricsVertx.deployVerticle(new MetricsVerticle(probeService), new DeploymentOptions().setConfig(config))
+        metricsVertx.deployVerticle(new MetricsVerticle(probeService), new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(config)))
                 .compose(id -> {
                     MetricsVerticle.incrementActiveConnections();
                     MetricsVerticle.incrementRejectedConnections();
@@ -147,7 +147,7 @@ class MetricsVerticleTest {
                         .put("kafka", new JsonObject().put("enabled", true).put("bootstrap-servers", "localhost:9092"))
                         .put("metrics", new JsonObject().put("enabled", true).put("port", metricsPort).put("path", "/metrics")));
 
-        AppConfig appConfig = new AppConfig(config);
+        AppConfig appConfig = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(config));
         AtomicBoolean redisUp = new AtomicBoolean(true);
 
         HealthProbeService probeService = new HealthProbeService(
@@ -164,7 +164,7 @@ class MetricsVerticleTest {
 
         HttpClient client = metricsVertx.createHttpClient();
 
-        metricsVertx.deployVerticle(new MetricsVerticle(probeService), new DeploymentOptions().setConfig(config))
+        metricsVertx.deployVerticle(new MetricsVerticle(probeService), new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(config)))
                 .compose(id -> client.request(HttpMethod.GET, metricsPort, "localhost", "/ready")
                         .compose(req -> req.send().compose(resp -> resp.body().map(b -> new Object[]{resp.statusCode(), b.toJsonObject()}))))
                 .compose(readyUp -> {

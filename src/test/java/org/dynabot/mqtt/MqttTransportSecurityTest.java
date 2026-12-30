@@ -99,7 +99,7 @@ class MqttTransportSecurityTest {
                 .put("redis", new JsonObject().put("enabled", false))
                 .put("kafka", new JsonObject().put("enabled", false)));
 
-        vertx.deployVerticle(new MqttBrokerVerticle(), new DeploymentOptions().setConfig(cfg))
+        vertx.deployVerticle(new MqttBrokerVerticle(), new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(cfg)))
                 .onComplete(testContext.failing(err -> testContext.verify(() -> {
                     assertTrue(err.getMessage().contains("All MQTT listeners"));
                     testContext.completeNow();
@@ -118,7 +118,7 @@ class MqttTransportSecurityTest {
                             .put("client-auth", mode)));
 
             IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
-                    () -> SslConfigHelper.configureTls(new io.vertx.mqtt.MqttServerOptions(), new AppConfig(cfg)));
+                    () -> SslConfigHelper.configureTls(new io.vertx.mqtt.MqttServerOptions(), new AppConfig(org.dynabot.TestConfigs.withTestSecurity(cfg))));
             assertTrue(ex.getMessage().contains("truststore-path"));
         }
     }
@@ -134,7 +134,7 @@ class MqttTransportSecurityTest {
                         .put("protocols", new JsonArray().add("TLSv1.1").add("TLSv1.2"))));
 
         assertThrows(IllegalArgumentException.class,
-                () -> SslConfigHelper.configureTls(new io.vertx.mqtt.MqttServerOptions(), new AppConfig(weakProtoCfg)));
+                () -> SslConfigHelper.configureTls(new io.vertx.mqtt.MqttServerOptions(), new AppConfig(org.dynabot.TestConfigs.withTestSecurity(weakProtoCfg))));
 
         JsonObject wrongPassCfg = new JsonObject().put("dynamq", new JsonObject()
                 .put("ssl", new JsonObject()
@@ -144,7 +144,7 @@ class MqttTransportSecurityTest {
                         .put("key-password", "wrong-password")));
 
         assertThrows(IllegalArgumentException.class,
-                () -> SslConfigHelper.configureTls(new io.vertx.mqtt.MqttServerOptions(), new AppConfig(wrongPassCfg)));
+                () -> SslConfigHelper.configureTls(new io.vertx.mqtt.MqttServerOptions(), new AppConfig(org.dynabot.TestConfigs.withTestSecurity(wrongPassCfg))));
     }
 
     @Test
@@ -178,7 +178,7 @@ class MqttTransportSecurityTest {
                 .put("auth", new JsonObject().put("enabled", false))
                 .put("acl", new JsonObject().put("enabled", false)));
 
-        vertx.deployVerticle(new MqttBrokerVerticle(), new DeploymentOptions().setConfig(cfg))
+        vertx.deployVerticle(new MqttBrokerVerticle(), new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(cfg)))
                 .compose(depId -> {
                     // 1. Plaintext TCP port must NOT be bound
                     NetClient plainClient = vertx.createNetClient(new NetClientOptions().setConnectTimeout(1000));

@@ -36,11 +36,11 @@ class RedisInflightPersistenceTest {
                 .put("max-queued-messages", 100);
         JsonObject redis = new JsonObject().put("enabled", true);
         JsonObject cluster = new JsonObject().put("node-name", "node-a");
-        return new AppConfig(new JsonObject().put("dynamq", new JsonObject()
+        return new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject().put("dynamq", new JsonObject()
                 .put("mqtt", mqtt)
                 .put("redis", redis)
                 .put("cluster", cluster)
-                .put("kafka", new JsonObject().put("enabled", false))));
+                .put("kafka", new JsonObject().put("enabled", false)))));
     }
 
     @Test

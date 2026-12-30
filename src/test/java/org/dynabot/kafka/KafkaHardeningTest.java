@@ -27,11 +27,11 @@ class KafkaHardeningTest {
 
     @Test
     void producerDefaultsEnforceAcksAllIdempotenceAndInFlightLimit() {
-        AppConfig config = new AppConfig(new JsonObject()
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
                 .put("dynamq", new JsonObject()
                         .put("kafka", new JsonObject()
                                 .put("enabled", true)
-                                .put("bootstrap-servers", "localhost:9092"))));
+                                .put("bootstrap-servers", "localhost:9092")))));
 
         assertEquals("all", config.getKafkaProducerAcks());
         assertTrue(config.isKafkaProducerEnableIdempotence());
@@ -68,9 +68,9 @@ class KafkaHardeningTest {
                     }
                 });
 
-        AppConfig config = new AppConfig(new JsonObject()
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
                 .put("dynamq", new JsonObject()
-                        .put("kafka", new JsonObject().put("enabled", true))));
+                        .put("kafka", new JsonObject().put("enabled", true)))));
 
         long beforeGlobalMetric = MetricsVerticle.getKafkaBackpressureRejected();
         KafkaPublisher publisher = new KafkaPublisher(vertx, config, null, fakeProducer);
@@ -91,11 +91,11 @@ class KafkaHardeningTest {
     @Test
     void commandConsumerDeliversCommandToOnlineClientViaEventBus(Vertx vertx, VertxTestContext testContext)
             throws Throwable {
-        AppConfig config = new AppConfig(new JsonObject()
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
                 .put("dynamq", new JsonObject()
                         .put("cluster", new JsonObject().put("node-name", "node-1"))
                         .put("redis", new JsonObject().put("enabled", false))
-                        .put("kafka", new JsonObject().put("enabled", true))));
+                        .put("kafka", new JsonObject().put("enabled", true)))));
 
         SessionManager sessionManager = SessionManager.create(vertx, config);
 

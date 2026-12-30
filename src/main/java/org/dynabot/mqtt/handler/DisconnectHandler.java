@@ -4,6 +4,7 @@ import io.netty.handler.codec.mqtt.MqttQoS;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
+import io.vertx.core.json.JsonObject;
 import io.vertx.mqtt.MqttEndpoint;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.metrics.MetricsVerticle;
@@ -96,7 +97,14 @@ public class DisconnectHandler {
                 session.getClientId(), will.getTopic(), will.getQos(), will.isRetain());
 
         if (publishHandler == null) {
-            log.warn("PublishHandler not configured; cannot publish Will message for {}", session.getClientId());
+            log.warn("PublishHandler not configured; publishing Will message via Event Bus for {}",
+                    session.getClientId());
+            vertx.eventBus().publish("mqtt.will.publish", new JsonObject()
+                    .put("clientId", session.getClientId())
+                    .put("topic", will.getTopic())
+                    .put("payload", will.getPayload())
+                    .put("qos", will.getQos())
+                    .put("retain", will.isRetain()));
             return Future.succeededFuture();
         }
 

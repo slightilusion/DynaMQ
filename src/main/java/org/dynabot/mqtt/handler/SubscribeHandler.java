@@ -35,6 +35,13 @@ public class SubscribeHandler {
 
     public SubscribeHandler(Vertx vertx, SessionManager sessionManager,
             SubscriptionManager subscriptionManager, RetainMessageStore retainMessageStore,
+            AclProvider aclProvider) {
+        this(vertx, sessionManager, subscriptionManager, retainMessageStore, aclProvider,
+                new OutboundMessageDelivery(sessionManager, 20, 1000));
+    }
+
+    public SubscribeHandler(Vertx vertx, SessionManager sessionManager,
+            SubscriptionManager subscriptionManager, RetainMessageStore retainMessageStore,
             AclProvider aclProvider, OutboundMessageDelivery outboundDelivery) {
         this.vertx = vertx;
         this.sessionManager = sessionManager;

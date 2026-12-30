@@ -401,6 +401,10 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         // Initialize ACL provider
         aclProvider = AclProvider.create(vertx, appConfig);
 
+        // Wire ACL and outbound QoS delivery into cluster router
+        clusterRouter.setAclProvider(aclProvider);
+        clusterRouter.setOutboundDelivery(outboundDelivery);
+
         // Initialize shared rate limiter across all verticle instances
         rateLimiter = ConnectionRateLimiter.getSharedInstance(appConfig);
 

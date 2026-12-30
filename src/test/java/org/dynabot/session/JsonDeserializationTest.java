@@ -80,9 +80,15 @@ class JsonDeserializationTest {
         assertEquals(1, restored.getWillMessage().getQos());
         assertTrue(restored.getWillMessage().isRetain());
 
-        assertEquals(1, restored.getPendingQoS1().size());
-        assertEquals(42, restored.getPendingQoS1().get(42).getMessageId());
+        assertFalse(tree.has("pendingQoS1"));
+        assertTrue(restored.getPendingQoS1().isEmpty());
         assertEquals(99, restored.getMessageIdCounter().get());
+
+        // Verify PendingMessage itself round-trips cleanly (persisted in dedicated Redis inflight hashes)
+        String pendingJson = mapper.writeValueAsString(pending1.get(42));
+        ClientSession.PendingMessage restoredPending = mapper.readValue(pendingJson, ClientSession.PendingMessage.class);
+        assertEquals(42, restoredPending.getMessageId());
+        assertEquals("sensors/1/temp", restoredPending.getTopic());
     }
 
     @Test

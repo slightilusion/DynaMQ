@@ -31,12 +31,18 @@ class MetricWiringTest {
 
     @BeforeEach
     void setUp() throws Exception {
+        ConnectionRateLimiter.resetSharedInstance();
         MetricsVerticle.resetInMemoryMetrics();
         registry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
         MetricsVerticle.registerMetrics(registry);
         try (ServerSocket socket = new ServerSocket(0)) {
             mqttPort = socket.getLocalPort();
         }
+    }
+
+    @org.junit.jupiter.api.AfterEach
+    void tearDown() {
+        ConnectionRateLimiter.resetSharedInstance();
     }
 
     @Test
@@ -70,7 +76,7 @@ class MetricWiringTest {
         sub2.publishHandler(msg -> deliveredLatch.countDown());
         sub3.publishHandler(msg -> deliveredLatch.countDown());
 
-        vertx.deployVerticle(new MqttBrokerVerticle(), new DeploymentOptions().setConfig(config))
+        vertx.deployVerticle(new MqttBrokerVerticle(), new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(config)))
                 .compose(id -> Future.all(
                         sub1.connect(mqttPort, "127.0.0.1"),
                         sub2.connect(mqttPort, "127.0.0.1"),
@@ -147,7 +153,7 @@ class MetricWiringTest {
         MqttClient c1 = MqttClient.create(vertx, new MqttClientOptions().setClientId("c-1"));
         MqttClient c2 = MqttClient.create(vertx, new MqttClientOptions().setClientId("c-2"));
 
-        vertx.deployVerticle(new MqttBrokerVerticle(), new DeploymentOptions().setConfig(config))
+        vertx.deployVerticle(new MqttBrokerVerticle(), new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(config)))
                 .compose(id -> c1.connect(mqttPort, "127.0.0.1"))
                 .compose(ack -> c2.connect(mqttPort, "127.0.0.1")
                         .transform(ar -> Future.succeededFuture(ar.failed())))

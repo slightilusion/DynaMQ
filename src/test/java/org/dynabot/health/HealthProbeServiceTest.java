@@ -42,7 +42,7 @@ class HealthProbeServiceTest {
                                     .put("kafka", new JsonObject()
                                             .put("enabled", true)
                                             .put("bootstrap-servers", "127.0.0.1:" + kafkaPort)));
-                    AppConfig appConfig = new AppConfig(config);
+                    AppConfig appConfig = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(config));
                     HealthProbeService service = new HealthProbeService(vertx, appConfig, 1000L, 0L);
 
                     return service.checkHealth()
@@ -72,7 +72,7 @@ class HealthProbeServiceTest {
                         .put("cluster", new JsonObject().put("enabled", false))
                         .put("redis", new JsonObject().put("enabled", true))
                         .put("kafka", new JsonObject().put("enabled", false)));
-        AppConfig appConfig = new AppConfig(config);
+        AppConfig appConfig = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(config));
 
         AtomicInteger probeCalls = new AtomicInteger(0);
         // Probe that never completes to verify bounded timeout
@@ -129,7 +129,7 @@ class HealthProbeServiceTest {
                         .put("admin", new JsonObject()
                                 .put("port", adminPort)
                                 .put("auth", new JsonObject().put("enabled", false))));
-        AppConfig appConfig = new AppConfig(config);
+        AppConfig appConfig = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(config));
 
         AtomicBoolean redisUp = new AtomicBoolean(true);
         AtomicBoolean kafkaUp = new AtomicBoolean(true);
@@ -150,7 +150,7 @@ class HealthProbeServiceTest {
 
         HttpClient client = vertx.createHttpClient();
 
-        vertx.deployVerticle(new AdminApiVerticle(probeService), new DeploymentOptions().setConfig(config))
+        vertx.deployVerticle(new AdminApiVerticle(probeService), new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(config)))
                 // 1. All UP -> 200
                 .compose(id -> client.request(HttpMethod.GET, adminPort, "localhost", "/api/admin/health")
                         .compose(req -> req.send().compose(resp -> resp.body().map(b -> new Object[]{resp.statusCode(), b.toJsonObject()}))))

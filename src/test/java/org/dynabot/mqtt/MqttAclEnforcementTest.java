@@ -76,7 +76,7 @@ class MqttAclEnforcementTest {
                                         .put("allow", true)
                                         .put("priority", 10)))));
 
-        AppConfig config = new AppConfig(cfgJson);
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(cfgJson));
         LocalSessionManager sessionManager = new LocalSessionManager();
         SubscriptionManager subscriptionManager = SubscriptionManager.create(vertx);
         SimpleAclProvider aclProvider = new SimpleAclProvider(config);
@@ -137,7 +137,7 @@ class MqttAclEnforcementTest {
                                         .put("allow", false)
                                         .put("priority", 100)))));
 
-        AppConfig config = new AppConfig(cfgJson);
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(cfgJson));
         LocalSessionManager sessionManager = new LocalSessionManager();
         SubscriptionManager subscriptionManager = SubscriptionManager.create(vertx);
         LocalRetainMessageStore retainStore = new LocalRetainMessageStore();
@@ -293,7 +293,7 @@ class MqttAclEnforcementTest {
 
         List<String> receivedTopics = new CopyOnWriteArrayList<>();
 
-        vertx.deployVerticle(new MqttBrokerVerticle(), new DeploymentOptions().setConfig(cfg))
+        vertx.deployVerticle(new MqttBrokerVerticle(), new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(cfg)))
                 .compose(depId -> {
                     MqttClient client = MqttClient.create(vertx,
                             new MqttClientOptions().setClientId("eb-sub").setCleanSession(true));

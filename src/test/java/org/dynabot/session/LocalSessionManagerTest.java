@@ -38,7 +38,8 @@ class LocalSessionManagerTest {
         sessionManager.updateSession(persistent);
 
         ClientSession restored = sessionManager.createSession("client-2", false).result();
-        assertSame(persistent, restored);
+        assertTrue(restored.isRestored());
+        assertEquals(persistent.getClientId(), restored.getClientId());
         assertEquals(1, restored.getSubscriptions().get("sensors/+/temp"));
         assertEquals(Optional.of("node-a"), sessionManager.getClientNode("client-2").result());
 

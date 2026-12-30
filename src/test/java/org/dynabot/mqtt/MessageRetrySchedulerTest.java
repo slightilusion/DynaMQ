@@ -28,9 +28,9 @@ class MessageRetrySchedulerTest {
                 .put("max-retries", maxRetries)
                 .put("max-inflight-messages", maxInflight)
                 .put("max-queued-messages", 100);
-        return new AppConfig(new JsonObject().put("dynamq", new JsonObject()
+        return new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject().put("dynamq", new JsonObject()
                 .put("mqtt", mqtt)
-                .put("redis", new JsonObject().put("enabled", false))));
+                .put("redis", new JsonObject().put("enabled", false)))));
     }
 
     @Test

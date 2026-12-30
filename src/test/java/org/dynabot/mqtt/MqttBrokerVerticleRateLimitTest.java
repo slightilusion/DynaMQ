@@ -96,11 +96,11 @@ class MqttBrokerVerticleRateLimitTest {
 
         DeploymentOptions options = new DeploymentOptions()
                 .setInstances(2)
-                .setConfig(config);
+                .setConfig(org.dynabot.TestConfigs.withTestSecurity(config));
 
         vertx.deployVerticle(MqttBrokerVerticle.class.getName(), options)
                 .compose(deploymentId -> {
-                    ConnectionRateLimiter limiter = ConnectionRateLimiter.getSharedInstance(new AppConfig(config));
+                    ConnectionRateLimiter limiter = ConnectionRateLimiter.getSharedInstance(new AppConfig(org.dynabot.TestConfigs.withTestSecurity(config)));
                     MqttClient c1 = createClient(vertx, "client-1", 60);
                     MqttClient c2 = createClient(vertx, "client-2", 60);
                     MqttClient c3 = createClient(vertx, "client-3", 60);
@@ -151,9 +151,9 @@ class MqttBrokerVerticleRateLimitTest {
         // Limit of 1 connection total and keep-alive-max of 60
         JsonObject config = brokerConfig(port, 1, 1, 60, false);
 
-        vertx.deployVerticle(MqttBrokerVerticle.class.getName(), new DeploymentOptions().setConfig(config))
+        vertx.deployVerticle(MqttBrokerVerticle.class.getName(), new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(config)))
                 .compose(deploymentId -> {
-                    ConnectionRateLimiter limiter = ConnectionRateLimiter.getSharedInstance(new AppConfig(config));
+                    ConnectionRateLimiter limiter = ConnectionRateLimiter.getSharedInstance(new AppConfig(org.dynabot.TestConfigs.withTestSecurity(config)));
 
                     // First client has invalid keep-alive (120 > 60) -> ConnectHandler fails
                     MqttClient invalidClient = createClient(vertx, "client-invalid-ka", 120);
@@ -186,13 +186,15 @@ class MqttBrokerVerticleRateLimitTest {
         int port = findFreePort();
         JsonObject config = brokerConfig(port, 1, 1, 300, true);
         config.getJsonObject("dynamq").getJsonObject("auth")
+                .put("bcrypt-cost", 4)
                 .put("simple", new JsonObject()
                         .put("users", new io.vertx.core.json.JsonArray()
-                                .add(new JsonObject().put("username", "valid").put("password", "secret"))));
+                                .add(new JsonObject().put("username", "valid")
+                                        .put("password-hash", new org.dynabot.auth.PasswordHasher(4).hash("secret")))));
 
-        vertx.deployVerticle(MqttBrokerVerticle.class.getName(), new DeploymentOptions().setConfig(config))
+        vertx.deployVerticle(MqttBrokerVerticle.class.getName(), new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(config)))
                 .compose(deploymentId -> {
-                    ConnectionRateLimiter limiter = ConnectionRateLimiter.getSharedInstance(new AppConfig(config));
+                    ConnectionRateLimiter limiter = ConnectionRateLimiter.getSharedInstance(new AppConfig(org.dynabot.TestConfigs.withTestSecurity(config)));
 
                     MqttClient badAuthClient = MqttClient.create(vertx, new MqttClientOptions()
                             .setClientId("client-bad-auth")
@@ -241,9 +243,9 @@ class MqttBrokerVerticleRateLimitTest {
         int port = findFreePort();
         JsonObject config = brokerConfig(port, 2, 2, 300, false);
 
-        vertx.deployVerticle(MqttBrokerVerticle.class.getName(), new DeploymentOptions().setConfig(config))
+        vertx.deployVerticle(MqttBrokerVerticle.class.getName(), new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(config)))
                 .compose(deploymentId -> {
-                    ConnectionRateLimiter limiter = ConnectionRateLimiter.getSharedInstance(new AppConfig(config));
+                    ConnectionRateLimiter limiter = ConnectionRateLimiter.getSharedInstance(new AppConfig(org.dynabot.TestConfigs.withTestSecurity(config)));
                     MqttClient c1 = createClient(vertx, "force-client-1", 60);
                     MqttClient c2 = createClient(vertx, "stop-client-2", 60);
 

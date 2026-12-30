@@ -103,11 +103,11 @@ class ResilientRedisClientTest {
 
     @Test
     void getSharedReturnsSingleManagedInstancePerVertx(Vertx vertx) {
-        AppConfig config = new AppConfig(new JsonObject()
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
                 .put("redis", new JsonObject()
                         .put("enabled", true)
                         .put("host", "127.0.0.1")
-                        .put("port", 1)));
+                        .put("port", 1))));
 
         try {
             ResilientRedisClient first = ResilientRedisClient.getShared(vertx, config);

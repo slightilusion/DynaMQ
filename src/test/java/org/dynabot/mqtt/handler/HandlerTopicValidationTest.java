@@ -46,9 +46,9 @@ class HandlerTopicValidationTest {
         sessionManager = new LocalSessionManager();
         subscriptionManager = SubscriptionManager.create(vertx);
         retainStore = new LocalRetainMessageStore();
-        appConfig = new AppConfig(new JsonObject()
+        appConfig = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
                 .put("dynamq", new JsonObject()
-                        .put("kafka", new JsonObject().put("enabled", false))));
+                        .put("kafka", new JsonObject().put("enabled", false)))));
     }
 
     @AfterEach

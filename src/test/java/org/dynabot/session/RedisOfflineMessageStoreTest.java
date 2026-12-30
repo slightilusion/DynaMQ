@@ -18,11 +18,11 @@ class RedisOfflineMessageStoreTest {
     @Test
     void enqueueDrainFifoBoundedAndSetsSessionExpiryTtl(VertxTestContext ctx) {
         InMemoryRedisAPI redis = new InMemoryRedisAPI();
-        AppConfig config = new AppConfig(new JsonObject()
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
                 .put("dynamq", new JsonObject()
                         .put("mqtt", new JsonObject()
                                 .put("session-expiry", 3600)
-                                .put("offline-queue-max-size", 3))));
+                                .put("offline-queue-max-size", 3)))));
 
         RedisOfflineMessageStore store = new RedisOfflineMessageStore(config, redis.api());
         String clientId = "offline-client";

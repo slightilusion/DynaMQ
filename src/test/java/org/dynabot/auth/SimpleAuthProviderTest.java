@@ -14,15 +14,17 @@ class SimpleAuthProviderTest {
 
     @BeforeEach
     void setUp() {
+        PasswordHasher hasher = new PasswordHasher(4);
         JsonObject raw = new JsonObject().put("dynamq", new JsonObject()
                 .put("auth", new JsonObject()
                         .put("enabled", true)
                         .put("provider", "simple")
+                        .put("bcrypt-cost", 4)
                         .put("simple", new JsonObject()
                                 .put("users", new JsonArray()
-                                        .add(new JsonObject().put("username", "alice").put("password", "secret123"))
-                                        .add(new JsonObject().put("username", "device1").put("password", "tok-999"))))));
-        authProvider = new SimpleAuthProvider(new AppConfig(raw));
+                                        .add(new JsonObject().put("username", "alice").put("password-hash", hasher.hash("secret123")))
+                                        .add(new JsonObject().put("username", "device1").put("password-hash", hasher.hash("tok-999")))))));
+        authProvider = new SimpleAuthProvider(new AppConfig(org.dynabot.TestConfigs.withTestSecurity(raw)));
     }
 
     @Test

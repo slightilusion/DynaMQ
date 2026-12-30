@@ -120,7 +120,7 @@ class AclRuleAndProviderTest {
                                         .put("allow", true)
                                         .put("priority", 10)))));
 
-        SimpleAclProvider provider = new SimpleAclProvider(new AppConfig(cfg));
+        SimpleAclProvider provider = new SimpleAclProvider(new AppConfig(org.dynabot.TestConfigs.withTestSecurity(cfg)));
 
         provider.checkPermission("c1", "u1", AclProvider.ACTION_SUBSCRIBE, "#")
                 .compose(allowed -> {
@@ -194,7 +194,7 @@ class AclRuleAndProviderTest {
                         .put("provider", "redis")
                         .put("default-allow", true)));
 
-        RedisAclProvider provider = new RedisAclProvider(vertx, fakeRedis, new AppConfig(cfg), false);
+        RedisAclProvider provider = new RedisAclProvider(vertx, fakeRedis, new AppConfig(org.dynabot.TestConfigs.withTestSecurity(cfg)), false);
         provider.reload().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
 
         AtomicBoolean stop = new AtomicBoolean(false);

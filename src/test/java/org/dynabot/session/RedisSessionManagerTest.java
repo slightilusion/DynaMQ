@@ -78,13 +78,13 @@ class RedisSessionManagerTest {
     }
 
     private AppConfig createConfig(String nodeName, int keepAliveMax, int sessionExpiry) {
-        return new AppConfig(new JsonObject()
+        return new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
                 .put("dynamq", new JsonObject()
                         .put("cluster", new JsonObject().put("node-name", nodeName))
                         .put("mqtt", new JsonObject()
                                 .put("keep-alive-max", keepAliveMax)
                                 .put("session-expiry", sessionExpiry))
-                        .put("redis", new JsonObject().put("enabled", true))));
+                        .put("redis", new JsonObject().put("enabled", true)))));
     }
 
     @Test

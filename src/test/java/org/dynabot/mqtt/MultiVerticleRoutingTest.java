@@ -42,8 +42,14 @@ class MultiVerticleRoutingTest {
     private ClusterMessageRouter clusterRouter;
     private final List<MqttClient> clientsToClose = new ArrayList<>();
 
+    @org.junit.jupiter.api.BeforeEach
+    void setUp() {
+        ConnectionRateLimiter.resetSharedInstance();
+    }
+
     @AfterEach
     void tearDown() {
+        ConnectionRateLimiter.resetSharedInstance();
         for (MqttClient client : clientsToClose) {
             try {
                 if (client.isConnected()) {
@@ -73,6 +79,7 @@ class MultiVerticleRoutingTest {
                                 .put("port", port)
                                 .put("verticle-instances", VERTICLE_INSTANCES))
                         .put("auth", new JsonObject().put("enabled", false))
+                        .put("acl", new JsonObject().put("enabled", false))
                         .put("cluster", new JsonObject()
                                 .put("enabled", false)
                                 .put("node-name", nodeName))
@@ -86,7 +93,7 @@ class MultiVerticleRoutingTest {
             ClusterMessageRouter router) {
         DeploymentOptions options = new DeploymentOptions()
                 .setInstances(VERTICLE_INSTANCES)
-                .setConfig(rawConfig);
+                .setConfig(org.dynabot.TestConfigs.withTestSecurity(rawConfig));
         return vertx.deployVerticle(
                 () -> new MqttBrokerVerticle(sessionManager, subscriptionManager, router),
                 options);
@@ -103,7 +110,7 @@ class MultiVerticleRoutingTest {
     void testSameNodeMultiVerticlePubSubDelivery(Vertx vertx, VertxTestContext testContext) throws Exception {
         int port = findFreePort();
         JsonObject rawConfig = createSingleNodeConfig(port, "node-local");
-        AppConfig appConfig = new AppConfig(rawConfig);
+        AppConfig appConfig = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(rawConfig));
 
         SessionManager sessionManager = SessionManager.create(vertx, appConfig);
         SubscriptionManager subscriptionManager = SubscriptionManager.create(vertx);
@@ -201,7 +208,7 @@ class MultiVerticleRoutingTest {
     void testDuplicateClientReconnectAcrossVerticles(Vertx vertx, VertxTestContext testContext) throws Exception {
         int port = findFreePort();
         JsonObject rawConfig = createSingleNodeConfig(port, "node-dup");
-        AppConfig appConfig = new AppConfig(rawConfig);
+        AppConfig appConfig = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(rawConfig));
 
         SessionManager sessionManager = SessionManager.create(vertx, appConfig);
         SubscriptionManager subscriptionManager = SubscriptionManager.create(vertx);

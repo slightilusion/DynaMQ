@@ -27,9 +27,13 @@ public class OutboundMessageDelivery {
     private final int maxQueuedMessages;
 
     public OutboundMessageDelivery(SessionManager sessionManager, AppConfig config) {
+        this(sessionManager, config.getMaxInflightMessages(), config.getMaxQueuedMessages());
+    }
+
+    public OutboundMessageDelivery(SessionManager sessionManager, int maxInflightMessages, int maxQueuedMessages) {
         this.sessionManager = sessionManager;
-        this.maxInflightMessages = Math.max(1, config.getMaxInflightMessages());
-        this.maxQueuedMessages = Math.max(1, config.getMaxQueuedMessages());
+        this.maxInflightMessages = Math.max(1, maxInflightMessages);
+        this.maxQueuedMessages = Math.max(1, maxQueuedMessages);
     }
 
     /**

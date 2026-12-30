@@ -33,7 +33,7 @@ class SimpleAclProviderTest {
                                         .put("allow", false)
                                         .put("priority", 100)))));
 
-        SimpleAclProvider provider = new SimpleAclProvider(new AppConfig(raw));
+        SimpleAclProvider provider = new SimpleAclProvider(new AppConfig(org.dynabot.TestConfigs.withTestSecurity(raw)));
 
         assertTrue(provider.checkPermission("sensor-1", "user1", AclProvider.ACTION_PUBLISH, "sensors/temp").result());
         assertFalse(provider.checkPermission("guest-1", "user1", AclProvider.ACTION_PUBLISH, "sensors/secret/key").result());
@@ -47,7 +47,7 @@ class SimpleAclProviderTest {
                         .put("enabled", true)
                         .put("default-allow", true)));
 
-        SimpleAclProvider provider = new SimpleAclProvider(new AppConfig(raw));
+        SimpleAclProvider provider = new SimpleAclProvider(new AppConfig(org.dynabot.TestConfigs.withTestSecurity(raw)));
         assertTrue(provider.checkPermission("c1", "u1", AclProvider.ACTION_PUBLISH, "private/data").result());
 
         AclRule denyRule = AclRule.builder()

@@ -182,6 +182,35 @@ public class InMemoryRedisAPI {
                     }
                     return Future.succeededFuture(multi(matched));
                 }
+                case "scan": {
+                    List<String> scanArgs = (List<String>) args[0];
+                    String pattern = "*";
+                    for (int i = 1; i < scanArgs.size() - 1; i++) {
+                        if ("MATCH".equalsIgnoreCase(scanArgs.get(i))) {
+                            pattern = scanArgs.get(i + 1);
+                        }
+                    }
+                    String prefix = pattern.endsWith("*") ? pattern.substring(0, pattern.length() - 1) : pattern;
+                    List<Response> matched = new ArrayList<>();
+                    for (String k : new ArrayList<>(store.keySet())) {
+                        if (getLiveEntry(k) != null) {
+                            if (pattern.endsWith("*") ? k.startsWith(prefix) : k.equals(pattern)) {
+                                matched.add(bulkString(k));
+                            }
+                        }
+                    }
+                    return Future.succeededFuture(multi(List.of(bulkString("0"), multi(matched))));
+                }
+                case "sadd":
+                case "srem":
+                case "hset":
+                case "hdel": {
+                    return Future.succeededFuture(integer(1));
+                }
+                case "smembers":
+                case "hgetall": {
+                    return Future.succeededFuture(multi(List.of()));
+                }
                 case "incr": {
                     String key = (String) args[0];
                     Entry e = getLiveEntry(key);

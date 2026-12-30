@@ -107,17 +107,17 @@ class PersistentSessionLifecycleTest {
     }
 
     private AppConfig createConfig(String nodeName, boolean redisEnabled, boolean clusterEnabled) {
-        return new AppConfig(new JsonObject()
+        return new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
                 .put("dynamq", new JsonObject()
                         .put("cluster", new JsonObject()
                                 .put("enabled", clusterEnabled)
                                 .put("node-name", nodeName))
                         .put("mqtt", new JsonObject()
-                                .put("keep-alive-max", 30)
+                                .put("keep-alive-max", 300)
                                 .put("session-expiry", 3600)
                                 .put("offline-queue-max-size", 100))
                         .put("redis", new JsonObject().put("enabled", redisEnabled))
-                        .put("kafka", new JsonObject().put("enabled", false))));
+                        .put("kafka", new JsonObject().put("enabled", false)))));
     }
 
     @Test
@@ -133,7 +133,7 @@ class PersistentSessionLifecycleTest {
 
         PublishHandler publishHandler = new PublishHandler(
                 vertx, sessionManager, subscriptionManager, config,
-                retainStore, clusterRouter, new NoOpAclProvider(), null, null);
+                retainStore, clusterRouter, new NoOpAclProvider(), null, (OfflineMessageStore) null);
         DisconnectHandler disconnectHandler = new DisconnectHandler(
                 vertx, sessionManager, subscriptionManager, publishHandler);
 
@@ -146,7 +146,7 @@ class PersistentSessionLifecycleTest {
 
         ConcurrentHashMap<String, ClientSession> localSessions = new ConcurrentHashMap<>();
         ConnectHandler connectHandler = new ConnectHandler(
-                vertx, sessionManager, subscriptionManager, config, new NoOpAuthProvider(), null);
+                vertx, sessionManager, subscriptionManager, config, new NoOpAuthProvider(), (OfflineMessageStore) null);
 
         connectHandler.handle(monitorEp.proxy, localSessions)
                 .compose(monSession -> {
@@ -163,7 +163,8 @@ class PersistentSessionLifecycleTest {
                             assertEquals(1, monitorEp.received.size(), "Local subscriber should receive LWT");
                             assertEquals("devices/dev1/status", monitorEp.received.get(0).topic);
                             assertEquals("offline", monitorEp.received.get(0).payload);
-                            assertTrue(monitorEp.received.get(0).retain);
+                            assertFalse(monitorEp.received.get(0).retain,
+                                    "Live LWT delivery to already-subscribed client must have retain=false");
 
                             // Retain store updated
                             assertTrue(optRetained.isPresent(), "Retained LWT must be stored in RetainMessageStore");
@@ -187,11 +188,11 @@ class PersistentSessionLifecycleTest {
 
         PublishHandler publishHandler = new PublishHandler(
                 vertx, sessionManager, subscriptionManager, config,
-                retainStore, null, new NoOpAclProvider(), null, null);
+                retainStore, null, new NoOpAclProvider(), null, (OfflineMessageStore) null);
         DisconnectHandler disconnectHandler = new DisconnectHandler(
                 vertx, sessionManager, subscriptionManager, publishHandler);
         ConnectHandler connectHandler = new ConnectHandler(
-                vertx, sessionManager, subscriptionManager, config, new NoOpAuthProvider(), null);
+                vertx, sessionManager, subscriptionManager, config, new NoOpAuthProvider(), (OfflineMessageStore) null);
 
         FakeEndpoint monitorEp = new FakeEndpoint("monitor-2", true, null);
         MqttWill will = new MqttWill(true, "devices/dev2/status",

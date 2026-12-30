@@ -22,10 +22,10 @@ class RedisRetainMessageStoreTest {
     @Test
     void deserializesAfterLocalCacheEvictionInGetAndGetMatching(Vertx vertx, VertxTestContext ctx) {
         InMemoryRedisAPI redis = new InMemoryRedisAPI();
-        AppConfig config = new AppConfig(new JsonObject()
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
                 .put("dynamq", new JsonObject()
                         .put("cluster", new JsonObject().put("node-name", "node-1"))
-                        .put("redis", new JsonObject().put("enabled", true))));
+                        .put("redis", new JsonObject().put("enabled", true)))));
 
         RedisRetainMessageStore store = new RedisRetainMessageStore(vertx, config, redis.api());
 

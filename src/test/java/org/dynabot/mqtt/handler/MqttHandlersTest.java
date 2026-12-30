@@ -51,7 +51,7 @@ class MqttHandlersTest {
 
     @Test
     void connectHandlerAcceptsValidClientAndCapturesWill(Vertx vertx, VertxTestContext testContext) {
-        AppConfig config = new AppConfig(new JsonObject());
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()));
         LocalSessionManager sessionManager = new LocalSessionManager();
         SubscriptionManager subscriptionManager = SubscriptionManager.create(vertx);
         ConnectHandler handler = new ConnectHandler(vertx, sessionManager, subscriptionManager, config, new NoOpAuthProvider());
@@ -80,7 +80,7 @@ class MqttHandlersTest {
                         .put("simple", new JsonObject()
                                 .put("users", new JsonArray()
                                         .add(new JsonObject().put("username", "alice").put("password", "pass"))))));
-        AppConfig config = new AppConfig(raw);
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(raw));
         AuthProvider authProvider = new SimpleAuthProvider(config);
         LocalSessionManager sessionManager = new LocalSessionManager();
         SubscriptionManager subscriptionManager = SubscriptionManager.create(vertx);
@@ -111,7 +111,7 @@ class MqttHandlersTest {
                                         .put("topic", "admin/#")
                                         .put("allow", false)
                                         .put("priority", 10)))));
-        AppConfig config = new AppConfig(raw);
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(raw));
         LocalSessionManager sessionManager = new LocalSessionManager();
         SubscriptionManager subscriptionManager = SubscriptionManager.create(vertx);
         LocalRetainMessageStore retainStore = new LocalRetainMessageStore();
@@ -151,7 +151,7 @@ class MqttHandlersTest {
     void publishHandlerAcksRoutesAndManagesRetainedMessages(Vertx vertx, VertxTestContext testContext) {
         JsonObject raw = new JsonObject().put("dynamq", new JsonObject()
                 .put("kafka", new JsonObject().put("enabled", false)));
-        AppConfig config = new AppConfig(raw);
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(raw));
         LocalSessionManager sessionManager = new LocalSessionManager();
         SubscriptionManager subscriptionManager = SubscriptionManager.create(vertx);
         LocalRetainMessageStore retainStore = new LocalRetainMessageStore();
@@ -234,7 +234,7 @@ class MqttHandlersTest {
                 .put("auth", new JsonObject().put("enabled", false))
                 .put("acl", new JsonObject().put("enabled", false)));
 
-        vertx.deployVerticle(new MqttBrokerVerticle(), new DeploymentOptions().setConfig(config))
+        vertx.deployVerticle(new MqttBrokerVerticle(), new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(config)))
                 .onComplete(testContext.succeeding(deploymentId -> {
                     MqttClient subscriber = MqttClient.create(vertx, new MqttClientOptions().setClientId("it-sub"));
                     MqttClient publisher = MqttClient.create(vertx, new MqttClientOptions().setClientId("it-pub"));
