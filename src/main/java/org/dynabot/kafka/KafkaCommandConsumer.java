@@ -135,19 +135,31 @@ public class KafkaCommandConsumer {
 
                             // Track pending message for QoS > 0
                             if (qos >= 1) {
+                                ClientSession.DeliveryState state = qos == 1
+                                        ? ClientSession.DeliveryState.WAIT_PUBACK
+                                        : ClientSession.DeliveryState.WAIT_PUBREC;
                                 ClientSession.PendingMessage pending = ClientSession.PendingMessage.builder()
                                         .messageId(messageId)
                                         .topic(topic)
                                         .payload(payload.getBytes())
                                         .qos(qos)
+                                        .retain(false)
+                                        .state(state)
                                         .sentAt(java.time.Instant.now())
                                         .retryCount(0)
+                                        .sequence(session.nextSequence())
                                         .build();
 
                                 if (qos == 1) {
                                     session.getPendingQoS1().put(messageId, pending);
                                 } else if (qos == 2) {
                                     session.getPendingQoS2().put(messageId, pending);
+                                }
+
+                                if (!session.isCleanSession()) {
+                                    sessionManager.savePendingMessage(clientId, pending)
+                                            .onFailure(err -> log.warn("Failed to persist Kafka command message {} for {}: {}",
+                                                    messageId, clientId, err.getMessage()));
                                 }
                             }
 

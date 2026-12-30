@@ -13,6 +13,10 @@ dynamq:
     default-qos: 1
     keep-alive-max: 300
     session-expiry: 86400
+    max-inflight-messages: 20
+    max-queued-messages: 1000
+    retry-interval-ms: 10000
+    max-retries: 3
     
   ssl:
     enabled: false

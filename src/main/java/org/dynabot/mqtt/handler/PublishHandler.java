@@ -11,6 +11,7 @@ import org.dynabot.acl.AclProvider;
 import org.dynabot.cluster.ClusterMessageRouter;
 import org.dynabot.config.AppConfig;
 import org.dynabot.kafka.KafkaPublisher;
+import org.dynabot.mqtt.delivery.OutboundMessageDelivery;
 import org.dynabot.retain.RetainMessageStore;
 import org.dynabot.session.ClientSession;
 import org.dynabot.session.SessionManager;
@@ -33,23 +34,30 @@ public class PublishHandler {
     private final RetainMessageStore retainMessageStore;
     private final ClusterMessageRouter clusterRouter;
     private final AclProvider aclProvider;
+    private final OutboundMessageDelivery outboundDelivery;
 
     public PublishHandler(Vertx vertx, SessionManager sessionManager,
             SubscriptionManager subscriptionManager, AppConfig config,
             RetainMessageStore retainMessageStore, ClusterMessageRouter clusterRouter,
-            AclProvider aclProvider, RouteManager routeManager) {
+            AclProvider aclProvider, RouteManager routeManager,
+            OutboundMessageDelivery outboundDelivery) {
+        this(sessionManager, subscriptionManager, retainMessageStore, clusterRouter, aclProvider,
+                outboundDelivery,
+                config.isKafkaEnabled() ? new KafkaPublisher(vertx, config, routeManager) : null);
+    }
+
+    public PublishHandler(SessionManager sessionManager,
+            SubscriptionManager subscriptionManager,
+            RetainMessageStore retainMessageStore, ClusterMessageRouter clusterRouter,
+            AclProvider aclProvider, OutboundMessageDelivery outboundDelivery,
+            KafkaPublisher kafkaPublisher) {
         this.sessionManager = sessionManager;
         this.subscriptionManager = subscriptionManager;
         this.retainMessageStore = retainMessageStore;
         this.clusterRouter = clusterRouter;
         this.aclProvider = aclProvider;
-
-        // Initialize Kafka publisher if enabled
-        if (config.isKafkaEnabled()) {
-            this.kafkaPublisher = new KafkaPublisher(vertx, config, routeManager);
-        } else {
-            this.kafkaPublisher = null;
-        }
+        this.outboundDelivery = outboundDelivery;
+        this.kafkaPublisher = kafkaPublisher;
     }
 
     /**
@@ -86,12 +94,27 @@ public class PublishHandler {
                         return Future.succeededFuture();
                     }
 
+                    // Deduplicate inbound QoS 2 packets before routing (MQTT 3.1.1 Section 4.3.3)
+                    if (qos == MqttQoS.EXACTLY_ONCE) {
+                        boolean isNew = session.addInboundQoS2(messageId);
+                        if (!isNew) {
+                            log.debug("Duplicate inbound QoS 2 PUBLISH from {}: messageId={}, sending PUBREC only",
+                                    session.getClientId(), messageId);
+                            endpoint.publishReceived(messageId);
+                            return Future.succeededFuture();
+                        }
+                        if (!session.isCleanSession()) {
+                            sessionManager.saveInboundQoS2(session.getClientId(), messageId)
+                                    .onFailure(err -> log.warn("Failed to persist inbound QoS 2 ID {} for {}: {}",
+                                            messageId, session.getClientId(), err.getMessage()));
+                        }
+                    }
+
                     // Handle QoS acknowledgments
                     handleQoSAck(endpoint, qos, messageId);
 
                     // Route to local subscribers
-                    Future<Void> routeFuture = routeToLocalSubscribers(session.getClientId(), topic, payload, qos,
-                            retain);
+                    Future<Void> routeFuture = routeToLocalSubscribers(session.getClientId(), topic, payload, qos);
 
                     // Broadcast to cluster
                     Future<Void> broadcastFuture = clusterRouter != null
@@ -125,7 +148,7 @@ public class PublishHandler {
     }
 
     private Future<Void> routeToLocalSubscribers(String publisherClientId, String topic,
-            Buffer payload, MqttQoS qos, boolean retain) {
+            Buffer payload, MqttQoS qos) {
         Map<String, Integer> subscribers = subscriptionManager.findMatchingSubscribers(topic);
 
         if (subscribers.isEmpty()) {
@@ -144,13 +167,13 @@ public class PublishHandler {
             int subscriberQos = entry.getValue();
             int effectiveQos = Math.min(qos.value(), subscriberQos);
 
-            deliverToLocalSubscriber(subscriberClientId, topic, payload, effectiveQos, retain);
+            deliverToLocalSubscriber(subscriberClientId, topic, payload, effectiveQos);
         }
 
         return Future.succeededFuture();
     }
 
-    private void deliverToLocalSubscriber(String clientId, String topic, Buffer payload, int qos, boolean retain) {
+    private void deliverToLocalSubscriber(String clientId, String topic, Buffer payload, int qos) {
         sessionManager.getSession(clientId)
                 .onSuccess(optSession -> {
                     if (optSession.isPresent()) {
@@ -162,15 +185,9 @@ public class PublishHandler {
                                         log.debug("ACL denied delivery to local {}: topic={}", clientId, topic);
                                         return;
                                     }
-                                    session.runOnContext(() -> {
-                                        MqttEndpoint endpoint = session.getEndpoint();
-                                        if (endpoint != null && endpoint.isConnected()) {
-                                            int messageId = qos > 0 ? session.nextMessageId() : 0;
-                                            endpoint.publish(topic, payload, MqttQoS.valueOf(qos), false, retain,
-                                                    messageId);
-                                            log.trace("Delivered to local {}: topic={}, qos={}", clientId, topic, qos);
-                                        }
-                                    });
+                                    // MQTT 3.1.1 Section 3.3.1.3: live forwarded messages must always have retain=false
+                                    outboundDelivery.deliver(session, topic, payload, qos, false);
+                                    log.trace("Delivered to local {}: topic={}, qos={}", clientId, topic, qos);
                                 })
                                 .onFailure(err -> log.warn("ACL check failed during delivery to {}: {}",
                                         clientId, err.getMessage()));

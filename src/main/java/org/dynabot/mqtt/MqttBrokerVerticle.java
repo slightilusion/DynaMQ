@@ -14,6 +14,7 @@ import org.dynabot.acl.AclProvider;
 import org.dynabot.auth.AuthProvider;
 import org.dynabot.cluster.ClusterMessageRouter;
 import org.dynabot.config.AppConfig;
+import org.dynabot.mqtt.delivery.OutboundMessageDelivery;
 import org.dynabot.mqtt.handler.ConnectHandler;
 import org.dynabot.mqtt.handler.DisconnectHandler;
 import org.dynabot.mqtt.handler.PublishHandler;
@@ -64,6 +65,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     private SessionManager sessionManager;
     private SubscriptionManager subscriptionManager;
     private RetainMessageStore retainMessageStore;
+    private OutboundMessageDelivery outboundDelivery;
     private MessageRetryScheduler retryScheduler;
     private AuthProvider authProvider;
     private ClusterMessageRouter clusterRouter;
@@ -325,8 +327,12 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         // Initialize retain message store
         retainMessageStore = RetainMessageStore.create(vertx, appConfig);
 
-        // Initialize message retry scheduler
-        retryScheduler = new MessageRetryScheduler(vertx, sessionManager, appConfig);
+        // Initialize shared outbound delivery helper
+        outboundDelivery = new OutboundMessageDelivery(sessionManager, appConfig);
+
+        // Initialize message retry scheduler wired to active local sessions
+        retryScheduler = new MessageRetryScheduler(vertx, sessionManager, appConfig,
+                localSessions::values, outboundDelivery);
         retryScheduler.start();
 
         // Initialize auth provider
@@ -354,11 +360,11 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         }
 
         connectHandler = new ConnectHandler(vertx, sessionManager, subscriptionManager, appConfig, authProvider,
-                aclProvider);
+                aclProvider, outboundDelivery);
         publishHandler = new PublishHandler(vertx, sessionManager, subscriptionManager, appConfig, retainMessageStore,
-                clusterRouter, aclProvider, routeManager);
+                clusterRouter, aclProvider, routeManager, outboundDelivery);
         subscribeHandler = new SubscribeHandler(vertx, sessionManager, subscriptionManager, retainMessageStore,
-                aclProvider);
+                aclProvider, outboundDelivery);
         disconnectHandler = new DisconnectHandler(vertx, sessionManager, subscriptionManager);
 
         log.debug("Handlers initialized");
@@ -572,19 +578,35 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         ClientSession.PendingMessage removed = session.getPendingQoS1().remove(messageId);
         if (removed != null) {
             log.debug("QoS 1 message {} acknowledged by {}", messageId, session.getClientId());
+            if (!session.isCleanSession()) {
+                sessionManager.removePendingMessage(session.getClientId(), 1, messageId)
+                        .onFailure(err -> log.warn("Failed to remove persisted QoS 1 message {} for {}: {}",
+                                messageId, session.getClientId(), err.getMessage()));
+            }
+            outboundDelivery.drainQueue(session);
         }
     }
 
     /**
      * Handle PUBREC from client (QoS 2 step 2: client received our message)
-     * We need to send PUBREL in response
+     * Transition pending entry to PUBREC_RECEIVED, refresh timestamp, and emit PUBREL.
      */
     private void handlePubrec(MqttEndpoint endpoint, ClientSession session, int messageId) {
         log.trace("PUBREC from {}: messageId={}", endpoint.clientIdentifier(), messageId);
 
-        // Move from pending QoS 2 outgoing to awaiting PUBCOMP
+        // Transition pending QoS 2 outgoing entry to PUBREC_RECEIVED
         ClientSession.PendingMessage pending = session.getPendingQoS2().get(messageId);
         if (pending != null) {
+            pending.setState(ClientSession.DeliveryState.PUBREC_RECEIVED);
+            pending.setSentAt(java.time.Instant.now());
+            pending.setRetryCount(0);
+
+            if (!session.isCleanSession()) {
+                sessionManager.savePendingMessage(session.getClientId(), pending)
+                        .onFailure(err -> log.warn("Failed to persist PUBREC_RECEIVED state for {} message {}: {}",
+                                session.getClientId(), messageId, err.getMessage()));
+            }
+
             // Send PUBREL (step 3)
             endpoint.publishRelease(messageId);
             log.debug("Sent PUBREL to {}: messageId={}", session.getClientId(), messageId);
@@ -592,24 +614,28 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     }
 
     /**
-     * Handle PUBREL from client (QoS 2 step 3: client releasing message after we
-     * sent PUBREC)
-     * We need to send PUBCOMP and process the message
+     * Handle PUBREL from client (QoS 2 step 3: client releasing inbound message after we sent PUBREC)
+     * Emit PUBCOMP and clear inbound QoS 2 tracking without touching outbound pendingQoS2.
      */
     private void handlePubrel(MqttEndpoint endpoint, ClientSession session, int messageId) {
         log.trace("PUBREL from {}: messageId={}", endpoint.clientIdentifier(), messageId);
 
-        // Send PUBCOMP (step 4) - message delivery complete
+        // Send PUBCOMP (step 4) - inbound message delivery complete
         endpoint.publishComplete(messageId);
 
-        // Remove any pending state for this message
-        session.getPendingQoS2().remove(messageId);
+        // Remove only from inbound QoS 2 tracking (separate from outbound pendingQoS2)
+        boolean removed = session.removeInboundQoS2(messageId);
+        if (removed && !session.isCleanSession()) {
+            sessionManager.removeInboundQoS2(session.getClientId(), messageId)
+                    .onFailure(err -> log.warn("Failed to remove persisted inbound QoS 2 ID {} for {}: {}",
+                            messageId, session.getClientId(), err.getMessage()));
+        }
 
-        log.debug("QoS 2 delivery complete for {}: messageId={}", session.getClientId(), messageId);
+        log.debug("Inbound QoS 2 delivery complete for {}: messageId={}", session.getClientId(), messageId);
     }
 
     /**
-     * Handle PUBCOMP from client (QoS 2 step 4: final acknowledgment)
+     * Handle PUBCOMP from client (QoS 2 step 4: final acknowledgment for outbound QoS 2)
      */
     private void handlePubcomp(MqttEndpoint endpoint, ClientSession session, int messageId) {
         log.trace("PUBCOMP from {}: messageId={}", endpoint.clientIdentifier(), messageId);
@@ -618,6 +644,12 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         ClientSession.PendingMessage removed = session.getPendingQoS2().remove(messageId);
         if (removed != null) {
             log.debug("QoS 2 message {} fully acknowledged by {}", messageId, session.getClientId());
+            if (!session.isCleanSession()) {
+                sessionManager.removePendingMessage(session.getClientId(), 2, messageId)
+                        .onFailure(err -> log.warn("Failed to remove persisted QoS 2 message {} for {}: {}",
+                                messageId, session.getClientId(), err.getMessage()));
+            }
+            outboundDelivery.drainQueue(session);
         }
     }
 }

@@ -10,6 +10,7 @@ import io.vertx.mqtt.messages.MqttUnsubscribeMessage;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.acl.AclProvider;
 import org.dynabot.metrics.MetricsVerticle;
+import org.dynabot.mqtt.delivery.OutboundMessageDelivery;
 import org.dynabot.retain.RetainMessageStore;
 import org.dynabot.retain.RetainedMessage;
 import org.dynabot.session.ClientSession;
@@ -30,15 +31,17 @@ public class SubscribeHandler {
     private final SubscriptionManager subscriptionManager;
     private final RetainMessageStore retainMessageStore;
     private final AclProvider aclProvider;
+    private final OutboundMessageDelivery outboundDelivery;
 
     public SubscribeHandler(Vertx vertx, SessionManager sessionManager,
             SubscriptionManager subscriptionManager, RetainMessageStore retainMessageStore,
-            AclProvider aclProvider) {
+            AclProvider aclProvider, OutboundMessageDelivery outboundDelivery) {
         this.vertx = vertx;
         this.sessionManager = sessionManager;
         this.subscriptionManager = subscriptionManager;
         this.retainMessageStore = retainMessageStore;
         this.aclProvider = aclProvider;
+        this.outboundDelivery = outboundDelivery;
     }
 
     /**
@@ -144,15 +147,13 @@ public class SubscribeHandler {
                                             ? Math.min(retained.getQos(), subscriberQos)
                                             : retained.getQos();
 
-                                    int messageId = effectiveQos > 0 ? session.nextMessageId() : 0;
-
-                                    endpoint.publish(
+                                    // Deliver retained message via shared QoS delivery helper with retain=true
+                                    outboundDelivery.deliver(
+                                            session,
                                             retained.getTopic(),
                                             retained.getPayloadAsBuffer(),
-                                            MqttQoS.valueOf(effectiveQos),
-                                            false, // dup
-                                            true, // retain flag for delivered retained messages
-                                            messageId);
+                                            effectiveQos,
+                                            true);
 
                                     log.debug("Sent retained message to {}: topic={}, qos={}",
                                             session.getClientId(), retained.getTopic(), effectiveQos);

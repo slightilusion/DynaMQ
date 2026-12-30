@@ -34,6 +34,8 @@ public class LocalSessionManager implements SessionManager {
                 log.debug("Removed existing session for client: {}", clientId);
             } else {
                 // Restore existing session
+                existingSession.ensureInitialized();
+                existingSession.setRestored(true);
                 existingSession.setConnectedAt(Instant.now());
                 existingSession.touch();
                 log.debug("Restored existing session for client: {}", clientId);
@@ -45,6 +47,7 @@ public class LocalSessionManager implements SessionManager {
         ClientSession session = ClientSession.builder()
                 .clientId(clientId)
                 .cleanSession(cleanSession)
+                .restored(false)
                 .connectedAt(Instant.now())
                 .lastActivityAt(Instant.now())
                 .subscriptions(new ConcurrentHashMap<>())
@@ -72,10 +75,18 @@ public class LocalSessionManager implements SessionManager {
 
     @Override
     public Future<Void> removeSession(String clientId, boolean permanent) {
-        ClientSession removed = sessions.remove(clientId);
-        if (removed != null) {
-            sessionCount.decrementAndGet();
-            log.debug("Removed session for client: {} (permanent: {})", clientId, permanent);
+        if (permanent) {
+            ClientSession removed = sessions.remove(clientId);
+            if (removed != null) {
+                sessionCount.decrementAndGet();
+                log.debug("Removed session for client: {} (permanent: true)", clientId);
+            }
+        } else {
+            ClientSession session = sessions.get(clientId);
+            if (session != null) {
+                session.setEndpoint(null);
+                log.debug("Marked local session disconnected for client: {} (permanent: false)", clientId);
+            }
         }
         return Future.succeededFuture();
     }
