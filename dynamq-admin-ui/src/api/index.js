@@ -28,6 +28,22 @@ export function clearAdminApiKey() {
     setAdminApiKey('')
 }
 
+export function getApiErrorMessage(error, fallback = '操作失败') {
+    const status = error?.response?.status
+    const serverMsg = error?.response?.data?.message
+    if (status === 403) {
+        return serverMsg
+            ? `权限不足 (${serverMsg})`
+            : '权限不足：当前 API Key 为只读角色 (VIEWER)，无法执行修改操作'
+    }
+    if (status === 401) {
+        return serverMsg
+            ? `认证失败 (${serverMsg})`
+            : '认证失败：请点击左下角配置有效的 Admin API Key'
+    }
+    return serverMsg || fallback || error?.message || '请求失败'
+}
+
 const api = axios.create({
     baseURL: API_BASE,
     timeout: 10000
@@ -131,5 +147,32 @@ export default {
 
     getHealthStatus() {
         return api.get('/api/admin/health')
+    },
+
+    // Retained Messages
+    getRetainedMessages(params = {}) {
+        return api.get('/api/admin/retained', { params })
+    },
+
+    deleteRetainedMessage(topic) {
+        return api.delete('/api/admin/retained', { params: { topic } })
+    },
+
+    // MQTT Users
+    getUsers(params = {}) {
+        return api.get('/api/admin/users', { params })
+    },
+
+    createUser(user) {
+        return api.post('/api/admin/users', user)
+    },
+
+    deleteUser(username) {
+        return api.delete(`/api/admin/users/${encodeURIComponent(username)}`)
+    },
+
+    // Audit Logs
+    getAuditLogs(params = {}) {
+        return api.get('/api/admin/audit', { params })
     }
 }

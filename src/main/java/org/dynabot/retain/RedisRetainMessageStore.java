@@ -30,6 +30,9 @@ public class RedisRetainMessageStore implements RetainMessageStore {
     private static final String RETAIN_SYNC_CHANNEL = "dynamq:retain:sync";
     private static final int SCAN_COUNT = 200;
     private static final int MGET_BATCH_SIZE = 100;
+    private static final int DEFAULT_LIST_LIMIT = 100;
+    private static final int MAX_LIST_LIMIT = 500;
+    private static final int MAX_SCAN_ITERATIONS = 10;
 
     private final Vertx vertx;
     private final ResilientRedisClient redisClient;
@@ -82,9 +85,9 @@ public class RedisRetainMessageStore implements RetainMessageStore {
     }
 
     /**
-     * Package-private constructor for testing with an injected RedisAPI.
+     * Constructor for testing or direct RedisAPI injection.
      */
-    RedisRetainMessageStore(Vertx vertx, AppConfig config, RedisAPI redis) {
+    public RedisRetainMessageStore(Vertx vertx, AppConfig config, RedisAPI redis) {
         this.vertx = vertx;
         this.objectMapper = JsonUtils.getMapper();
         this.nodeId = config.getNodeName();
@@ -352,6 +355,102 @@ public class RedisRetainMessageStore implements RetainMessageStore {
                     }
                     return fetchBatchedMessages(api, keys, end, topicFilter, result);
                 });
+    }
+
+    @Override
+    public Future<RetainedMessagePage> list(String prefix, String cursor, int limit) {
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+
+        String normalizedPrefix = prefix != null ? prefix : "";
+        String startCursor = (cursor == null || cursor.isBlank()) ? "0" : cursor.trim();
+        int cappedLimit = Math.max(1, Math.min(limit <= 0 ? DEFAULT_LIST_LIMIT : limit, MAX_LIST_LIMIT));
+        String pattern = RETAIN_KEY_PREFIX + escapeRedisGlob(normalizedPrefix) + "*";
+
+        return scanRetainKeys(api, pattern, normalizedPrefix, startCursor, cappedLimit, 0, new LinkedHashSet<>())
+                .compose(scanResult -> {
+                    boolean hasMore = !"0".equals(scanResult.nextCursor);
+                    if (scanResult.keys.isEmpty()) {
+                        return Future.succeededFuture(new RetainedMessagePage(List.of(), scanResult.nextCursor, hasMore));
+                    }
+                    return api.mget(scanResult.keys)
+                            .map(mgetResp -> {
+                                List<RetainedMessage> messages = new ArrayList<>();
+                                if (mgetResp != null) {
+                                    for (int i = 0; i < mgetResp.size(); i++) {
+                                        Response value = mgetResp.get(i);
+                                        if (value == null) {
+                                            continue;
+                                        }
+                                        try {
+                                            RetainedMessage message = objectMapper.readValue(
+                                                    value.toString(), RetainedMessage.class);
+                                            if (message.getTopic() != null
+                                                    && (normalizedPrefix.isEmpty()
+                                                            || message.getTopic().startsWith(normalizedPrefix))) {
+                                                messages.add(message);
+                                            }
+                                        } catch (Exception e) {
+                                            log.warn("Failed to deserialize retain message during list: {}", e.getMessage());
+                                        }
+                                    }
+                                }
+                                return new RetainedMessagePage(messages, scanResult.nextCursor, hasMore);
+                            });
+                });
+    }
+
+    private record RetainScanResult(List<String> keys, String nextCursor) {
+    }
+
+    private Future<RetainScanResult> scanRetainKeys(RedisAPI api, String pattern, String prefix,
+            String cursor, int limit, int iteration, Set<String> collected) {
+        int remaining = Math.max(1, limit - collected.size());
+        return api.scan(List.of(cursor, "MATCH", pattern, "COUNT", String.valueOf(remaining)))
+                .compose(scanResponse -> {
+                    if (scanResponse == null || scanResponse.size() < 2) {
+                        return Future.succeededFuture(new RetainScanResult(new ArrayList<>(collected), "0"));
+                    }
+
+                    String nextCursor = scanResponse.get(0).toString();
+                    Response batch = scanResponse.get(1);
+                    if (batch != null) {
+                        for (Response keyResp : batch) {
+                            String key = keyResp.toString();
+                            if (key.startsWith(RETAIN_KEY_PREFIX)) {
+                                String topic = key.substring(RETAIN_KEY_PREFIX.length());
+                                if (prefix.isEmpty() || topic.startsWith(prefix)) {
+                                    collected.add(key);
+                                    if (collected.size() >= limit) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if ("0".equals(nextCursor) || collected.size() >= limit || iteration + 1 >= MAX_SCAN_ITERATIONS) {
+                        return Future.succeededFuture(new RetainScanResult(new ArrayList<>(collected), nextCursor));
+                    }
+                    return scanRetainKeys(api, pattern, prefix, nextCursor, limit, iteration + 1, collected);
+                });
+    }
+
+    private static String escapeRedisGlob(String input) {
+        if (input == null || input.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(input.length());
+        for (int i = 0; i < input.length(); i++) {
+            char c = input.charAt(i);
+            if (c == '*' || c == '?' || c == '[' || c == ']' || c == '\\') {
+                sb.append('\\');
+            }
+            sb.append(c);
+        }
+        return sb.toString();
     }
 
     /**

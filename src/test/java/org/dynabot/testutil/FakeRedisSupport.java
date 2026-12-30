@@ -42,6 +42,7 @@ public final class FakeRedisSupport {
         public final Map<String, String> strings = new ConcurrentHashMap<>();
         public final Map<String, Map<String, String>> hashes = new ConcurrentHashMap<>();
         public final Map<String, Set<String>> sets = new ConcurrentHashMap<>();
+        public final Map<String, List<String>> lists = new ConcurrentHashMap<>();
         public final List<String> commandsExecuted = new CopyOnWriteArrayList<>();
         public final List<String> publishedMessages = new CopyOnWriteArrayList<>();
         public final AtomicInteger scanCallCount = new AtomicInteger(0);
@@ -71,6 +72,75 @@ public final class FakeRedisSupport {
                                 List<String> list = (List<String>) args[0];
                                 strings.put(list.get(0), list.get(1));
                                 return Future.succeededFuture(SimpleStringType.OK);
+                            }
+                            case "setex": {
+                                String key = (String) args[0];
+                                String val = (String) args[2];
+                                strings.put(key, val);
+                                return Future.succeededFuture(SimpleStringType.OK);
+                            }
+                            case "lpush": {
+                                @SuppressWarnings("unchecked")
+                                List<String> listArgs = (List<String>) args[0];
+                                String key = listArgs.get(0);
+                                List<String> target = lists.computeIfAbsent(key,
+                                        k -> Collections.synchronizedList(new ArrayList<>()));
+                                synchronized (target) {
+                                    for (int i = 1; i < listArgs.size(); i++) {
+                                        target.add(0, listArgs.get(i));
+                                    }
+                                    return Future.succeededFuture(NumberType.create(target.size()));
+                                }
+                            }
+                            case "ltrim": {
+                                String key = (String) args[0];
+                                int start = Integer.parseInt((String) args[1]);
+                                int stop = Integer.parseInt((String) args[2]);
+                                List<String> target = lists.get(key);
+                                if (target != null) {
+                                    synchronized (target) {
+                                        int size = target.size();
+                                        if (start < 0) start = Math.max(0, size + start);
+                                        if (stop < 0) stop = size + stop;
+                                        if (start > stop || start >= size) {
+                                            target.clear();
+                                        } else {
+                                            int end = Math.min(stop + 1, size);
+                                            List<String> kept = new ArrayList<>(target.subList(start, end));
+                                            target.clear();
+                                            target.addAll(kept);
+                                        }
+                                    }
+                                }
+                                return Future.succeededFuture(SimpleStringType.OK);
+                            }
+                            case "lrange": {
+                                String key = (String) args[0];
+                                int start = Integer.parseInt((String) args[1]);
+                                int stop = Integer.parseInt((String) args[2]);
+                                List<String> target = lists.get(key);
+                                if (target == null) {
+                                    return Future.succeededFuture(MultiType.create(0, false));
+                                }
+                                synchronized (target) {
+                                    int size = target.size();
+                                    if (start < 0) start = Math.max(0, size + start);
+                                    if (stop < 0) stop = size + stop;
+                                    if (start > stop || start >= size) {
+                                        return Future.succeededFuture(MultiType.create(0, false));
+                                    }
+                                    int end = Math.min(stop + 1, size);
+                                    MultiType multi = MultiType.create(end - start, false);
+                                    for (int i = start; i < end; i++) {
+                                        multi.add(bulk(target.get(i)));
+                                    }
+                                    return Future.succeededFuture(multi);
+                                }
+                            }
+                            case "llen": {
+                                String key = (String) args[0];
+                                List<String> target = lists.get(key);
+                                return Future.succeededFuture(NumberType.create(target != null ? target.size() : 0));
                             }
                             case "mget": {
                                 mgetCallCount.incrementAndGet();

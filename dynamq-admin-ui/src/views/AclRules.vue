@@ -2,7 +2,7 @@
 import { ref, onMounted, computed } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Plus, Key, Delete } from '@element-plus/icons-vue'
-import api from '../api'
+import api, { getApiErrorMessage } from '../api'
 
 const loading = ref(true)
 const rules = ref([])
@@ -37,7 +37,7 @@ const addRule = async () => {
     resetNewRule()
     fetchRules()
   } catch (error) {
-    ElMessage.error('添加规则失败')
+    ElMessage.error(getApiErrorMessage(error, '添加规则失败'))
   }
 }
 
@@ -49,7 +49,7 @@ const deleteRule = async (ruleId) => {
     fetchRules()
   } catch (error) {
     if (error !== 'cancel') {
-      ElMessage.error('删除规则失败')
+      ElMessage.error(getApiErrorMessage(error, '删除规则失败'))
     }
   }
 }
