@@ -2,6 +2,8 @@
 import { RouterView } from 'vue-router'
 import { ref, onMounted } from 'vue'
 import { useTheme } from './composables/useTheme'
+import { getAdminApiKey, setAdminApiKey, clearAdminApiKey } from './api'
+import { ElMessage } from 'element-plus'
 import {
   HomeFilled,
   Monitor,
@@ -13,7 +15,8 @@ import {
   Sunny,
   Moon,
   Fold,
-  Expand
+  Expand,
+  Lock
 } from '@element-plus/icons-vue'
 
 const { isDark, toggleTheme } = useTheme()
@@ -21,12 +24,38 @@ const { isDark, toggleTheme } = useTheme()
 // 侧边栏收缩状态
 const sidebarCollapsed = ref(false)
 
+// 运行时 API Key 配置对话框 (存储在 sessionStorage，不打包进前端资源)
+const apiKeyDialogVisible = ref(false)
+const apiKeyInput = ref('')
+const hasApiKey = ref(false)
+
+const openApiKeyDialog = () => {
+  apiKeyInput.value = getAdminApiKey()
+  apiKeyDialogVisible.value = true
+}
+
+const saveApiKey = () => {
+  setAdminApiKey(apiKeyInput.value)
+  hasApiKey.value = Boolean(getAdminApiKey())
+  apiKeyDialogVisible.value = false
+  ElMessage.success(hasApiKey.value ? 'API Key 已保存到当前会话' : 'API Key 已清除')
+}
+
+const handleClearApiKey = () => {
+  clearAdminApiKey()
+  apiKeyInput.value = ''
+  hasApiKey.value = false
+  apiKeyDialogVisible.value = false
+  ElMessage.info('API Key 已清除')
+}
+
 // 从localStorage读取状态
 onMounted(() => {
   const saved = localStorage.getItem('sidebar-collapsed')
   if (saved !== null) {
     sidebarCollapsed.value = saved === 'true'
   }
+  hasApiKey.value = Boolean(getAdminApiKey())
 })
 
 // 切换收缩状态
@@ -74,6 +103,12 @@ const navItems = [
         </nav>
         
         <div class="sidebar-bottom">
+          <button @click="openApiKeyDialog" class="nav-item" :title="hasApiKey ? '已配置 API Key' : '配置 API Key'">
+            <el-icon :size="20">
+              <Lock />
+            </el-icon>
+            <span v-if="!sidebarCollapsed" class="nav-label">{{ hasApiKey ? 'API Key (已设)' : 'API Key' }}</span>
+          </button>
           <button @click="toggleTheme" class="nav-item" :title="isDark ? '亮色模式' : '暗色模式'">
             <el-icon :size="20">
               <Sunny v-if="isDark" />
@@ -96,6 +131,25 @@ const navItems = [
     <main class="main">
       <RouterView />
     </main>
+
+    <!-- Runtime API Key Dialog (stored in sessionStorage only) -->
+    <el-dialog v-model="apiKeyDialogVisible" title="Admin API Key" width="420px">
+      <p style="margin: 0 0 12px; font-size: 13px; color: var(--text-secondary);">
+        请输入管理员 API Key（仅保存在当前浏览器会话的 sessionStorage 中；若由反向代理注入 X-API-Key，可留空）。
+      </p>
+      <el-input
+        v-model="apiKeyInput"
+        type="password"
+        show-password
+        placeholder="输入 X-API-Key"
+        @keyup.enter="saveApiKey"
+      />
+      <template #footer>
+        <el-button v-if="hasApiKey" @click="handleClearApiKey">清除</el-button>
+        <el-button @click="apiKeyDialogVisible = false">取消</el-button>
+        <el-button type="primary" @click="saveApiKey">保存</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 

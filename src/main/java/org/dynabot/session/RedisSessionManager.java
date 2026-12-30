@@ -8,9 +8,13 @@ import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
 import org.dynabot.util.JsonUtils;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Redis-based distributed session manager.
@@ -23,6 +27,9 @@ public class RedisSessionManager implements SessionManager {
     private static final String CONNECTION_KEY_PREFIX = "dynamq:connection:";
     private static final String SESSION_COUNT_KEY = "dynamq:session:count";
     private static final String KICK_CHANNEL = "dynamq:cluster:kick";
+
+    private static final Pattern FALLBACK_REDIS_URI_PATTERN = Pattern
+            .compile("^(rediss?)://(?:.*@)?(\\[[^\\]]+\\]|[^:/?#\\s@]+)(?::(\\d+))?(?:[/?#].*)?$");
 
     private final Vertx vertx;
     private final AppConfig config;
@@ -48,7 +55,40 @@ public class RedisSessionManager implements SessionManager {
         Redis client = Redis.createClient(vertx, options);
         this.redis = RedisAPI.api(client);
 
-        log.info("Redis session manager initialized: {}", config.getRedisConnectionString());
+        log.info("Redis session manager initialized: {}", sanitizeRedisUri(config.getRedisConnectionString()));
+    }
+
+    /**
+     * Sanitize a Redis connection URI for logging by stripping userinfo credentials,
+     * paths, query parameters, and fragments, keeping only scheme, host, and port.
+     */
+    public static String sanitizeRedisUri(String connectionString) {
+        if (connectionString == null || connectionString.isBlank()) {
+            return "<unconfigured>";
+        }
+
+        String trimmed = connectionString.trim();
+        try {
+            URI uri = new URI(trimmed);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme != null && !scheme.isBlank() && host != null && !host.isBlank()) {
+                int port = uri.getPort();
+                return port != -1 ? scheme + "://" + host + ":" + port : scheme + "://" + host;
+            }
+        } catch (URISyntaxException ignored) {
+            // Fall through to safe regex fallback below
+        }
+
+        Matcher matcher = FALLBACK_REDIS_URI_PATTERN.matcher(trimmed);
+        if (matcher.matches()) {
+            String scheme = matcher.group(1);
+            String host = matcher.group(2);
+            String port = matcher.group(3);
+            return port != null ? scheme + "://" + host + ":" + port : scheme + "://" + host;
+        }
+
+        return "<redacted>";
     }
 
     @Override

@@ -36,7 +36,13 @@ public class DynaMQApplication {
         loadConfiguration(tempVertx)
                 .onSuccess(config -> {
                     tempVertx.close();
-                    appConfig = new AppConfig(config);
+                    try {
+                        appConfig = new AppConfig(config);
+                    } catch (IllegalStateException e) {
+                        log.error("Invalid security configuration: {}", e.getMessage());
+                        System.exit(1);
+                        return;
+                    }
                     startApplication();
                     registerShutdownHook();
                 })
