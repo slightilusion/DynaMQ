@@ -1,6 +1,7 @@
 package org.dynabot.mqtt.handler;
 
 import io.netty.handler.codec.mqtt.MqttConnectReturnCode;
+import io.netty.handler.codec.mqtt.MqttQoS;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.mqtt.MqttEndpoint;
@@ -8,6 +9,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.dynabot.auth.AuthProvider;
 import org.dynabot.config.AppConfig;
 import org.dynabot.session.ClientSession;
+import org.dynabot.session.OfflineMessage;
+import org.dynabot.session.OfflineMessageStore;
 import org.dynabot.session.SessionManager;
 import org.dynabot.subscription.SubscriptionManager;
 
@@ -25,14 +28,22 @@ public class ConnectHandler {
     private final SubscriptionManager subscriptionManager;
     private final AppConfig config;
     private final AuthProvider authProvider;
+    private final OfflineMessageStore offlineMessageStore;
 
     public ConnectHandler(Vertx vertx, SessionManager sessionManager,
             SubscriptionManager subscriptionManager, AppConfig config, AuthProvider authProvider) {
+        this(vertx, sessionManager, subscriptionManager, config, authProvider, null);
+    }
+
+    public ConnectHandler(Vertx vertx, SessionManager sessionManager,
+            SubscriptionManager subscriptionManager, AppConfig config, AuthProvider authProvider,
+            OfflineMessageStore offlineMessageStore) {
         this.vertx = vertx;
         this.sessionManager = sessionManager;
         this.subscriptionManager = subscriptionManager;
         this.config = config;
         this.authProvider = authProvider;
+        this.offlineMessageStore = offlineMessageStore;
     }
 
     /**
@@ -118,15 +129,29 @@ public class ConnectHandler {
                     localSessions.put(clientId, session);
 
                     // Accept connection BEFORE updateSession (in case updateSession is slow/fails)
-                    boolean sessionPresent = !cleanSession && !session.getSubscriptions().isEmpty();
+                    boolean sessionPresent = !cleanSession
+                            && (session.isRestored() || !session.getSubscriptions().isEmpty());
                     endpoint.accept(sessionPresent);
 
-                    log.info("Client connected: {} (sessionPresent: {})", clientId, sessionPresent);
+                    log.info("Client connected: {} (sessionPresent: {}, connectionId: {})",
+                            clientId, sessionPresent, session.getConnectionId());
 
-                    // If session was restored, re-register subscriptions
-                    if (sessionPresent) {
-                        session.getSubscriptions()
-                                .forEach((topic, qos) -> subscriptionManager.addSubscription(clientId, topic, qos));
+                    if (cleanSession) {
+                        subscriptionManager.removeAllSubscriptions(clientId);
+                        if (offlineMessageStore != null) {
+                            offlineMessageStore.clear(clientId);
+                        }
+                    } else {
+                        // If session was restored, re-register subscriptions
+                        if (!session.getSubscriptions().isEmpty()) {
+                            session.getSubscriptions()
+                                    .forEach((topic, qos) -> subscriptionManager.addSubscription(clientId, topic, qos));
+                        }
+
+                        // Drain any queued offline QoS 1/2 messages in FIFO order
+                        if (offlineMessageStore != null) {
+                            drainOfflineMessages(endpoint, session);
+                        }
                     }
 
                     // Update session in background - don't fail the connection if this fails
@@ -146,6 +171,33 @@ public class ConnectHandler {
                     }
                     return Future.failedFuture(err);
                 });
+    }
+
+    private void drainOfflineMessages(MqttEndpoint endpoint, ClientSession session) {
+        String clientId = session.getClientId();
+        offlineMessageStore.drain(clientId)
+                .onSuccess(messages -> {
+                    if (messages == null || messages.isEmpty()) {
+                        return;
+                    }
+                    log.info("Draining {} offline messages for reconnected client {}", messages.size(), clientId);
+                    for (OfflineMessage msg : messages) {
+                        if (!endpoint.isConnected()) {
+                            log.debug("Endpoint closed while draining offline messages for {}", clientId);
+                            break;
+                        }
+                        int qos = msg.getQos();
+                        int messageId = qos > 0 ? session.nextMessageId() : 0;
+                        endpoint.publish(
+                                msg.getTopic(),
+                                msg.getPayloadAsBuffer(),
+                                MqttQoS.valueOf(qos),
+                                false,
+                                msg.isRetain(),
+                                messageId);
+                    }
+                })
+                .onFailure(err -> log.warn("Failed to drain offline messages for {}: {}", clientId, err.getMessage()));
     }
 
     private String generateClientId() {

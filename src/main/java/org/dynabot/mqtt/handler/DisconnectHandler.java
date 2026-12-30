@@ -1,7 +1,9 @@
 package org.dynabot.mqtt.handler;
 
+import io.netty.handler.codec.mqtt.MqttQoS;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
+import io.vertx.core.buffer.Buffer;
 import io.vertx.mqtt.MqttEndpoint;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.session.ClientSession;
@@ -17,12 +19,19 @@ public class DisconnectHandler {
     private final Vertx vertx;
     private final SessionManager sessionManager;
     private final SubscriptionManager subscriptionManager;
+    private final PublishHandler publishHandler;
 
     public DisconnectHandler(Vertx vertx, SessionManager sessionManager,
             SubscriptionManager subscriptionManager) {
+        this(vertx, sessionManager, subscriptionManager, null);
+    }
+
+    public DisconnectHandler(Vertx vertx, SessionManager sessionManager,
+            SubscriptionManager subscriptionManager, PublishHandler publishHandler) {
         this.vertx = vertx;
         this.sessionManager = sessionManager;
         this.subscriptionManager = subscriptionManager;
+        this.publishHandler = publishHandler;
     }
 
     /**
@@ -37,37 +46,46 @@ public class DisconnectHandler {
 
         log.info("Client disconnected: {} (abnormal: {})", clientId, abnormal);
 
-        // Handle Will message if abnormal disconnect
+        // Handle Will message: publish on abnormal disconnect, clear on graceful disconnect
+        Future<Void> willFuture = Future.succeededFuture();
         if (abnormal && session.getWillMessage() != null) {
-            publishWillMessage(session);
-        }
-
-        // Remove local subscriptions
-        subscriptionManager.removeAllSubscriptions(clientId);
-
-        // Handle session cleanup
-        if (session.isCleanSession()) {
-            // Clean session: remove completely
-            return sessionManager.removeSession(clientId, true);
+            ClientSession.WillMessage will = session.getWillMessage();
+            session.setWillMessage(null);
+            willFuture = publishWillMessage(session, will);
         } else {
-            // Persistent session: just mark as disconnected
-            session.setEndpoint(null);
-            return sessionManager.updateSession(session);
+            session.setWillMessage(null);
         }
+
+        // Handle subscriptions and session cleanup
+        Future<Void> sessionFuture;
+        if (session.isCleanSession()) {
+            // Clean session: remove both local and persisted Redis subscriptions and delete session
+            subscriptionManager.removeAllSubscriptions(clientId);
+            sessionFuture = sessionManager.removeSession(clientId, true);
+        } else {
+            // Persistent session: remove only local in-memory routing entries while preserving
+            // dynamq:subscriptions:<clientId> in Redis, persist session state, and delete connection key
+            subscriptionManager.removeLocalSubscriptions(clientId);
+            session.setEndpoint(null);
+            sessionFuture = sessionManager.disconnectSession(session);
+        }
+
+        return Future.all(willFuture, sessionFuture).mapEmpty();
     }
 
-    private void publishWillMessage(ClientSession session) {
-        ClientSession.WillMessage will = session.getWillMessage();
+    private Future<Void> publishWillMessage(ClientSession session, ClientSession.WillMessage will) {
+        log.info("Publishing Will message for {}: topic={}, qos={}, retain={}",
+                session.getClientId(), will.getTopic(), will.getQos(), will.isRetain());
 
-        log.info("Publishing Will message for {}: topic={}", session.getClientId(), will.getTopic());
+        if (publishHandler == null) {
+            log.warn("PublishHandler not configured; cannot publish Will message for {}", session.getClientId());
+            return Future.succeededFuture();
+        }
 
-        // Publish will message via Event Bus to be handled by PublishHandler
-        vertx.eventBus().publish("mqtt.will.publish",
-                io.vertx.core.json.JsonObject.of(
-                        "clientId", session.getClientId(),
-                        "topic", will.getTopic(),
-                        "payload", will.getPayload(),
-                        "qos", will.getQos(),
-                        "retain", will.isRetain()));
+        Buffer payload = will.getPayload() != null ? Buffer.buffer(will.getPayload()) : Buffer.buffer();
+        MqttQoS qos = MqttQoS.valueOf(will.getQos());
+        return publishHandler.publishInternal(session.getClientId(), will.getTopic(), payload, qos, will.isRetain())
+                .onFailure(err -> log.error("Failed to publish Will message for {}: {}",
+                        session.getClientId(), err.getMessage()));
     }
 }

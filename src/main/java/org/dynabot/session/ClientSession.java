@@ -1,8 +1,12 @@
 package org.dynabot.session;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import io.vertx.mqtt.MqttEndpoint;
-import lombok.Data;
+import lombok.AllArgsConstructor;
 import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
 
 import java.time.Instant;
 import java.util.Set;
@@ -15,6 +19,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 @Data
 @Builder
+@NoArgsConstructor
+@AllArgsConstructor
+@JsonIgnoreProperties(ignoreUnknown = true)
 public class ClientSession {
 
     private String clientId;
@@ -24,8 +31,20 @@ public class ClientSession {
     private Instant connectedAt;
     private Instant lastActivityAt;
 
+    // Unique epoch token for this connection instance
+    private String connectionId;
+
     // The MQTT endpoint for this session
+    @JsonIgnore
     private transient MqttEndpoint endpoint;
+
+    // Whether this session was restored from persistent storage
+    @JsonIgnore
+    private transient boolean restored;
+
+    // Timestamp (epoch ms) of the last connection TTL refresh in Redis
+    @JsonIgnore
+    private transient volatile long lastConnectionRefreshMillis;
 
     // The node/verticle this session is connected to
     private String nodeId;
@@ -79,6 +98,7 @@ public class ClientSession {
     /**
      * Get all subscription topic filters
      */
+    @JsonIgnore
     public Set<String> getSubscriptionTopics() {
         return subscriptions.keySet();
     }
@@ -86,6 +106,7 @@ public class ClientSession {
     /**
      * Check if connected
      */
+    @JsonIgnore
     public boolean isConnected() {
         return endpoint != null && endpoint.isConnected();
     }
@@ -95,6 +116,9 @@ public class ClientSession {
      */
     @Data
     @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public static class WillMessage {
         private String topic;
         private byte[] payload;
@@ -107,6 +131,9 @@ public class ClientSession {
      */
     @Data
     @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public static class PendingMessage {
         private int messageId;
         private String topic;

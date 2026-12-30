@@ -5,6 +5,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.time.Instant;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -27,13 +28,30 @@ public class LocalSessionManager implements SessionManager {
             if (cleanSession) {
                 // Clean session requested, remove old session
                 sessions.remove(clientId);
+                sessionCount.decrementAndGet();
                 log.debug("Removed existing session for client: {}", clientId);
             } else {
-                // Restore existing session
-                existingSession.setConnectedAt(Instant.now());
-                existingSession.touch();
-                log.debug("Restored existing session for client: {}", clientId);
-                return Future.succeededFuture(existingSession);
+                // Restore existing session into a distinct instance with a fresh connectionId epoch
+                // so takeover guards (localSessions.remove(clientId, oldSession)) never match the new session
+                ClientSession restoredSession = ClientSession.builder()
+                        .clientId(clientId)
+                        .username(existingSession.getUsername())
+                        .cleanSession(false)
+                        .connectionId(UUID.randomUUID().toString())
+                        .connectedAt(Instant.now())
+                        .lastActivityAt(Instant.now())
+                        .nodeId(existingSession.getNodeId())
+                        .verticleId(existingSession.getVerticleId())
+                        .subscriptions(new ConcurrentHashMap<>(existingSession.getSubscriptions()))
+                        .pendingQoS1(new ConcurrentHashMap<>(existingSession.getPendingQoS1()))
+                        .pendingQoS2(new ConcurrentHashMap<>(existingSession.getPendingQoS2()))
+                        .messageIdCounter(existingSession.getMessageIdCounter())
+                        .restored(true)
+                        .build();
+                sessions.put(clientId, restoredSession);
+                log.debug("Restored existing session for client: {} (connectionId={})",
+                        clientId, restoredSession.getConnectionId());
+                return Future.succeededFuture(restoredSession);
             }
         }
 
@@ -41,6 +59,7 @@ public class LocalSessionManager implements SessionManager {
         ClientSession session = ClientSession.builder()
                 .clientId(clientId)
                 .cleanSession(cleanSession)
+                .connectionId(UUID.randomUUID().toString())
                 .connectedAt(Instant.now())
                 .lastActivityAt(Instant.now())
                 .subscriptions(new ConcurrentHashMap<>())
@@ -51,7 +70,7 @@ public class LocalSessionManager implements SessionManager {
         sessions.put(clientId, session);
         sessionCount.incrementAndGet();
 
-        log.debug("Created new session for client: {}", clientId);
+        log.debug("Created new session for client: {} (connectionId={})", clientId, session.getConnectionId());
         return Future.succeededFuture(session);
     }
 
@@ -63,6 +82,23 @@ public class LocalSessionManager implements SessionManager {
     @Override
     public Future<Void> updateSession(ClientSession session) {
         sessions.put(session.getClientId(), session);
+        return Future.succeededFuture();
+    }
+
+    @Override
+    public Future<Void> disconnectSession(ClientSession session) {
+        session.setEndpoint(null);
+        if (session.isCleanSession()) {
+            return removeSession(session.getClientId(), true);
+        }
+        // Only update if this session has not been superseded by a newer epoch
+        sessions.compute(session.getClientId(), (k, existing) -> {
+            if (existing == null || existing == session
+                    || (session.getConnectionId() != null && session.getConnectionId().equals(existing.getConnectionId()))) {
+                return session;
+            }
+            return existing;
+        });
         return Future.succeededFuture();
     }
 

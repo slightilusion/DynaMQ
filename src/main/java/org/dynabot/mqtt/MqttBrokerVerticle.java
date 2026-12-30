@@ -22,10 +22,12 @@ import org.dynabot.mqtt.handler.SubscribeHandler;
 import org.dynabot.mqtt.retry.MessageRetryScheduler;
 import org.dynabot.retain.RetainMessageStore;
 import org.dynabot.session.ClientSession;
+import org.dynabot.session.OfflineMessageStore;
 import org.dynabot.session.SessionManager;
 import org.dynabot.subscription.SubscriptionManager;
 
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -52,6 +54,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     private SessionManager sessionManager;
     private SubscriptionManager subscriptionManager;
     private RetainMessageStore retainMessageStore;
+    private OfflineMessageStore offlineMessageStore;
     private MessageRetryScheduler retryScheduler;
     private AuthProvider authProvider;
     private ClusterMessageRouter clusterRouter;
@@ -223,15 +226,12 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         if (appConfig.isRedisEnabled()) {
             try {
                 io.vertx.redis.client.RedisOptions options = new io.vertx.redis.client.RedisOptions()
-                        .setConnectionString(appConfig.getRedisConnectionString());
-                io.vertx.redis.client.Redis.createClient(vertx, options)
-                        .connect()
-                        .onSuccess(conn -> {
-                            subscriptionManager.setRedis(io.vertx.redis.client.RedisAPI.api(conn));
-                            log.info("SubscriptionManager connected to Redis for persistence");
-                        })
-                        .onFailure(err -> log.warn("Failed to connect SubscriptionManager to Redis: {}",
-                                err.getMessage()));
+                        .setConnectionString(appConfig.getRedisConnectionString())
+                        .setMaxPoolSize(appConfig.getRedisMaxPoolSize())
+                        .setMaxWaitingHandlers(appConfig.getRedisMaxWaitingHandlers());
+                io.vertx.redis.client.Redis subRedisClient = io.vertx.redis.client.Redis.createClient(vertx, options);
+                subscriptionManager.setRedis(io.vertx.redis.client.RedisAPI.api(subRedisClient));
+                log.info("SubscriptionManager connected to Redis for persistence");
             } catch (Exception e) {
                 log.warn("Failed to setup Redis for SubscriptionManager: {}", e.getMessage());
             }
@@ -239,6 +239,9 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
         // Initialize retain message store
         retainMessageStore = RetainMessageStore.create(vertx, appConfig);
+
+        // Initialize offline message store
+        offlineMessageStore = OfflineMessageStore.create(vertx, appConfig);
 
         // Initialize message retry scheduler
         retryScheduler = new MessageRetryScheduler(vertx, sessionManager, appConfig);
@@ -271,12 +274,13 @@ public class MqttBrokerVerticle extends AbstractVerticle {
             routeManager = new org.dynabot.routing.RouteManager(vertx, appConfig);
         }
 
-        connectHandler = new ConnectHandler(vertx, sessionManager, subscriptionManager, appConfig, authProvider);
+        connectHandler = new ConnectHandler(vertx, sessionManager, subscriptionManager, appConfig, authProvider,
+                offlineMessageStore);
         publishHandler = new PublishHandler(vertx, sessionManager, subscriptionManager, appConfig, retainMessageStore,
-                clusterRouter, aclProvider, routeManager);
+                clusterRouter, aclProvider, routeManager, offlineMessageStore);
         subscribeHandler = new SubscribeHandler(vertx, sessionManager, subscriptionManager, retainMessageStore,
                 aclProvider);
-        disconnectHandler = new DisconnectHandler(vertx, sessionManager, subscriptionManager);
+        disconnectHandler = new DisconnectHandler(vertx, sessionManager, subscriptionManager, publishHandler);
 
         log.debug("Handlers initialized");
     }
@@ -322,22 +326,60 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
     private void setupEndpointHandlers(MqttEndpoint endpoint, ClientSession session) {
         String clientId = session.getClientId();
+        AtomicBoolean disconnected = new AtomicBoolean(false);
 
-        // Register Event Bus listener for force disconnect from cluster
+        // Register Event Bus listener for force disconnect from cluster/takeover
         io.vertx.core.eventbus.MessageConsumer<Object> disconnectConsumer = vertx.eventBus()
-                .consumer("mqtt.disconnect." + clientId, message -> {
-                    log.info("Force disconnecting client {} due to duplicate connection on another node", clientId);
-                    try {
-                        if (endpoint.isConnected()) {
-                            endpoint.close();
-                        }
-                    } catch (Exception e) {
-                        log.warn("Error closing endpoint for {}", clientId, e);
-                    }
-                    localSessions.remove(clientId);
-                    activeConnections.decrementAndGet();
-                    org.dynabot.metrics.MetricsVerticle.decrementActiveConnections();
-                });
+                .consumer("mqtt.disconnect." + clientId);
+
+        disconnectConsumer.handler(message -> {
+            String targetConnectionId = null;
+            if (message.body() instanceof io.vertx.core.json.JsonObject) {
+                targetConnectionId = ((io.vertx.core.json.JsonObject) message.body()).getString("connectionId");
+            }
+
+            // Ignore kick commands targeting a different connection epoch
+            if (targetConnectionId != null && !targetConnectionId.equals(session.getConnectionId())) {
+                log.debug("Ignoring stale kick for client {} (targetConnectionId={}, current={})",
+                        clientId, targetConnectionId, session.getConnectionId());
+                return;
+            }
+
+            if (!disconnected.compareAndSet(false, true)) {
+                return;
+            }
+            disconnectConsumer.unregister();
+
+            log.info("Force disconnecting client {} (connectionId={})", clientId, session.getConnectionId());
+            boolean removedLocal = localSessions.remove(clientId, session);
+            activeConnections.decrementAndGet();
+            org.dynabot.metrics.MetricsVerticle.decrementActiveConnections();
+
+            try {
+                if (endpoint.isConnected()) {
+                    endpoint.close();
+                }
+            } catch (Exception e) {
+                log.warn("Error closing endpoint for {}", clientId, e);
+            }
+
+            if (removedLocal) {
+                if (targetConnectionId != null) {
+                    // Superseded by a duplicate clientId takeover: remove only local routing entries
+                    // and release this epoch's connection key without publishing LWT or overwriting Redis session
+                    subscriptionManager.removeLocalSubscriptions(clientId);
+                    sessionManager.releaseConnection(clientId, session.getConnectionId());
+                } else {
+                    // Admin kick without epoch token
+                    disconnectHandler.handle(endpoint, session, false)
+                            .onFailure(err -> log.error("Error handling admin kick disconnect for {}: {}",
+                                    clientId, err.getMessage()));
+                }
+            } else {
+                // Already superseded locally; release only our own epoch key if still present
+                sessionManager.releaseConnection(clientId, session.getConnectionId());
+            }
+        });
 
         // PUBLISH handler
         endpoint.publishHandler(message -> handlePublish(endpoint, session, message));
@@ -351,6 +393,10 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         // PINGREQ handler
         endpoint.pingHandler(v -> {
             log.trace("PING from: {}", endpoint.clientIdentifier());
+            session.touch();
+            sessionManager.refreshConnectionTtl(session)
+                    .onFailure(err -> log.debug("Failed to refresh connection TTL on PING for {}: {}",
+                            clientId, err.getMessage()));
             // Vert.x automatically responds with PINGRESP
         });
 
@@ -366,16 +412,18 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         // QoS 2: PUBREC handler (client received our QoS 2 message)
         endpoint.publishReceivedHandler(messageId -> handlePubrec(endpoint, session, messageId));
 
-        // DISCONNECT handler
+        // DISCONNECT handler (graceful disconnect)
         endpoint.disconnectHandler(v -> {
-            disconnectConsumer.unregister(); // Clean up Event Bus consumer
-            handleDisconnect(endpoint, session, false);
+            if (disconnected.compareAndSet(false, true)) {
+                disconnectConsumer.unregister();
+                handleDisconnect(endpoint, session, false);
+            }
         });
 
         // Connection close handler (abnormal disconnect)
         endpoint.closeHandler(v -> {
-            disconnectConsumer.unregister(); // Clean up Event Bus consumer
-            if (localSessions.containsKey(session.getClientId())) {
+            if (disconnected.compareAndSet(false, true)) {
+                disconnectConsumer.unregister();
                 handleDisconnect(endpoint, session, true);
             }
         });
@@ -383,7 +431,10 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         // Exception handler
         endpoint.exceptionHandler(err -> {
             log.error("Exception for client {}: {}", endpoint.clientIdentifier(), err.getMessage());
-            handleDisconnect(endpoint, session, true);
+            if (disconnected.compareAndSet(false, true)) {
+                disconnectConsumer.unregister();
+                handleDisconnect(endpoint, session, true);
+            }
         });
     }
 
@@ -391,6 +442,11 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         // Update metrics with QoS level
         org.dynabot.metrics.MetricsVerticle.incrementMessagesReceived(message.qosLevel().value());
         totalMessagesReceived.incrementAndGet();
+
+        session.touch();
+        sessionManager.refreshConnectionTtl(session)
+                .onFailure(err -> log.debug("Failed to refresh connection TTL on PUBLISH for {}: {}",
+                        session.getClientId(), err.getMessage()));
 
         log.debug("PUBLISH from {}: topic={}, qos={}, payload size={}",
                 endpoint.clientIdentifier(), message.topicName(),
@@ -430,16 +486,27 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     }
 
     private void handleDisconnect(MqttEndpoint endpoint, ClientSession session, boolean abnormal) {
-        log.info("Client {} disconnected (abnormal: {})", endpoint.clientIdentifier(), abnormal);
+        String clientId = session.getClientId();
+        log.info("Client {} disconnected (abnormal: {}, connectionId: {})",
+                clientId, abnormal, session.getConnectionId());
 
         activeConnections.decrementAndGet();
         org.dynabot.metrics.MetricsVerticle.decrementActiveConnections();
-        localSessions.remove(session.getClientId());
+
+        boolean removedLocal = localSessions.remove(clientId, session);
+        if (!removedLocal) {
+            // A newer session epoch already replaced this session on this verticle.
+            // Do not evict the new session, remove its subscriptions, or publish LWT.
+            log.debug("Skipping disconnect teardown for superseded session {} (connectionId={})",
+                    clientId, session.getConnectionId());
+            sessionManager.releaseConnection(clientId, session.getConnectionId());
+            return;
+        }
 
         disconnectHandler.handle(endpoint, session, abnormal)
                 .onFailure(err -> {
                     log.error("Error handling disconnect for {}: {}",
-                            endpoint.clientIdentifier(), err.getMessage());
+                            clientId, err.getMessage());
                 });
     }
 

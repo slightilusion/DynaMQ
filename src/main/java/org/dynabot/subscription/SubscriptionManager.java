@@ -1,9 +1,12 @@
 package org.dynabot.subscription;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.redis.client.RedisAPI;
+import io.vertx.redis.client.Response;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.*;
@@ -22,6 +25,8 @@ public class SubscriptionManager {
     private final Vertx vertx;
     private final SubscriptionTree subscriptionTree;
     private final ConcurrentHashMap<String, Map<String, Integer>> clientSubscriptions = new ConcurrentHashMap<>();
+    // In-memory fallback for persisted subscriptions of offline clients when Redis is disabled
+    private final ConcurrentHashMap<String, Map<String, Integer>> persistedLocalSubscriptions = new ConcurrentHashMap<>();
     private RedisAPI redis;
     private ObjectMapper objectMapper = org.dynabot.util.JsonUtils.getMapper();
 
@@ -50,6 +55,7 @@ public class SubscriptionManager {
         subscriptionTree.addSubscription(clientId, topicFilter, qos);
         clientSubscriptions.computeIfAbsent(clientId, k -> new ConcurrentHashMap<>())
                 .put(topicFilter, qos);
+        persistedLocalSubscriptions.remove(clientId);
         log.debug("Added subscription: client={}, topic={}, qos={}", clientId, topicFilter, qos);
 
         saveToRedis(clientId);
@@ -64,36 +70,127 @@ public class SubscriptionManager {
         if (topics != null) {
             topics.remove(topicFilter);
         }
+        Map<String, Integer> persisted = persistedLocalSubscriptions.get(clientId);
+        if (persisted != null) {
+            persisted.remove(topicFilter);
+            if (persisted.isEmpty()) {
+                persistedLocalSubscriptions.remove(clientId);
+            }
+        }
         log.debug("Removed subscription: client={}, topic={}", clientId, topicFilter);
 
         saveToRedis(clientId);
     }
 
     /**
-     * Remove all subscriptions for a client
+     * Remove all subscriptions for a client (both local routing and Redis persistence).
      */
     public void removeAllSubscriptions(String clientId) {
+        removeAllSubscriptions(clientId, true);
+    }
+
+    /**
+     * Remove only local in-memory routing entries for a client while preserving
+     * persisted subscriptions in Redis (or local persistent map when Redis is disabled).
+     */
+    public void removeLocalSubscriptions(String clientId) {
+        removeAllSubscriptions(clientId, false);
+    }
+
+    /**
+     * Remove all subscriptions for a client.
+     *
+     * @param clientId        Client identifier
+     * @param removeFromRedis If true, also delete persisted subscriptions from Redis
+     */
+    public void removeAllSubscriptions(String clientId, boolean removeFromRedis) {
         Map<String, Integer> topics = clientSubscriptions.remove(clientId);
         if (topics != null) {
             for (String topicFilter : topics.keySet()) {
                 subscriptionTree.removeSubscription(clientId, topicFilter);
             }
-            log.debug("Removed all subscriptions for client: {} ({} topics)", clientId, topics.size());
+            if (!removeFromRedis && redis == null && !topics.isEmpty()) {
+                persistedLocalSubscriptions.put(clientId, new ConcurrentHashMap<>(topics));
+            }
+            log.debug("Removed {} subscriptions for client: {} ({} topics)",
+                    removeFromRedis ? "all" : "local", clientId, topics.size());
         }
 
-        // Delete from Redis
-        if (redis != null) {
-            String redisKey = SUBSCRIPTION_KEY_PREFIX + clientId;
-            redis.del(List.of(redisKey))
-                    .onFailure(err -> log.error("Failed to delete subscriptions from Redis: {}", err.getMessage()));
+        if (removeFromRedis) {
+            persistedLocalSubscriptions.remove(clientId);
+            if (redis != null) {
+                String redisKey = SUBSCRIPTION_KEY_PREFIX + clientId;
+                redis.del(List.of(redisKey))
+                        .onFailure(err -> log.error("Failed to delete subscriptions from Redis: {}", err.getMessage()));
+            }
         }
     }
 
     /**
-     * Find all subscribers matching a topic
+     * Find all subscribers matching a topic (local in-memory active routing table)
      */
     public Map<String, Integer> findMatchingSubscribers(String topic) {
         return subscriptionTree.match(topic);
+    }
+
+    /**
+     * Find all persisted subscribers matching a topic (from Redis when enabled,
+     * or from local persisted subscriptions map when Redis is disabled).
+     * Used to enqueue QoS 1/2 messages for disconnected persistent subscribers.
+     */
+    public Future<Map<String, Integer>> findPersistedMatchingSubscribers(String topic) {
+        if (redis == null) {
+            Map<String, Integer> matches = new HashMap<>();
+            for (Map.Entry<String, Map<String, Integer>> clientEntry : persistedLocalSubscriptions.entrySet()) {
+                String clientId = clientEntry.getKey();
+                for (Map.Entry<String, Integer> sub : clientEntry.getValue().entrySet()) {
+                    if (SubscriptionTree.topicMatches(sub.getKey(), topic)) {
+                        matches.merge(clientId, sub.getValue(), Math::max);
+                    }
+                }
+            }
+            return Future.succeededFuture(matches);
+        }
+
+        return redis.keys(SUBSCRIPTION_KEY_PREFIX + "*")
+                .compose(keysResponse -> {
+                    if (keysResponse == null || keysResponse.size() == 0) {
+                        return Future.succeededFuture(Collections.<String, Integer>emptyMap());
+                    }
+
+                    List<String> keys = new ArrayList<>(keysResponse.size());
+                    for (Response key : keysResponse) {
+                        keys.add(key.toString());
+                    }
+
+                    return redis.mget(keys).map(valuesResponse -> {
+                        Map<String, Integer> matches = new HashMap<>();
+                        if (valuesResponse == null) {
+                            return matches;
+                        }
+                        for (int i = 0; i < valuesResponse.size() && i < keys.size(); i++) {
+                            Response value = valuesResponse.get(i);
+                            if (value == null) {
+                                continue;
+                            }
+                            String clientId = keys.get(i).substring(SUBSCRIPTION_KEY_PREFIX.length());
+                            try {
+                                Map<String, Integer> subs = objectMapper.readValue(
+                                        value.toString(), new TypeReference<Map<String, Integer>>() {
+                                        });
+                                for (Map.Entry<String, Integer> sub : subs.entrySet()) {
+                                    if (SubscriptionTree.topicMatches(sub.getKey(), topic)) {
+                                        matches.merge(clientId, sub.getValue(), Math::max);
+                                    }
+                                }
+                            } catch (Exception e) {
+                                log.warn("Failed to deserialize persisted subscriptions for {}: {}",
+                                        clientId, e.getMessage());
+                            }
+                        }
+                        return matches;
+                    });
+                });
     }
 
     /**

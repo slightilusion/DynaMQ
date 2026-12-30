@@ -9,6 +9,7 @@ import io.vertx.redis.client.Response;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
 import org.dynabot.subscription.SubscriptionTree;
+import org.dynabot.util.JsonUtils;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -37,7 +38,7 @@ public class RedisRetainMessageStore implements RetainMessageStore {
 
     public RedisRetainMessageStore(Vertx vertx, AppConfig config) {
         this.vertx = vertx;
-        this.objectMapper = new ObjectMapper();
+        this.objectMapper = JsonUtils.getMapper();
         this.nodeId = config.getNodeName();
 
         RedisOptions options = new RedisOptions()
@@ -52,6 +53,23 @@ public class RedisRetainMessageStore implements RetainMessageStore {
         subscribeToCacheSync(config);
 
         log.info("Redis retain message store initialized with cluster sync");
+    }
+
+    /**
+     * Package-private constructor for testing with an injected RedisAPI.
+     */
+    RedisRetainMessageStore(Vertx vertx, AppConfig config, RedisAPI redis) {
+        this.vertx = vertx;
+        this.objectMapper = JsonUtils.getMapper();
+        this.nodeId = config.getNodeName();
+        this.redis = redis;
+    }
+
+    /**
+     * Evict a topic from the local cache (useful for cache invalidation and testing).
+     */
+    void evictLocalCache(String topic) {
+        localCache.remove(topic);
     }
 
     /**

@@ -26,6 +26,7 @@ public class AppConfig {
     private final int defaultQos;
     private final int keepAliveMax;
     private final int sessionExpiry;
+    private final int offlineQueueMaxSize;
 
     // Cluster configuration
     private final boolean clusterEnabled;
@@ -103,6 +104,7 @@ public class AppConfig {
         this.defaultQos = mqtt.getInteger("default-qos", 1);
         this.keepAliveMax = mqtt.getInteger("keep-alive-max", 300);
         this.sessionExpiry = mqtt.getInteger("session-expiry", 86400);
+        this.offlineQueueMaxSize = mqtt.getInteger("offline-queue-max-size", 1000);
 
         // Cluster
         JsonObject cluster = dynamq.getJsonObject("cluster", new JsonObject());

@@ -11,6 +11,7 @@ dynamq:
     default-qos: 1
     keep-alive-max: 300
     session-expiry: 86400
+    offline-queue-max-size: 1000
     
   ssl:
     enabled: false
