@@ -151,13 +151,17 @@ public class KafkaCommandConsumer {
                                 }
                             }
 
-                            session.getEndpoint().publish(
-                                    topic,
-                                    payload,
-                                    MqttQoS.valueOf(qos),
-                                    false, // dup
-                                    false, // retain
-                                    messageId);
+                            session.runOnContext(() -> {
+                                if (session.getEndpoint() != null && session.getEndpoint().isConnected()) {
+                                    session.getEndpoint().publish(
+                                            topic,
+                                            payload,
+                                            MqttQoS.valueOf(qos),
+                                            false, // dup
+                                            false, // retain
+                                            messageId);
+                                }
+                            });
 
                             log.info("Delivered command to {}: topic={}, qos={}, size={}",
                                     clientId, topic, qos, payload.length());

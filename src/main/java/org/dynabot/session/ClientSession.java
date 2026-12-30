@@ -1,5 +1,7 @@
 package org.dynabot.session;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import io.vertx.core.Context;
 import io.vertx.mqtt.MqttEndpoint;
 import lombok.Data;
 import lombok.Builder;
@@ -25,7 +27,12 @@ public class ClientSession {
     private Instant lastActivityAt;
 
     // The MQTT endpoint for this session
+    @JsonIgnore
     private transient MqttEndpoint endpoint;
+
+    // The Vert.x event loop context owning this session's TCP connection
+    @JsonIgnore
+    private transient Context context;
 
     // The node/verticle this session is connected to
     private String nodeId;
@@ -88,6 +95,18 @@ public class ClientSession {
      */
     public boolean isConnected() {
         return endpoint != null && endpoint.isConnected();
+    }
+
+    /**
+     * Execute an action on the Vert.x event loop context that owns this session's TCP connection.
+     */
+    public void runOnContext(Runnable action) {
+        Context ownerContext = this.context;
+        if (ownerContext != null) {
+            ownerContext.runOnContext(v -> action.run());
+        } else {
+            action.run();
+        }
     }
 
     /**

@@ -54,6 +54,20 @@ public class ConnectHandler {
      */
     public Future<ClientSession> handle(MqttEndpoint endpoint,
             ConcurrentHashMap<String, ClientSession> localSessions) {
+        return handle(endpoint, localSessions, null);
+    }
+
+    /**
+     * Handle a new MQTT connection
+     * 
+     * @param endpoint      The MQTT endpoint
+     * @param localSessions Local session storage
+     * @param verticleId    Unique identifier of the owning verticle instance
+     * @return Future containing the client session
+     */
+    public Future<ClientSession> handle(MqttEndpoint endpoint,
+            ConcurrentHashMap<String, ClientSession> localSessions,
+            String verticleId) {
         String clientId = endpoint.clientIdentifier();
         boolean cleanSession = endpoint.isCleanSession();
 
@@ -131,19 +145,20 @@ public class ConnectHandler {
                                                             "Not authorized to publish Will topic: " + willTopic);
                                                 }
                                                 return proceedToSession(endpoint, finalClientId, cleanSession,
-                                                        effectiveUsername, localSessions);
+                                                        effectiveUsername, localSessions, verticleId);
                                             });
                                 }
 
                                 return proceedToSession(endpoint, finalClientId, cleanSession,
-                                        effectiveUsername, localSessions);
+                                        effectiveUsername, localSessions, verticleId);
                             });
                 });
     }
 
     private Future<ClientSession> proceedToSession(MqttEndpoint endpoint, String finalClientId,
             boolean cleanSession, String effectiveUsername,
-            ConcurrentHashMap<String, ClientSession> localSessions) {
+            ConcurrentHashMap<String, ClientSession> localSessions,
+            String verticleId) {
         // Check for existing connection
         return sessionManager.isClientConnected(finalClientId)
                 .compose(isConnected -> {
@@ -151,21 +166,30 @@ public class ConnectHandler {
                         log.info("Client {} already connected, disconnecting existing", finalClientId);
                         return sessionManager.forceDisconnect(finalClientId)
                                 .compose(v -> createSession(endpoint, finalClientId, cleanSession,
-                                        effectiveUsername, localSessions));
+                                        effectiveUsername, localSessions, verticleId));
                     } else {
                         return createSession(endpoint, finalClientId, cleanSession,
-                                effectiveUsername, localSessions);
+                                effectiveUsername, localSessions, verticleId);
                     }
                 });
     }
 
     private Future<ClientSession> createSession(MqttEndpoint endpoint, String clientId,
             boolean cleanSession, String username,
-            ConcurrentHashMap<String, ClientSession> localSessions) {
+            ConcurrentHashMap<String, ClientSession> localSessions,
+            String verticleId) {
         return sessionManager.createSession(clientId, cleanSession)
                 .compose(session -> {
-                    // Update session with connection details
+                    // Clear any stale subscriptions from a prior connection before accepting a clean session
+                    if (cleanSession) {
+                        subscriptionManager.removeAllSubscriptions(clientId);
+                    }
+
+                    // Update session with connection details, owning verticle, and event loop context
                     session.setEndpoint(endpoint);
+                    session.setContext(vertx.getOrCreateContext());
+                    session.setVerticleId(verticleId);
+                    session.setNodeId(config.getNodeName());
                     session.setConnectedAt(Instant.now());
                     session.setKeepAliveSeconds(endpoint.keepAliveTimeSeconds());
                     session.setUsername(username);

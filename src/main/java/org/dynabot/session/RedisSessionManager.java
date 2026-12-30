@@ -2,7 +2,9 @@ package org.dynabot.session;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
+import io.vertx.mqtt.MqttEndpoint;
 import io.vertx.redis.client.*;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
@@ -13,6 +15,7 @@ import java.net.URISyntaxException;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -38,6 +41,8 @@ public class RedisSessionManager implements SessionManager {
 
     // Local cache for frequently accessed sessions
     private final ConcurrentHashMap<String, ClientSession> localCache = new ConcurrentHashMap<>();
+    private final AtomicBoolean kickSubscribed = new AtomicBoolean(false);
+    private volatile RedisConnection kickPubSubConnection;
 
     public RedisSessionManager(Vertx vertx, AppConfig config) {
         this.vertx = vertx;
@@ -263,9 +268,33 @@ public class RedisSessionManager implements SessionManager {
                     String currentNode = config.getNodeName();
 
                     if (currentNode.equals(targetNode)) {
-                        // Client is on this node, disconnect locally
+                        // Client is on this node, disconnect locally on owning event loop context
                         log.debug("Client {} is on this node, disconnecting locally", clientId);
-                        vertx.eventBus().publish("mqtt.disconnect." + clientId, clientId);
+                        ClientSession existing = localCache.get(clientId);
+                        Future<Void> closeFuture;
+                        if (existing != null && existing.getEndpoint() != null) {
+                            Promise<Void> promise = Promise.promise();
+                            existing.runOnContext(() -> {
+                                try {
+                                    MqttEndpoint ep = existing.getEndpoint();
+                                    if (ep != null && ep.isConnected()) {
+                                        ep.close();
+                                    }
+                                } catch (Exception e) {
+                                    log.warn("Error closing endpoint for {}", clientId, e);
+                                } finally {
+                                    promise.tryComplete();
+                                }
+                            });
+                            closeFuture = promise.future();
+                        } else {
+                            vertx.eventBus().publish("mqtt.disconnect." + clientId, clientId);
+                            closeFuture = Future.succeededFuture();
+                        }
+
+                        // Delete connection key to mark as disconnected immediately
+                        String connectionKey = CONNECTION_KEY_PREFIX + clientId;
+                        return closeFuture.compose(v -> redis.del(java.util.List.of(connectionKey)).mapEmpty());
                     } else {
                         // Client is on another node, use Redis PubSub to notify that node
                         log.info("Client {} is on node {}, sending cluster kick command", clientId, targetNode);
@@ -277,17 +306,18 @@ public class RedisSessionManager implements SessionManager {
 
                         return redis.publish(KICK_CHANNEL, kickCommand.encode()).mapEmpty();
                     }
-
-                    // Delete connection key to mark as disconnected immediately
-                    String connectionKey = CONNECTION_KEY_PREFIX + clientId;
-                    return redis.del(java.util.List.of(connectionKey)).mapEmpty();
                 });
     }
 
     /**
-     * Subscribe to kick commands from other nodes
+     * Subscribe to kick commands from other nodes (idempotent: opens at most one Redis PubSub connection per node)
      */
     public void subscribeToKickCommands() {
+        if (!kickSubscribed.compareAndSet(false, true)) {
+            log.debug("Already subscribed to kick channel: {}", KICK_CHANNEL);
+            return;
+        }
+
         String nodeName = config.getNodeName();
 
         // Create a separate Redis connection for PubSub
@@ -296,6 +326,7 @@ public class RedisSessionManager implements SessionManager {
 
         Redis.createClient(vertx, options).connect()
                 .onSuccess(conn -> {
+                    this.kickPubSubConnection = conn;
                     conn.handler(message -> {
                         if (message != null && message.size() >= 3) {
                             String type = message.get(0).toString();
@@ -318,10 +349,21 @@ public class RedisSessionManager implements SessionManager {
                                     if (nodeName.equals(targetNode)) {
                                         log.info("Received kick command for client {} from node {}",
                                                 clientId, cmd.getString("sourceNode"));
-                                        // Trigger local disconnect
-                                        vertx.eventBus().publish("mqtt.disconnect." + clientId, clientId);
-                                        // Remove from local cache
-                                        localCache.remove(clientId);
+                                        ClientSession existing = localCache.remove(clientId);
+                                        if (existing != null && existing.getEndpoint() != null) {
+                                            existing.runOnContext(() -> {
+                                                try {
+                                                    MqttEndpoint ep = existing.getEndpoint();
+                                                    if (ep != null && ep.isConnected()) {
+                                                        ep.close();
+                                                    }
+                                                } catch (Exception e) {
+                                                    log.warn("Error closing kicked endpoint for {}", clientId, e);
+                                                }
+                                            });
+                                        } else {
+                                            vertx.eventBus().publish("mqtt.disconnect." + clientId, clientId);
+                                        }
                                     }
                                 } catch (Exception e) {
                                     log.warn("Failed to process kick command: {}", e.getMessage());
@@ -333,9 +375,27 @@ public class RedisSessionManager implements SessionManager {
                     // Subscribe to kick channel
                     conn.send(Request.cmd(Command.SUBSCRIBE).arg(KICK_CHANNEL))
                             .onSuccess(v -> log.info("Subscribed to kick channel: {}", KICK_CHANNEL))
-                            .onFailure(err -> log.error("Failed to subscribe to kick channel", err));
+                            .onFailure(err -> {
+                                kickSubscribed.set(false);
+                                log.error("Failed to subscribe to kick channel", err);
+                            });
                 })
-                .onFailure(err -> log.error("Failed to connect to Redis for kick subscription", err));
+                .onFailure(err -> {
+                    kickSubscribed.set(false);
+                    log.error("Failed to connect to Redis for kick subscription", err);
+                });
+    }
+
+    /**
+     * Close the Redis kick-command PubSub connection if open
+     */
+    public void stop() {
+        RedisConnection conn = this.kickPubSubConnection;
+        if (conn != null) {
+            this.kickPubSubConnection = null;
+            conn.close();
+        }
+        kickSubscribed.set(false);
     }
 
     @Override

@@ -37,23 +37,36 @@ public class DisconnectHandler {
 
         log.info("Client disconnected: {} (abnormal: {})", clientId, abnormal);
 
-        // Handle Will message if abnormal disconnect
-        if (abnormal && session.getWillMessage() != null) {
-            publishWillMessage(session);
-        }
+        return sessionManager.getSession(clientId)
+                .compose(optCurrent -> {
+                    if (optCurrent.isPresent()) {
+                        ClientSession current = optCurrent.get();
+                        if ((current.getEndpoint() != null && current.getEndpoint() != endpoint)
+                                || (current != session && current.isConnected())) {
+                            log.debug("Skipping disconnect cleanup for {}: superseded by newer connection", clientId);
+                            return Future.succeededFuture();
+                        }
+                    }
 
-        // Remove local subscriptions
-        subscriptionManager.removeAllSubscriptions(clientId);
+                    // Handle Will message if abnormal disconnect
+                    if (abnormal && session.getWillMessage() != null) {
+                        publishWillMessage(session);
+                    }
 
-        // Handle session cleanup
-        if (session.isCleanSession()) {
-            // Clean session: remove completely
-            return sessionManager.removeSession(clientId, true);
-        } else {
-            // Persistent session: just mark as disconnected
-            session.setEndpoint(null);
-            return sessionManager.updateSession(session);
-        }
+                    // Remove local subscriptions
+                    subscriptionManager.removeAllSubscriptions(clientId);
+
+                    // Handle session cleanup
+                    if (session.isCleanSession()) {
+                        // Clean session: remove completely
+                        return sessionManager.removeSession(clientId, true);
+                    } else {
+                        // Persistent session: just mark as disconnected
+                        session.setEndpoint(null);
+                        session.setContext(null);
+                        return sessionManager.updateSession(session);
+                    }
+                });
     }
 
     private void publishWillMessage(ClientSession session) {

@@ -151,14 +151,18 @@ public class MessageRetryScheduler {
         pending.setSentAt(Instant.now());
         pending.setRetryCount(pending.getRetryCount() + 1);
 
-        // Resend with DUP flag set
-        session.getEndpoint().publish(
-                pending.getTopic(),
-                Buffer.buffer(pending.getPayload()),
-                MqttQoS.valueOf(qos),
-                true, // DUP flag for retransmission
-                false,
-                messageId);
+        // Resend with DUP flag set on the session's owning event loop context
+        session.runOnContext(() -> {
+            if (session.getEndpoint() != null && session.getEndpoint().isConnected()) {
+                session.getEndpoint().publish(
+                        pending.getTopic(),
+                        Buffer.buffer(pending.getPayload()),
+                        MqttQoS.valueOf(qos),
+                        true, // DUP flag for retransmission
+                        false,
+                        messageId);
+            }
+        });
 
         log.debug("Retried message {} to client {} (attempt {}/{})",
                 messageId, session.getClientId(), pending.getRetryCount(), maxRetries);
