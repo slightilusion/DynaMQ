@@ -246,14 +246,18 @@ public class AppConfig {
         // Auth (fail-closed defaults)
         JsonObject auth = dynamq.getJsonObject("auth", new JsonObject());
         this.authEnabled = auth.getBoolean("enabled", true);
-        this.authProvider = auth.getString("provider", "simple");
+        String resolvedAuthProvider = resolveEnvVar(auth.getString("provider", "simple"), env);
+        this.authProvider = (resolvedAuthProvider == null || resolvedAuthProvider.isBlank())
+                ? "simple" : resolvedAuthProvider.trim();
         this.authAllowLegacyPlaintext = auth.getBoolean("allow-legacy-plaintext", false);
         this.authBcryptCost = auth.getInteger("bcrypt-cost", 12);
 
         // ACL (fail-closed defaults)
         JsonObject acl = dynamq.getJsonObject("acl", new JsonObject());
         this.aclEnabled = acl.getBoolean("enabled", true);
-        this.aclProvider = acl.getString("provider", "simple");
+        String resolvedAclProvider = resolveEnvVar(acl.getString("provider", "simple"), env);
+        this.aclProvider = (resolvedAclProvider == null || resolvedAclProvider.isBlank())
+                ? "simple" : resolvedAclProvider.trim();
         this.aclDefaultAllow = acl.getBoolean("default-allow", false);
 
         // Security opt-in
@@ -426,6 +430,20 @@ public class AppConfig {
                 origins.add(trimmed);
             }
         }
+    }
+
+    /**
+     * Resolve environment variable placeholders like ${VAR:default} using this config's env lookup.
+     */
+    public String resolveEnv(String value) {
+        return resolveEnvVar(value, this.envLookup);
+    }
+
+    /**
+     * Look up an environment variable using this config's env lookup.
+     */
+    public String getEnv(String name) {
+        return name != null ? this.envLookup.apply(name) : null;
     }
 
     private String resolveEnvVar(String value) {

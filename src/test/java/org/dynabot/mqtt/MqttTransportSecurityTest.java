@@ -97,7 +97,8 @@ class MqttTransportSecurityTest {
                         .put("enabled", false)
                         .put("wss-enabled", false))
                 .put("redis", new JsonObject().put("enabled", false))
-                .put("kafka", new JsonObject().put("enabled", false)));
+                .put("kafka", new JsonObject().put("enabled", false))
+                .put("auth", new JsonObject().put("enabled", false)));
 
         vertx.deployVerticle(new MqttBrokerVerticle(), new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(cfg)))
                 .onComplete(testContext.failing(err -> testContext.verify(() -> {

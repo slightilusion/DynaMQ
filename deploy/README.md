@@ -96,6 +96,11 @@ docker compose build --no-cache
 | `REDIS_HOST` | From `dynamq.redis.connection-string` (`localhost`) | Overrides the host in the Redis connection URI while preserving credentials |
 | `REDIS_PORT` | From `dynamq.redis.connection-string` (`6379`) | Overrides the port in the Redis connection URI |
 | `ADMIN_API_KEY` | `""` (required when admin auth is enabled) | API key required in `X-API-Key` for `/api/admin/*` routes |
+| `MQTT_AUTH_PROVIDER` | `simple` | MQTT authentication backend (`simple` or `redis`) |
+| `MQTT_ACL_PROVIDER` | `simple` | MQTT ACL backend (`simple` or `redis`); defaults to deny-by-default (`default-allow: false`) |
+| `MQTT_AUTH_USERNAME` | `""` | Optional MQTT username loaded by `SimpleAuthProvider` (paired with `MQTT_AUTH_PASSWORD_HASH`) |
+| `MQTT_AUTH_PASSWORD_HASH` | `""` | BCrypt hash (`$2a$`/`$2b$`/`$2y$`) for `MQTT_AUTH_USERNAME` |
+| `MQTT_AUTH_USERS` | `""` | Optional comma- or newline-separated `username:bcrypt_hash` entries for `SimpleAuthProvider` |
 | `JAVA_OPTS` | See `deploy/Dockerfile` | JVM heap, GC, and Hazelcast config flags |
 
 #### Admin UI (`admin-ui`)

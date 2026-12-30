@@ -43,7 +43,10 @@ public class SimpleAuthProvider implements AuthProvider {
 
         for (int i = 0; i < usersArray.size(); i++) {
             JsonObject user = usersArray.getJsonObject(i);
-            String username = user.getString("username");
+            if (user == null) {
+                continue;
+            }
+            String username = config.resolveEnv(user.getString("username"));
             String credential = user.getString("password-hash");
             if (credential == null) {
                 credential = user.getString("passwordHash");
@@ -51,25 +54,64 @@ public class SimpleAuthProvider implements AuthProvider {
             if (credential == null) {
                 credential = user.getString("password");
             }
+            credential = config.resolveEnv(credential);
 
-            if (username == null || credential == null) {
-                continue;
-            }
+            registerUser(loaded, username, credential);
+        }
 
-            if (PasswordHasher.isBcryptHash(credential)) {
-                loaded.put(username, credential);
-            } else if (allowLegacyPlaintext) {
-                log.warn("Migrating legacy plaintext password in config for user '{}' to BCrypt hash in memory. "
-                        + "Update configuration to store BCrypt hashes directly.", username);
-                loaded.put(username, passwordHasher.hash(credential));
-            } else {
-                log.error("Refusing to load plaintext password for user '{}' because "
-                        + "dynamq.auth.allow-legacy-plaintext is false", username);
+        // Load optional environment-backed credentials (never hardcoded in application.yml)
+        String envUsername = config.getEnv("MQTT_AUTH_USERNAME");
+        String envPasswordHash = config.getEnv("MQTT_AUTH_PASSWORD_HASH");
+        if (envUsername != null && !envUsername.isBlank()
+                && envPasswordHash != null && !envPasswordHash.isBlank()) {
+            registerUser(loaded, envUsername.trim(), envPasswordHash.trim());
+        }
+
+        String envUsers = config.getEnv("MQTT_AUTH_USERS");
+        if (envUsers != null && !envUsers.isBlank()) {
+            for (String entry : envUsers.split("[,\\r\\n]+")) {
+                String trimmed = entry.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                int sep = trimmed.indexOf(':');
+                if (sep <= 0 || sep == trimmed.length() - 1) {
+                    log.warn("Ignoring malformed MQTT_AUTH_USERS entry (expected 'username:bcrypt_hash')");
+                    continue;
+                }
+                String username = trimmed.substring(0, sep).trim();
+                String credential = trimmed.substring(sep + 1).trim();
+                registerUser(loaded, username, credential);
             }
+        }
+
+        if (config.isAuthEnabled() && loaded.isEmpty()) {
+            throw new IllegalStateException(
+                    "MQTT authentication is enabled (dynamq.auth.enabled=true) with provider 'simple', "
+                            + "but no valid users are configured. Configure BCrypt-hashed users in "
+                            + "dynamq.auth.simple.users, set MQTT_AUTH_USERNAME and MQTT_AUTH_PASSWORD_HASH "
+                            + "(or MQTT_AUTH_USERS), or set dynamq.auth.provider=redis.");
         }
 
         log.info("Loaded {} users from configuration (BCrypt-hashed)", loaded.size());
         return loaded;
+    }
+
+    private void registerUser(Map<String, String> loaded, String username, String credential) {
+        if (username == null || username.isBlank() || credential == null || credential.isBlank()) {
+            return;
+        }
+
+        if (PasswordHasher.isBcryptHash(credential)) {
+            loaded.put(username, credential);
+        } else if (allowLegacyPlaintext) {
+            log.warn("Migrating legacy plaintext password in config for user '{}' to BCrypt hash in memory. "
+                    + "Update configuration to store BCrypt hashes directly.", username);
+            loaded.put(username, passwordHasher.hash(credential));
+        } else {
+            log.error("Refusing to load plaintext password for user '{}' because "
+                    + "dynamq.auth.allow-legacy-plaintext is false", username);
+        }
     }
 
     @Override

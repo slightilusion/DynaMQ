@@ -63,7 +63,8 @@ class MqttServerOptionsAndSharedRetainTest {
                         .put("retain-ttl-seconds", 3600))
                 .put("cluster", new JsonObject().put("enabled", false).put("node-name", "opts-node"))
                 .put("redis", new JsonObject().put("enabled", false))
-                .put("kafka", new JsonObject().put("enabled", false)));
+                .put("kafka", new JsonObject().put("enabled", false))
+                .put("auth", new JsonObject().put("enabled", false)));
 
         AppConfig custom = new AppConfig(TestConfigs.withTestSecurity(cfg));
         assertEquals(120, custom.getIdleTimeoutSeconds());
@@ -103,7 +104,8 @@ class MqttServerOptionsAndSharedRetainTest {
                 .put("server", new JsonObject().put("port", port).put("plaintext-enabled", true))
                 .put("cluster", new JsonObject().put("enabled", false).put("node-name", "shared-retain-node"))
                 .put("redis", new JsonObject().put("enabled", false))
-                .put("kafka", new JsonObject().put("enabled", false)));
+                .put("kafka", new JsonObject().put("enabled", false))
+                .put("auth", new JsonObject().put("enabled", false)));
         JsonObject secured = TestConfigs.withTestSecurity(raw);
         AppConfig config = new AppConfig(secured);
 

@@ -74,12 +74,14 @@ class MqttHandlersTest {
 
     @Test
     void connectHandlerGeneratesClientIdAndRejectsInvalidAuth(Vertx vertx, VertxTestContext testContext) {
+        String aliceHash = new org.dynabot.auth.PasswordHasher(4).hash("pass");
         JsonObject raw = new JsonObject().put("dynamq", new JsonObject()
                 .put("auth", new JsonObject()
                         .put("enabled", true)
+                        .put("bcrypt-cost", 4)
                         .put("simple", new JsonObject()
                                 .put("users", new JsonArray()
-                                        .add(new JsonObject().put("username", "alice").put("password", "pass"))))));
+                                        .add(new JsonObject().put("username", "alice").put("password-hash", aliceHash))))));
         AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(raw));
         AuthProvider authProvider = new SimpleAuthProvider(config);
         LocalSessionManager sessionManager = new LocalSessionManager();
