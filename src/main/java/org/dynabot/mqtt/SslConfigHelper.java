@@ -37,6 +37,8 @@ public final class SslConfigHelper {
     public static final Set<String> ALLOWED_TLS_PROTOCOLS = Set.of("TLSv1.2", "TLSv1.3");
     private static final String BEGIN_ENCRYPTED_PRIVATE_KEY = "-----BEGIN ENCRYPTED PRIVATE KEY-----";
     private static final String END_ENCRYPTED_PRIVATE_KEY = "-----END ENCRYPTED PRIVATE KEY-----";
+    private static final String PBES2_ALG = "PBES2";
+    private static final String PBES2_OID = "1.2.840.113549.1.5.13";
 
     private SslConfigHelper() {
     }
@@ -235,26 +237,47 @@ public final class SslConfigHelper {
             byte[] encryptedDer = Base64.getDecoder().decode(base64Body);
 
             EncryptedPrivateKeyInfo encryptedInfo = new EncryptedPrivateKeyInfo(encryptedDer);
-            String algName = encryptedInfo.getAlgName();
             AlgorithmParameters algParams = encryptedInfo.getAlgParameters();
+            String algName = resolvePbeAlgorithm(encryptedInfo.getAlgName(), algParams);
 
             PBEKeySpec keySpec = new PBEKeySpec(password.toCharArray());
-            SecretKeyFactory keyFactory = SecretKeyFactory.getInstance(algName);
-            SecretKey pbeKey = keyFactory.generateSecret(keySpec);
+            try {
+                SecretKeyFactory keyFactory = SecretKeyFactory.getInstance(algName);
+                SecretKey pbeKey = keyFactory.generateSecret(keySpec);
 
-            Cipher cipher = Cipher.getInstance(algName);
-            cipher.init(Cipher.DECRYPT_MODE, pbeKey, algParams);
+                Cipher cipher = Cipher.getInstance(algName);
+                cipher.init(Cipher.DECRYPT_MODE, pbeKey, algParams);
 
-            PKCS8EncodedKeySpec decryptedSpec = encryptedInfo.getKeySpec(cipher);
-            String decryptedBase64 = Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII))
-                    .encodeToString(decryptedSpec.getEncoded());
+                PKCS8EncodedKeySpec decryptedSpec = encryptedInfo.getKeySpec(cipher);
+                String decryptedBase64 = Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII))
+                        .encodeToString(decryptedSpec.getEncoded());
 
-            return "-----BEGIN PRIVATE KEY-----\n" + decryptedBase64 + "\n-----END PRIVATE KEY-----\n";
+                return "-----BEGIN PRIVATE KEY-----\n" + decryptedBase64 + "\n-----END PRIVATE KEY-----\n";
+            } finally {
+                keySpec.clearPassword();
+            }
         } catch (IllegalArgumentException e) {
             throw e;
         } catch (Exception e) {
             throw new IllegalArgumentException(
                     "Failed to decrypt SSL private key (check dynamq.ssl.key-password): " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * Resolve the concrete JCA PBE algorithm name. On JDK 17 (prior to JDK-8231581),
+     * {@link EncryptedPrivateKeyInfo#getAlgName()} returns {@code "PBES2"} (or its OID
+     * {@code "1.2.840.113549.1.5.13"}), which is not a valid {@link SecretKeyFactory} algorithm;
+     * the concrete algorithm (e.g. {@code PBEWithHmacSHA256AndAES_256}) is returned by
+     * {@code algParams.toString()}.
+     */
+    static String resolvePbeAlgorithm(String algName, AlgorithmParameters algParams) {
+        if (algParams != null && (PBES2_ALG.equalsIgnoreCase(algName) || PBES2_OID.equals(algName))) {
+            String resolved = algParams.toString();
+            if (resolved != null && !resolved.isBlank()) {
+                return resolved;
+            }
+        }
+        return algName;
     }
 }

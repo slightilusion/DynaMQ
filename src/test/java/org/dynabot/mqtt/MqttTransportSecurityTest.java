@@ -148,6 +148,28 @@ class MqttTransportSecurityTest {
     }
 
     @Test
+    void resolvePbeAlgorithmHandlesJdk17GenericPbes2NameAndOid() throws Exception {
+        String encryptedPem = java.nio.file.Files.readString(serverEncryptedKey, java.nio.charset.StandardCharsets.UTF_8);
+        String body = encryptedPem
+                .replace("-----BEGIN ENCRYPTED PRIVATE KEY-----", "")
+                .replace("-----END ENCRYPTED PRIVATE KEY-----", "")
+                .replaceAll("\\s+", "");
+        byte[] der = java.util.Base64.getDecoder().decode(body);
+        javax.crypto.EncryptedPrivateKeyInfo info = new javax.crypto.EncryptedPrivateKeyInfo(der);
+        java.security.AlgorithmParameters params = info.getAlgParameters();
+
+        String fromGeneric = SslConfigHelper.resolvePbeAlgorithm("PBES2", params);
+        String fromOid = SslConfigHelper.resolvePbeAlgorithm("1.2.840.113549.1.5.13", params);
+
+        assertNotEquals("PBES2", fromGeneric);
+        assertEquals(fromGeneric, fromOid);
+        assertNotNull(javax.crypto.SecretKeyFactory.getInstance(fromGeneric));
+        assertNotNull(javax.crypto.Cipher.getInstance(fromGeneric));
+        assertEquals("PBEWithSHA1AndDESede", SslConfigHelper.resolvePbeAlgorithm("PBEWithSHA1AndDESede", params));
+        assertEquals("PBES2", SslConfigHelper.resolvePbeAlgorithm("PBES2", null));
+    }
+
+    @Test
     void brokerEnforcesEncryptedKeyMtlsDisabledPlaintextTls12And13AndWss(
             Vertx vertx, VertxTestContext testContext) throws Exception {
         int plainPort = findFreePort();
