@@ -40,7 +40,7 @@ public final class TestConfigs {
             admin.put("auth", adminAuth);
         }
         if (!adminAuth.containsKey("api-key")) {
-            adminAuth.put("api-key", "test-api-key");
+            adminAuth.put("api-key", "test-api-key-0123456789abcdef01234567");
         }
         return safeRoot;
     }

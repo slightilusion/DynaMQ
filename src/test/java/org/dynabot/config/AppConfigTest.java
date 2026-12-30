@@ -19,6 +19,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @ExtendWith(VertxExtension.class)
 class AppConfigTest {
 
+    private static final String VALID_TEST_KEY = "strong-secret-key-0123456789abcdef";
+
     private JsonObject minimalSecureConfig(String apiKey) {
         return new JsonObject()
                 .put("dynamq", new JsonObject()
@@ -29,14 +31,14 @@ class AppConfigTest {
 
     @Test
     void enforcesFailClosedDefaultsWhenMinimalConfigProvided() {
-        AppConfig config = new AppConfig(minimalSecureConfig("strong-secret-key"), k -> null);
+        AppConfig config = new AppConfig(minimalSecureConfig(VALID_TEST_KEY), k -> null);
 
         assertTrue(config.isAuthEnabled());
         assertTrue(config.isAclEnabled());
         assertFalse(config.isAclDefaultAllow());
         assertTrue(config.isAdminAuthEnabled());
         assertFalse(config.isAllowInsecureDefaults());
-        assertEquals("strong-secret-key", config.getAdminApiKey());
+        assertEquals(VALID_TEST_KEY, config.getAdminApiKey());
         assertEquals("redis://localhost:6379", config.getRedisConnectionString());
         assertEquals("localhost:9092", config.getKafkaBootstrapServers());
         assertTrue(config.getAdminCorsAllowedOrigins().isEmpty());
@@ -45,7 +47,7 @@ class AppConfigTest {
 
     @Test
     void loadsDefaultsWhenConfigIsMinimal() {
-        AppConfig config = new AppConfig(minimalSecureConfig("strong-secret-key"), key -> null);
+        AppConfig config = new AppConfig(minimalSecureConfig(VALID_TEST_KEY), key -> null);
 
         assertEquals(1883, config.getServerPort());
         assertEquals(8883, config.getSslPort());
@@ -62,7 +64,7 @@ class AppConfigTest {
         assertEquals("redis://localhost:6379", config.getRedisConnectionString());
         assertEquals(8080, config.getAdminPort());
         assertTrue(config.isAdminAuthEnabled());
-        assertEquals("strong-secret-key", config.getAdminApiKey());
+        assertEquals(VALID_TEST_KEY, config.getAdminApiKey());
         assertEquals(9090, config.getMetricsPort());
         assertEquals("/metrics", config.getMetricsPath());
     }
@@ -81,10 +83,11 @@ class AppConfigTest {
                                 .put("auth", new JsonObject()
                                         .put("api-key", "${ADMIN_API_KEY:}"))));
 
+        String envKey = "env-admin-key-0123456789abcdef012345";
         Map<String, String> env = Map.of(
                 "REDIS_URL", "rediss://:s3cr3t@redis.internal:6380",
                 "KAFKA_BOOTSTRAP_SERVERS", "kafka-1.internal:9092,kafka-2.internal:9092",
-                "ADMIN_API_KEY", "env-admin-key",
+                "ADMIN_API_KEY", envKey,
                 "ADMIN_CORS_ALLOWED_ORIGINS", "https://admin.example.com, https://ops.example.com"
         );
 
@@ -92,14 +95,37 @@ class AppConfigTest {
 
         assertEquals("rediss://:s3cr3t@redis.internal:6380", config.getRedisConnectionString());
         assertEquals("kafka-1.internal:9092,kafka-2.internal:9092", config.getKafkaBootstrapServers());
-        assertEquals("env-admin-key", config.getAdminApiKey());
+        assertEquals(envKey, config.getAdminApiKey());
         assertEquals(List.of("https://admin.example.com", "https://ops.example.com"),
                 config.getAdminCorsAllowedOrigins());
     }
 
     @Test
+    void resolvesCorsOriginsFromAdminCorsOriginsFallbackEnvVar() {
+        JsonObject raw = minimalSecureConfig(VALID_TEST_KEY);
+        Map<String, String> env = Map.of("ADMIN_CORS_ORIGINS", "https://console.example.com, https://ops.example.com");
+
+        AppConfig config = new AppConfig(raw, env::get);
+
+        assertEquals(List.of("https://console.example.com", "https://ops.example.com"),
+                config.getAdminCorsAllowedOrigins());
+    }
+
+    @Test
+    void rejectsWildcardCorsOrigin() {
+        JsonObject raw = minimalSecureConfig(VALID_TEST_KEY);
+        raw.getJsonObject("dynamq").getJsonObject("admin")
+                .put("cors", new JsonObject().put("allowed-origins", "*"));
+
+        IllegalStateException ex = assertThrows(
+                IllegalStateException.class,
+                () -> new AppConfig(raw, k -> null));
+        assertTrue(ex.getMessage().contains("Wildcard"));
+    }
+
+    @Test
     void resolvesCorsAllowedOriginsFromJsonArrayWithEnvVars() {
-        JsonObject raw = minimalSecureConfig("secret");
+        JsonObject raw = minimalSecureConfig(VALID_TEST_KEY);
         raw.getJsonObject("dynamq").getJsonObject("admin")
                 .put("cors", new JsonObject()
                         .put("allowed-origins", new JsonArray()
@@ -122,6 +148,25 @@ class AppConfigTest {
     }
 
     @Test
+    void failsStartupWhenAdminApiKeyIsShorterThan32CharactersWithoutEchoingSecret() {
+        String shortSecret = "too-short-secret-key-31-chars!!";
+        assertEquals(31, shortSecret.length());
+        IllegalStateException ex = assertThrows(
+                IllegalStateException.class,
+                () -> new AppConfig(minimalSecureConfig(shortSecret), k -> null));
+        assertTrue(ex.getMessage().contains("32"));
+        assertFalse(ex.getMessage().contains(shortSecret));
+
+        String whitespacePaddedShort = "   short-secret   " + " ".repeat(25);
+        assertThrows(IllegalStateException.class,
+                () -> new AppConfig(minimalSecureConfig(whitespacePaddedShort), k -> null));
+
+        String exact32 = "a".repeat(32);
+        AppConfig valid = new AppConfig(minimalSecureConfig(exact32), k -> null);
+        assertEquals(exact32, valid.getAdminApiKey());
+    }
+
+    @Test
     void failsStartupWhenAdminAuthEnabledWithEmptyApiKeyEvenIfInsecureDefaultsOptInSet() {
         JsonObject raw = new JsonObject()
                 .put("dynamq", new JsonObject()
@@ -137,7 +182,7 @@ class AppConfigTest {
 
     @Test
     void failsStartupWhenMqttAuthDisabledWithoutOptIn() {
-        JsonObject raw = minimalSecureConfig("secret");
+        JsonObject raw = minimalSecureConfig(VALID_TEST_KEY);
         raw.getJsonObject("dynamq").put("auth", new JsonObject().put("enabled", false));
 
         IllegalStateException ex = assertThrows(
@@ -148,7 +193,7 @@ class AppConfigTest {
 
     @Test
     void failsStartupWhenAclDisabledWithoutOptIn() {
-        JsonObject raw = minimalSecureConfig("secret");
+        JsonObject raw = minimalSecureConfig(VALID_TEST_KEY);
         raw.getJsonObject("dynamq").put("acl", new JsonObject().put("enabled", false));
 
         IllegalStateException ex = assertThrows(
@@ -201,15 +246,16 @@ class AppConfigTest {
             // Without ADMIN_API_KEY, startup must fail closed
             assertThrows(IllegalStateException.class, () -> new AppConfig(json, k -> null));
 
-            // With ADMIN_API_KEY provided, startup succeeds with safe localhost defaults
-            Map<String, String> env = Map.of("ADMIN_API_KEY", "test-runtime-key");
+            // With ADMIN_API_KEY provided (32+ chars), startup succeeds with safe localhost defaults
+            String runtimeKey = "test-runtime-key-0123456789abcdef012";
+            Map<String, String> env = Map.of("ADMIN_API_KEY", runtimeKey);
             AppConfig config = new AppConfig(json, env::get);
 
             assertTrue(config.isAuthEnabled());
             assertTrue(config.isAclEnabled());
             assertFalse(config.isAclDefaultAllow());
             assertTrue(config.isAdminAuthEnabled());
-            assertEquals("test-runtime-key", config.getAdminApiKey());
+            assertEquals(runtimeKey, config.getAdminApiKey());
             assertEquals("redis://localhost:6379", config.getRedisConnectionString());
             assertEquals("localhost:9092", config.getKafkaBootstrapServers());
             assertTrue(config.getAdminCorsAllowedOrigins().isEmpty());
@@ -219,7 +265,7 @@ class AppConfigTest {
 
     @Test
     void resolvesNodeNameWithPrecedenceOverHostname() {
-        JsonObject raw = minimalSecureConfig("test-key");
+        JsonObject raw = minimalSecureConfig(VALID_TEST_KEY);
         raw.getJsonObject("dynamq")
                 .put("cluster", new JsonObject()
                         .put("enabled", true)
@@ -239,7 +285,7 @@ class AppConfigTest {
 
     @Test
     void resolvesMqttAndAdminPortEnvVarsWithSafeFallback() {
-        JsonObject raw = minimalSecureConfig("test-key");
+        JsonObject raw = minimalSecureConfig(VALID_TEST_KEY);
         raw.getJsonObject("dynamq")
                 .put("server", new JsonObject().put("port", 1884));
         raw.getJsonObject("dynamq").getJsonObject("admin")
@@ -260,7 +306,7 @@ class AppConfigTest {
 
     @Test
     void resolvesRedisHostAndPortPreservingCredentials() {
-        JsonObject raw = minimalSecureConfig("test-key");
+        JsonObject raw = minimalSecureConfig(VALID_TEST_KEY);
         raw.getJsonObject("dynamq")
                 .put("redis", new JsonObject()
                         .put("enabled", true)
@@ -296,16 +342,45 @@ class AppConfigTest {
                                 .put("enabled", true)
                                 .put("api-key", "${ADMIN_API_KEY:default-key}"))));
 
+        String prodSecret = "prod-secret-key-0123456789abcdef0123";
         AppConfig config = new AppConfig(raw, Map.of(
                 "SSL_CERT_PATH", "/etc/certs/tls.crt",
-                "ADMIN_API_KEY", "prod-secret")::get);
+                "ADMIN_API_KEY", prodSecret)::get);
 
         assertTrue(config.isSslEnabled());
         assertEquals("/etc/certs/tls.crt", config.getSslCertPath());
         assertEquals("certs/server.key", config.getSslKeyPath());
         assertEquals("", config.getSslKeyPassword());
         assertTrue(config.isAdminAuthEnabled());
-        assertEquals("prod-secret", config.getAdminApiKey());
+        assertEquals(prodSecret, config.getAdminApiKey());
+    }
+
+    @Test
+    void resolvesAuthAndAclProvidersFromEnvironmentWithSimpleFallback() {
+        JsonObject raw = minimalSecureConfig(VALID_TEST_KEY);
+        raw.getJsonObject("dynamq")
+                .put("auth", new JsonObject()
+                        .put("enabled", true)
+                        .put("provider", "${MQTT_AUTH_PROVIDER:simple}"))
+                .put("acl", new JsonObject()
+                        .put("enabled", true)
+                        .put("provider", "${MQTT_ACL_PROVIDER:simple}"));
+
+        AppConfig defaults = new AppConfig(raw, k -> null);
+        assertEquals("simple", defaults.getAuthProvider());
+        assertEquals("simple", defaults.getAclProvider());
+
+        AppConfig redisBacked = new AppConfig(raw, Map.of(
+                "MQTT_AUTH_PROVIDER", "redis",
+                "MQTT_ACL_PROVIDER", "redis")::get);
+        assertEquals("redis", redisBacked.getAuthProvider());
+        assertEquals("redis", redisBacked.getAclProvider());
+
+        AppConfig blankEnv = new AppConfig(raw, Map.of(
+                "MQTT_AUTH_PROVIDER", "   ",
+                "MQTT_ACL_PROVIDER", "")::get);
+        assertEquals("simple", blankEnv.getAuthProvider());
+        assertEquals("simple", blankEnv.getAclProvider());
     }
 
     @Test
@@ -330,9 +405,11 @@ class AppConfigTest {
                                                 .put("key", "${OPTIONAL_KEY:}")
                                                 .put("role", "VIEWER"))))));
 
+        String primaryAdminKey = "super-secret-admin-key-0123456789abc";
+        String viewerKey = "super-secret-viewer-key-0123456789ab";
         AppConfig config = new AppConfig(raw, Map.of(
-                "PRIMARY_ADMIN_KEY", "super-secret-admin-key",
-                "VIEWER_KEY", "super-secret-viewer-key")::get);
+                "PRIMARY_ADMIN_KEY", primaryAdminKey,
+                "VIEWER_KEY", viewerKey)::get);
 
         assertEquals(250, config.getAdminAuditMaxEntries());
         assertEquals(2, config.getAdminApiKeys().size());
@@ -340,7 +417,27 @@ class AppConfigTest {
         assertEquals(AdminRole.ADMIN, config.getAdminApiKeys().get(0).role());
         assertEquals("readonly-viewer", config.getAdminApiKeys().get(1).name());
         assertEquals(AdminRole.VIEWER, config.getAdminApiKeys().get(1).role());
-        assertFalse(config.getAdminApiKeys().get(0).toString().contains("super-secret-admin-key"));
+        assertFalse(config.getAdminApiKeys().get(0).toString().contains(primaryAdminKey));
+    }
+
+    @Test
+    void rejectsScopedAdminKeyShorterThan32CharactersWithoutEchoingSecret() {
+        String shortScopedKey = "short-scoped-key-only-31-chars!";
+        assertEquals(31, shortScopedKey.length());
+        JsonObject raw = new JsonObject().put("dynamq", new JsonObject()
+                .put("admin", new JsonObject()
+                        .put("auth", new JsonObject()
+                                .put("enabled", true)
+                                .put("keys", new JsonArray()
+                                        .add(new JsonObject()
+                                                .put("name", "weak-viewer")
+                                                .put("key", shortScopedKey)
+                                                .put("role", "VIEWER"))))));
+
+        IllegalStateException ex = assertThrows(IllegalStateException.class, () -> new AppConfig(raw, k -> null));
+        assertTrue(ex.getMessage().contains("32"));
+        assertTrue(ex.getMessage().contains("weak-viewer"));
+        assertFalse(ex.getMessage().contains(shortScopedKey));
     }
 
     @Test

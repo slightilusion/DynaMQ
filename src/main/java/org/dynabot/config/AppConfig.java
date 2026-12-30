@@ -20,6 +20,8 @@ import java.util.function.Function;
 @Getter
 public class AppConfig {
 
+    public static final int MIN_ADMIN_API_KEY_LENGTH = 32;
+
     private final JsonObject config;
 
     // Server configuration
@@ -244,14 +246,18 @@ public class AppConfig {
         // Auth (fail-closed defaults)
         JsonObject auth = dynamq.getJsonObject("auth", new JsonObject());
         this.authEnabled = auth.getBoolean("enabled", true);
-        this.authProvider = auth.getString("provider", "simple");
+        String resolvedAuthProvider = resolveEnvVar(auth.getString("provider", "simple"), env);
+        this.authProvider = (resolvedAuthProvider == null || resolvedAuthProvider.isBlank())
+                ? "simple" : resolvedAuthProvider.trim();
         this.authAllowLegacyPlaintext = auth.getBoolean("allow-legacy-plaintext", false);
         this.authBcryptCost = auth.getInteger("bcrypt-cost", 12);
 
         // ACL (fail-closed defaults)
         JsonObject acl = dynamq.getJsonObject("acl", new JsonObject());
         this.aclEnabled = acl.getBoolean("enabled", true);
-        this.aclProvider = acl.getString("provider", "simple");
+        String resolvedAclProvider = resolveEnvVar(acl.getString("provider", "simple"), env);
+        this.aclProvider = (resolvedAclProvider == null || resolvedAclProvider.isBlank())
+                ? "simple" : resolvedAclProvider.trim();
         this.aclDefaultAllow = acl.getBoolean("default-allow", false);
 
         // Security opt-in
@@ -334,10 +340,27 @@ public class AppConfig {
     }
 
     private void validateSecurityConfig() {
-        if (adminAuthEnabled && adminApiKeys.isEmpty()) {
+        if (adminAuthEnabled) {
+            if (adminApiKeys.isEmpty()) {
+                throw new IllegalStateException(
+                        "Admin API authentication is enabled (dynamq.admin.auth.enabled=true) but no API key is configured. "
+                                + "Set ADMIN_API_KEY, dynamq.admin.auth.api-key, or dynamq.admin.auth.keys to a secret of at least "
+                                + MIN_ADMIN_API_KEY_LENGTH + " characters.");
+            }
+            for (AdminApiKey entry : adminApiKeys) {
+                if (entry.key().trim().length() < MIN_ADMIN_API_KEY_LENGTH) {
+                    throw new IllegalStateException(
+                            "Admin API key '" + entry.name() + "' must be at least " + MIN_ADMIN_API_KEY_LENGTH
+                                    + " characters when dynamq.admin.auth.enabled=true. "
+                                    + "Set ADMIN_API_KEY, dynamq.admin.auth.api-key, or dynamq.admin.auth.keys to a stronger secret.");
+                }
+            }
+        }
+
+        if (adminCorsAllowedOrigins.contains("*")) {
             throw new IllegalStateException(
-                    "Admin API authentication is enabled (dynamq.admin.auth.enabled=true) but no API key is configured. "
-                            + "Set ADMIN_API_KEY, dynamq.admin.auth.api-key, or dynamq.admin.auth.keys.");
+                    "Wildcard CORS origin '*' is not allowed in dynamq.admin.cors.allowed-origins. "
+                            + "Configure explicit trusted origins or leave empty for same-origin only.");
         }
 
         if (!allowInsecureDefaults) {
@@ -371,21 +394,26 @@ public class AppConfig {
             rawOrigins = admin.getValue("cors-allowed-origins");
         }
 
-        if (rawOrigins == null) {
-            return Collections.emptyList();
+        List<String> origins = new ArrayList<>();
+        if (rawOrigins != null) {
+            if (rawOrigins instanceof JsonArray) {
+                JsonArray arr = (JsonArray) rawOrigins;
+                for (int i = 0; i < arr.size(); i++) {
+                    Object item = arr.getValue(i);
+                    if (item != null) {
+                        addResolvedOrigins(origins, item.toString());
+                    }
+                }
+            } else {
+                addResolvedOrigins(origins, rawOrigins.toString());
+            }
         }
 
-        List<String> origins = new ArrayList<>();
-        if (rawOrigins instanceof JsonArray) {
-            JsonArray arr = (JsonArray) rawOrigins;
-            for (int i = 0; i < arr.size(); i++) {
-                Object item = arr.getValue(i);
-                if (item != null) {
-                    addResolvedOrigins(origins, item.toString());
-                }
+        if (origins.isEmpty()) {
+            String fallbackEnv = envLookup.apply("ADMIN_CORS_ORIGINS");
+            if (fallbackEnv != null && !fallbackEnv.isBlank()) {
+                addResolvedOrigins(origins, fallbackEnv);
             }
-        } else {
-            addResolvedOrigins(origins, rawOrigins.toString());
         }
 
         return Collections.unmodifiableList(origins);
@@ -402,6 +430,20 @@ public class AppConfig {
                 origins.add(trimmed);
             }
         }
+    }
+
+    /**
+     * Resolve environment variable placeholders like ${VAR:default} using this config's env lookup.
+     */
+    public String resolveEnv(String value) {
+        return resolveEnvVar(value, this.envLookup);
+    }
+
+    /**
+     * Look up an environment variable using this config's env lookup.
+     */
+    public String getEnv(String name) {
+        return name != null ? this.envLookup.apply(name) : null;
     }
 
     private String resolveEnvVar(String value) {

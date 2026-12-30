@@ -124,7 +124,7 @@ DynaMQ uses nested `dynamq.*` kebab-case YAML configuration in `src/main/resourc
 - **Kafka Producer & Command Consumer**: `dynamq.kafka.producer.acks` (`"all"`), `enable-idempotence`, `dynamq.kafka.consumer.enabled`, `group-id`, `auto-offset-reset`.
 - **Cluster Discovery & Split-Brain**: `DYNAMQ_HAZELCAST_MEMBERS`, `DYNAMQ_HAZELCAST_KUBERNETES_ENABLED`, `DYNAMQ_HAZELCAST_SPLIT_BRAIN_ENABLED`, `DYNAMQ_HAZELCAST_QUORUM_SIZE`, `DYNAMQ_HAZELCAST_SSL_ENABLED`.
 
-Runtime environment overrides supported by `AppConfig`: `NODE_NAME`, `HOSTNAME`, `MQTT_PORT`, `ADMIN_PORT`, `REDIS_URL`, `REDIS_HOST`, `REDIS_PORT`, `KAFKA_BOOTSTRAP_SERVERS`, `ADMIN_API_KEY`, `ADMIN_CORS_ALLOWED_ORIGINS`, `SSL_CERT_PATH`, `SSL_KEY_PATH`, `SSL_KEY_PASSWORD`, `SSL_KEYSTORE_PATH`, `SSL_TRUSTSTORE_PATH`, and `SSL_CA_CERT_PATH`.
+Runtime environment overrides supported by `AppConfig`: `NODE_NAME`, `HOSTNAME`, `MQTT_PORT`, `ADMIN_PORT`, `REDIS_URL`, `REDIS_HOST`, `REDIS_PORT`, `KAFKA_BOOTSTRAP_SERVERS`, `ADMIN_API_KEY` (minimum 32 characters when admin auth is enabled), `ADMIN_CORS_ALLOWED_ORIGINS`, `ADMIN_CORS_ORIGINS`, `MQTT_AUTH_PROVIDER`, `MQTT_ACL_PROVIDER`, `MQTT_AUTH_USERNAME`, `MQTT_AUTH_PASSWORD_HASH`, `MQTT_AUTH_USERS`, `SSL_CERT_PATH`, `SSL_KEY_PATH`, `SSL_KEY_PASSWORD`, `SSL_KEYSTORE_PATH`, `SSL_TRUSTSTORE_PATH`, and `SSL_CA_CERT_PATH`.
 
 ## 🖥️ Admin Console Pages
 

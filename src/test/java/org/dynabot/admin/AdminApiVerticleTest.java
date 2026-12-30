@@ -22,7 +22,7 @@ import static org.junit.jupiter.api.Assertions.*;
 @ExtendWith(VertxExtension.class)
 class AdminApiVerticleTest {
 
-    private static final String API_KEY = "verticle-test-secret-key";
+    private static final String API_KEY = "verticle-test-secret-key-0123456789ab";
     private int adminPort;
     private HttpClient httpClient;
 
@@ -109,11 +109,62 @@ class AdminApiVerticleTest {
                 .compose(id -> {
                     int port = verticle.getActualPort();
                     HttpClient client = vertx.createHttpClient();
-                    return client.request(HttpMethod.GET, port, "127.0.0.1", "/health")
-                            .compose(req -> req.putHeader("Origin", "https://admin.example.com").send());
+                    return client.request(HttpMethod.GET, port, "127.0.0.1", "/api/admin/metrics/realtime")
+                            .compose(req -> req
+                                    .putHeader("Origin", "https://example.invalid")
+                                    .putHeader("X-API-Key", API_KEY)
+                                    .send())
+                            .compose(resp -> {
+                                testContext.verify(() -> {
+                                    assertNull(resp.getHeader("Access-Control-Allow-Origin"));
+                                    assertNotEquals("*", resp.getHeader("Access-Control-Allow-Origin"));
+                                });
+                                return client.request(HttpMethod.OPTIONS, port, "127.0.0.1", "/api/admin/clients/test-client")
+                                        .compose(req -> req
+                                                .putHeader("Origin", "https://example.invalid")
+                                                .putHeader("Access-Control-Request-Method", "DELETE")
+                                                .putHeader("Access-Control-Request-Headers", "X-API-Key")
+                                                .send());
+                            });
                 })
                 .onComplete(testContext.succeeding(resp -> testContext.verify(() -> {
                     assertNull(resp.getHeader("Access-Control-Allow-Origin"));
+                    assertNotEquals("*", resp.getHeader("Access-Control-Allow-Origin"));
+                    testContext.completeNow();
+                })));
+    }
+
+    @Test
+    void preflightOptionsFromUntrustedOriginNeverReturnsWildcardWhenAllowlistConfigured(
+            Vertx vertx, VertxTestContext testContext) {
+        AdminApiVerticle verticle = new AdminApiVerticle();
+        JsonObject config = buildConfig(new JsonArray().add("https://admin.example.com"), 1024L);
+
+        vertx.deployVerticle(verticle, new DeploymentOptions().setConfig(config))
+                .compose(id -> {
+                    int port = verticle.getActualPort();
+                    HttpClient client = vertx.createHttpClient();
+                    return client.request(HttpMethod.OPTIONS, port, "127.0.0.1", "/api/admin/clients/test-client")
+                            .compose(req -> req
+                                    .putHeader("Origin", "https://example.invalid")
+                                    .putHeader("Access-Control-Request-Method", "DELETE")
+                                    .putHeader("Access-Control-Request-Headers", "X-API-Key")
+                                    .send())
+                            .compose(resp -> {
+                                testContext.verify(() -> {
+                                    assertNull(resp.getHeader("Access-Control-Allow-Origin"));
+                                    assertNotEquals("*", resp.getHeader("Access-Control-Allow-Origin"));
+                                });
+                                return client.request(HttpMethod.GET, port, "127.0.0.1", "/api/admin/metrics/realtime")
+                                        .compose(req -> req
+                                                .putHeader("Origin", "https://example.invalid")
+                                                .putHeader("X-API-Key", API_KEY)
+                                                .send());
+                            });
+                })
+                .onComplete(testContext.succeeding(resp -> testContext.verify(() -> {
+                    assertNull(resp.getHeader("Access-Control-Allow-Origin"));
+                    assertNotEquals("*", resp.getHeader("Access-Control-Allow-Origin"));
                     testContext.completeNow();
                 })));
     }
@@ -243,8 +294,8 @@ class AdminApiVerticleTest {
 
     @Test
     void auditMiddlewareRecordsMutatingCallsAndExcludesSecretsAndEnforcesBounds(Vertx vertx, VertxTestContext testContext) {
-        String adminKey = "audit-admin-secret-999";
-        String viewerKey = "audit-viewer-secret-888";
+        String adminKey = "audit-admin-secret-999-0123456789abc";
+        String viewerKey = "audit-viewer-secret-888-0123456789ab";
         JsonObject config = new JsonObject()
                 .put("dynamq", new JsonObject()
                         .put("redis", new JsonObject().put("enabled", false))

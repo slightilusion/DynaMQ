@@ -2,6 +2,13 @@ import axios from 'axios'
 import { API_BASE, API_KEY } from '../config'
 
 export const ADMIN_API_KEY_STORAGE_KEY = 'dynamq_admin_api_key'
+export const AUTH_REQUIRED_EVENT = 'dynamq:auth-required'
+
+export function notifyAuthRequired(status) {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(new CustomEvent(AUTH_REQUIRED_EVENT, { detail: { status } }))
+    }
+}
 
 export function getAdminApiKey() {
     try {
@@ -63,6 +70,7 @@ api.interceptors.response.use(
     error => {
         if (error.response?.status === 401 || error.response?.status === 403) {
             console.error('API Authentication failed. Check API key.')
+            notifyAuthRequired(error.response.status)
         }
         return Promise.reject(error)
     }

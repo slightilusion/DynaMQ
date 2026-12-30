@@ -70,9 +70,14 @@ Use `deploy/docker-compose-server-a.yml` (Nodes 1 & 2) and `deploy/docker-compos
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ADMIN_API_KEY` | **Required** (no default) | Primary `ADMIN` API key (`X-API-Key` header) for `/api/admin/*` |
-| `ADMIN_VIEWER_API_KEY` | `""` (optional) | Read-only `VIEWER` API key (used by `deploy/application.prod.yml` / `dynamq.admin.auth.keys`) |
-| `ADMIN_CORS_ALLOWED_ORIGINS` | `""` (fail-closed) | Comma-separated allowed CORS origins for browser Admin UI |
+| `ADMIN_API_KEY` | **Required** (no default) | Primary `ADMIN` API key (`X-API-Key` header, minimum 32 characters) for `/api/admin/*` |
+| `ADMIN_VIEWER_API_KEY` | `""` (optional) | Read-only `VIEWER` API key (minimum 32 characters; used by `deploy/application.prod.yml` / `dynamq.admin.auth.keys`) |
+| `ADMIN_CORS_ALLOWED_ORIGINS` / `ADMIN_CORS_ORIGINS` | `""` (fail-closed) | Comma-separated allowed CORS origins for browser Admin UI (wildcard `*` rejected) |
+| `MQTT_AUTH_PROVIDER` | `simple` | MQTT authentication backend (`simple` or `redis`) |
+| `MQTT_ACL_PROVIDER` | `simple` | MQTT ACL backend (`simple` or `redis`); defaults to deny-by-default (`default-allow: false`) |
+| `MQTT_AUTH_USERNAME` | `""` | Optional MQTT username loaded by `SimpleAuthProvider` (paired with `MQTT_AUTH_PASSWORD_HASH`) |
+| `MQTT_AUTH_PASSWORD_HASH` | `""` | BCrypt hash (`$2a$`/`$2b$`/`$2y$`) for `MQTT_AUTH_USERNAME` |
+| `MQTT_AUTH_USERS` | `""` | Optional comma- or newline-separated `username:bcrypt_hash` entries for `SimpleAuthProvider` |
 | `NODE_NAME` | `${HOSTNAME:node-1}` | Unique cluster node identifier |
 | `MQTT_PORT` | `1883` | MQTT TCP listener port override |
 | `ADMIN_PORT` | `8080` | Admin REST API port override |

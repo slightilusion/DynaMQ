@@ -6,11 +6,13 @@ Base URL (default): `http://localhost:8080` (configurable via `dynamq.admin.port
 
 All `/api/admin/*` endpoints are protected by `AdminAuthHandler` when `dynamq.admin.auth.enabled` is `true` (enabled by default in `application.yml`, fail-closed on startup if no API key is configured).
 
-Supply your API key via the **`X-API-Key` HTTP header** (query-parameter API keys are not accepted):
+Supply the API key configured via `dynamq.admin.auth.api-key` (`ADMIN_API_KEY`) or `dynamq.admin.auth.keys` (minimum 32 characters) using the **`X-API-Key` HTTP header**:
 
 ```http
 X-API-Key: <your-api-key>
 ```
+
+Query-parameter authentication (`?api-key=...`) is rejected with `401 Unauthorized` to prevent secrets from leaking into URLs, browser history, or access logs.
 
 ### Roles & Multi-Key Configuration
 

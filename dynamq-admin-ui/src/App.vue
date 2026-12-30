@@ -1,8 +1,8 @@
 <script setup>
 import { RouterView } from 'vue-router'
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onUnmounted } from 'vue'
 import { useTheme } from './composables/useTheme'
-import { getAdminApiKey, setAdminApiKey, clearAdminApiKey } from './api'
+import { getAdminApiKey, setAdminApiKey, clearAdminApiKey, AUTH_REQUIRED_EVENT } from './api'
 import { ElMessage } from 'element-plus'
 import {
   HomeFilled,
@@ -31,16 +31,31 @@ const sidebarCollapsed = ref(false)
 const apiKeyDialogVisible = ref(false)
 const apiKeyInput = ref('')
 const hasApiKey = ref(false)
+const authVersion = ref(0)
+const authPromptDismissed = ref(false)
 
 const openApiKeyDialog = () => {
   apiKeyInput.value = getAdminApiKey()
+  authPromptDismissed.value = false
   apiKeyDialogVisible.value = true
+}
+
+const handleDialogBeforeClose = (done) => {
+  authPromptDismissed.value = true
+  done()
+}
+
+const dismissApiKeyDialog = () => {
+  authPromptDismissed.value = true
+  apiKeyDialogVisible.value = false
 }
 
 const saveApiKey = () => {
   setAdminApiKey(apiKeyInput.value)
   hasApiKey.value = Boolean(getAdminApiKey())
+  authPromptDismissed.value = false
   apiKeyDialogVisible.value = false
+  authVersion.value += 1
   ElMessage.success(hasApiKey.value ? 'API Key 已保存到当前会话' : 'API Key 已清除')
 }
 
@@ -48,17 +63,34 @@ const handleClearApiKey = () => {
   clearAdminApiKey()
   apiKeyInput.value = ''
   hasApiKey.value = false
+  authPromptDismissed.value = true
   apiKeyDialogVisible.value = false
   ElMessage.info('API Key 已清除')
 }
 
-// 从localStorage读取状态
+const handleAuthRequired = () => {
+  hasApiKey.value = Boolean(getAdminApiKey())
+  if (!apiKeyDialogVisible.value && !authPromptDismissed.value) {
+    apiKeyInput.value = getAdminApiKey()
+    apiKeyDialogVisible.value = true
+  }
+}
+
+// 从localStorage读取状态并在首次加载无 API Key 时提示输入
 onMounted(() => {
   const saved = localStorage.getItem('sidebar-collapsed')
   if (saved !== null) {
     sidebarCollapsed.value = saved === 'true'
   }
   hasApiKey.value = Boolean(getAdminApiKey())
+  if (!hasApiKey.value) {
+    apiKeyDialogVisible.value = true
+  }
+  window.addEventListener(AUTH_REQUIRED_EVENT, handleAuthRequired)
+})
+
+onUnmounted(() => {
+  window.removeEventListener(AUTH_REQUIRED_EVENT, handleAuthRequired)
 })
 
 // 切换收缩状态
@@ -135,13 +167,13 @@ const navItems = [
     
     <!-- Main Content -->
     <main class="main">
-      <RouterView />
+      <RouterView :key="authVersion" />
     </main>
 
     <!-- Runtime API Key Dialog (stored in sessionStorage only) -->
-    <el-dialog v-model="apiKeyDialogVisible" title="Admin API Key" width="420px">
+    <el-dialog v-model="apiKeyDialogVisible" title="Admin API Key" width="420px" :before-close="handleDialogBeforeClose">
       <p style="margin: 0 0 12px; font-size: 13px; color: var(--text-secondary);">
-        请输入管理员 API Key（仅保存在当前浏览器会话的 sessionStorage 中；若由反向代理注入 X-API-Key，可留空）。
+        请输入管理员 API Key（仅保存在当前浏览器会话的 sessionStorage 中，请求通过 X-API-Key 头发送；若由反向代理注入，可留空）。
       </p>
       <el-input
         v-model="apiKeyInput"
@@ -152,7 +184,7 @@ const navItems = [
       />
       <template #footer>
         <el-button v-if="hasApiKey" @click="handleClearApiKey">清除</el-button>
-        <el-button @click="apiKeyDialogVisible = false">取消</el-button>
+        <el-button @click="dismissApiKeyDialog">取消</el-button>
         <el-button type="primary" @click="saveApiKey">保存</el-button>
       </template>
     </el-dialog>
