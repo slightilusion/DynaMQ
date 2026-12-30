@@ -6,9 +6,9 @@ import * as ElementPlusIconsVue from '@element-plus/icons-vue'
 import axios from 'axios'
 import App from './App.vue'
 import router from './router'
+import { API_KEY } from './config'
 
 // Configure axios with API key
-const API_KEY = import.meta.env.VITE_API_KEY || 'dynamq-admin-secret-key'
 axios.defaults.headers.common['X-API-Key'] = API_KEY
 
 // Add response interceptor for auth errors

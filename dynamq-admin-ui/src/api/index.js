@@ -1,7 +1,5 @@
 import axios from 'axios'
-
-const API_BASE = import.meta.env.VITE_API_BASE || ''
-const API_KEY = import.meta.env.VITE_API_KEY || 'dynamq-admin-secret-key'
+import { API_BASE, API_KEY } from '../config'
 
 const api = axios.create({
     baseURL: API_BASE,

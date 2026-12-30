@@ -63,12 +63,12 @@
 - Maven 3.6+
 - Docker & Docker Compose (for cluster deployment)
 
-### Build
+### Build & Verify
 
 ```bash
 git clone https://github.com/slightilusion/DynaMQ.git
 cd DynaMQ
-mvn clean package -DskipTests
+mvn clean verify
 ```
 
 ### Run Standalone
@@ -81,7 +81,7 @@ java -jar target/DynaMQ-1.0-SNAPSHOT.jar
 
 ```bash
 cd deploy
-docker-compose up -d
+docker compose up -d --build
 ```
 
 ## 📡 Ports
@@ -89,40 +89,72 @@ docker-compose up -d
 | Service | Port | Description |
 |---------|------|-------------|
 | MQTT | 1883 | MQTT Protocol |
-| Admin API | 8080 | REST API |
+| MQTT over TLS | 8883 | Optional SSL/TLS MQTT |
+| MQTT over WebSocket | 8083 | Optional WebSocket MQTT (`/mqtt`) |
+| Admin API | 8080 | REST API (`/health`, `/api/admin/*`) |
 | Admin UI | 3000 | Web Console |
-| Metrics | 8080/metrics | Prometheus Endpoint |
+| Metrics | 9090/metrics | Prometheus Endpoint |
 
 ## ⚙️ Configuration
 
-DynaMQ uses YAML configuration. Key settings:
+DynaMQ uses nested `dynamq.*` kebab-case YAML configuration in `src/main/resources/application.yml`. Key settings:
 
 ```yaml
-mqtt:
-  port: 1883
-  maxMessageSize: 65535
+dynamq:
+  server:
+    port: 1883
+    ssl-port: 8883
+    websocket-port: 8083
+    max-connections: 150000
+    verticle-instances: 8
 
-cluster:
-  enabled: true
-  
-redis:
-  host: localhost
-  port: 6379
+  mqtt:
+    max-message-size: 65536
+    default-qos: 1
+    keep-alive-max: 300
+    session-expiry: 86400
 
-kafka:
-  enabled: false
-  bootstrapServers: localhost:9092
+  cluster:
+    enabled: true
+    type: hazelcast
+    node-name: ${HOSTNAME:node-1}
+
+  admin:
+    port: 8080
+    auth:
+      enabled: true
+      api-key: ${ADMIN_API_KEY:dynamq-admin-secret-key}
+
+  redis:
+    enabled: true
+    connection-string: redis://localhost:6379
+    max-pool-size: 512
+    max-waiting-handlers: 2048
+
+  kafka:
+    enabled: true
+    bootstrap-servers: localhost:9092
+    topic-prefix: dynamq.
+
+  metrics:
+    enabled: true
+    port: 9090
+    path: /metrics
 ```
+
+Runtime environment overrides supported by `AppConfig`: `NODE_NAME`, `HOSTNAME`, `MQTT_PORT`, `ADMIN_PORT`, `REDIS_HOST`, `REDIS_PORT`, `ADMIN_API_KEY`, `SSL_CERT_PATH`, `SSL_KEY_PATH`, and `SSL_KEY_PASSWORD`.
 
 ## 📊 Monitoring
 
-Access Prometheus metrics at `http://localhost:8080/metrics`
+Access Prometheus metrics at `http://localhost:9090/metrics` (health checks also available at `http://localhost:9090/health` and `http://localhost:9090/ready`).
 
 Key metrics:
-- `dynamq_connections_total` - Total active connections
+- `dynamq_connections_active` - Current active MQTT connections
+- `dynamq_connections_total` - Total MQTT connections since startup
+- `dynamq_connections_rejected` - Total rejected connections
 - `dynamq_messages_received_total` - Messages received
 - `dynamq_messages_sent_total` - Messages sent
-- `dynamq_subscriptions_total` - Active subscriptions
+- `dynamq_subscriptions_count` - Active subscriptions
 
 ## 🛠️ Tech Stack
 
@@ -138,7 +170,7 @@ Key metrics:
 ## 📖 Documentation
 
 - [Deployment Guide](deploy/README.md)
-- [API Documentation](docs/API.md) *(coming soon)*
+- [API Documentation](docs/API.md)
 
 ## 📄 License
 

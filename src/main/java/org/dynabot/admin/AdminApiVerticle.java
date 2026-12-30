@@ -29,7 +29,7 @@ public class AdminApiVerticle extends AbstractVerticle {
     public void start(Promise<Void> startPromise) {
         appConfig = new AppConfig(config());
 
-        int port = config().getInteger("admin.port", 8080);
+        int port = appConfig.getAdminPort();
 
         // Create admin controller
         adminController = new AdminController(vertx, appConfig);
