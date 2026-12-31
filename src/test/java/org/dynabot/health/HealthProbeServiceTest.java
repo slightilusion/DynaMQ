@@ -198,4 +198,51 @@ class HealthProbeServiceTest {
 
         assertTrue(testContext.awaitCompletion(10, TimeUnit.SECONDS));
     }
+
+    @Test
+    void testMarkDrainingImmediatelyBypassesHealthyCache(Vertx vertx, VertxTestContext testContext) throws Throwable {
+        JsonObject config = new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("cluster", new JsonObject().put("enabled", false))
+                        .put("redis", new JsonObject().put("enabled", true))
+                        .put("kafka", new JsonObject().put("enabled", false)));
+        AppConfig appConfig = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(config));
+
+        AtomicInteger probeCalls = new AtomicInteger(0);
+        HealthProbeService service = new HealthProbeService(
+                vertx,
+                appConfig,
+                1000L,
+                60_000L, // long cache TTL to prove markDraining bypasses cache immediately
+                () -> {
+                    probeCalls.incrementAndGet();
+                    return Future.succeededFuture(HealthProbeService.ComponentHealth.up("redis"));
+                },
+                null,
+                null);
+
+        service.checkHealth()
+                .compose(upReport -> {
+                    testContext.verify(() -> {
+                        assertTrue(upReport.isHealthy());
+                        assertFalse(upReport.isDraining());
+                        assertEquals(1, probeCalls.get());
+                    });
+                    service.markDraining();
+                    assertTrue(service.isDraining());
+                    return service.checkHealth();
+                })
+                .onComplete(testContext.succeeding(drainingReport -> testContext.verify(() -> {
+                    assertFalse(drainingReport.isHealthy(), "Draining report must be unhealthy");
+                    assertTrue(drainingReport.isDraining(), "Draining report must flag draining=true");
+                    JsonObject json = drainingReport.toJson("READY", null);
+                    assertEquals("DRAINING", json.getString("status"));
+                    assertEquals(Boolean.TRUE, json.getBoolean("draining"));
+                    assertEquals(1, probeCalls.get(), "Draining check must not invoke dependency probes");
+                    service.close();
+                    testContext.completeNow();
+                })));
+
+        assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));
+    }
 }

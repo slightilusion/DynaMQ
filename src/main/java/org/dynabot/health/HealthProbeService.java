@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
@@ -52,9 +53,20 @@ public class HealthProbeService {
     private volatile HealthReport cachedReport;
     private volatile long cachedAtMs;
     private Future<HealthReport> inFlightHealthCheck;
+    private final AtomicBoolean draining = new AtomicBoolean(false);
 
     public static HealthProbeService getShared(Vertx vertx, AppConfig config) {
         return SHARED_INSTANCES.computeIfAbsent(vertx, v -> new HealthProbeService(v, config));
+    }
+
+    public static void markSharedDraining(Vertx vertx) {
+        if (vertx == null) {
+            return;
+        }
+        HealthProbeService existing = SHARED_INSTANCES.get(vertx);
+        if (existing != null) {
+            existing.markDraining();
+        }
     }
 
     public static void clearShared(Vertx vertx) {
@@ -99,9 +111,31 @@ public class HealthProbeService {
     }
 
     /**
+     * Mark this broker instance as draining for shutdown.
+     * Immediately flips readiness checks to unhealthy (HTTP 503) and bypasses any cached healthy report.
+     */
+    public void markDraining() {
+        if (draining.compareAndSet(false, true)) {
+            log.info("HealthProbeService marked as draining; readiness probes will return 503");
+        }
+        invalidateCache();
+    }
+
+    /**
+     * Returns true if the broker has entered shutdown draining state.
+     */
+    public boolean isDraining() {
+        return draining.get();
+    }
+
+    /**
      * Run or return cached health check across all dependencies.
      */
     public Future<HealthReport> checkHealth() {
+        if (draining.get()) {
+            return Future.succeededFuture(buildDrainingReport());
+        }
+
         long now = System.currentTimeMillis();
         HealthReport current = cachedReport;
         if (current != null && (now - cachedAtMs) < cacheTtlMs) {
@@ -109,6 +143,9 @@ public class HealthProbeService {
         }
 
         synchronized (this) {
+            if (draining.get()) {
+                return Future.succeededFuture(buildDrainingReport());
+            }
             now = System.currentTimeMillis();
             if (cachedReport != null && (now - cachedAtMs) < cacheTtlMs) {
                 return Future.succeededFuture(cachedReport);
@@ -131,6 +168,9 @@ public class HealthProbeService {
 
             Future<HealthReport> combined = Future.all(redisFuture, kafkaFuture, hazelcastFuture)
                     .map(cf -> {
+                        if (draining.get()) {
+                            return buildDrainingReport();
+                        }
                         ComponentHealth redis = redisFuture.result();
                         ComponentHealth kafka = kafkaFuture.result();
                         ComponentHealth hazelcast = hazelcastFuture.result();
@@ -139,7 +179,7 @@ public class HealthProbeService {
                     })
                     .onComplete(ar -> {
                         synchronized (HealthProbeService.this) {
-                            if (ar.succeeded()) {
+                            if (ar.succeeded() && !draining.get()) {
                                 cachedReport = ar.result();
                                 cachedAtMs = System.currentTimeMillis();
                             }
@@ -152,6 +192,19 @@ public class HealthProbeService {
             }
             return combined;
         }
+    }
+
+    private HealthReport buildDrainingReport() {
+        ComponentHealth redis = config != null && config.isRedisEnabled()
+                ? ComponentHealth.down("redis", "Broker is draining")
+                : ComponentHealth.disabled("redis");
+        ComponentHealth kafka = config != null && config.isKafkaEnabled()
+                ? ComponentHealth.down("kafka", "Broker is draining")
+                : ComponentHealth.disabled("kafka");
+        ComponentHealth hazelcast = config != null && config.isClusterEnabled()
+                ? ComponentHealth.down("hazelcast", "Broker is draining")
+                : ComponentHealth.disabled("hazelcast");
+        return new HealthReport(false, true, Instant.now().toString(), redis, kafka, hazelcast);
     }
 
     /**
@@ -398,6 +451,7 @@ public class HealthProbeService {
 
     public static class HealthReport {
         private final boolean healthy;
+        private final boolean draining;
         private final String timestamp;
         private final ComponentHealth redis;
         private final ComponentHealth kafka;
@@ -405,7 +459,13 @@ public class HealthProbeService {
 
         public HealthReport(boolean healthy, String timestamp, ComponentHealth redis,
                             ComponentHealth kafka, ComponentHealth hazelcast) {
+            this(healthy, false, timestamp, redis, kafka, hazelcast);
+        }
+
+        public HealthReport(boolean healthy, boolean draining, String timestamp, ComponentHealth redis,
+                            ComponentHealth kafka, ComponentHealth hazelcast) {
             this.healthy = healthy;
+            this.draining = draining;
             this.timestamp = timestamp;
             this.redis = redis;
             this.kafka = kafka;
@@ -414,6 +474,10 @@ public class HealthProbeService {
 
         public boolean isHealthy() {
             return healthy;
+        }
+
+        public boolean isDraining() {
+            return draining;
         }
 
         public String getTimestamp() {
@@ -443,10 +507,15 @@ public class HealthProbeService {
                     .put("kafka", kafkaJson)
                     .put("hazelcast", hazelcast.toJson());
 
-            return new JsonObject()
-                    .put("status", healthy ? healthyStatusLabel : "DOWN")
+            String statusLabel = draining ? "DRAINING" : (healthy ? healthyStatusLabel : "DOWN");
+            JsonObject json = new JsonObject()
+                    .put("status", statusLabel)
                     .put("timestamp", timestamp)
                     .put("components", components);
+            if (draining) {
+                json.put("draining", true);
+            }
+            return json;
         }
     }
 }
