@@ -26,6 +26,7 @@ import org.dynabot.cluster.ClusterConfigLoader;
 import org.dynabot.cluster.ClusterMessageRouter;
 import org.dynabot.cluster.NodeHealthMonitor;
 import org.dynabot.config.AppConfig;
+import org.dynabot.health.HealthProbeService;
 import org.dynabot.kafka.KafkaCommandConsumer;
 import org.dynabot.metrics.MetricsVerticle;
 import org.dynabot.mqtt.MqttBrokerVerticle;
@@ -100,11 +101,18 @@ public class DynaMQApplication {
                 log.info("Shutdown hook triggered - initiating graceful shutdown...");
 
                 try {
-                    long shutdownTimeout = 10000; // 10 seconds
-                    shutdownAsync()
-                            .toCompletionStage()
-                            .toCompletableFuture()
-                            .get(shutdownTimeout, TimeUnit.MILLISECONDS);
+                    long shutdownTimeout = resolveShutdownTimeoutMs(appConfig);
+                    if (shutdownTimeout > 0) {
+                        shutdownAsync()
+                                .toCompletionStage()
+                                .toCompletableFuture()
+                                .get(shutdownTimeout, TimeUnit.MILLISECONDS);
+                    } else {
+                        shutdownAsync()
+                                .toCompletionStage()
+                                .toCompletableFuture()
+                                .get();
+                    }
 
                     log.info("Graceful shutdown completed successfully");
                 } catch (Exception e) {
@@ -113,16 +121,22 @@ public class DynaMQApplication {
             }
         }, "DynaMQ-Shutdown-Hook"));
 
-        log.info("Shutdown hook registered for graceful shutdown");
+        log.info("Shutdown hook registered for graceful shutdown (timeout={}ms)", resolveShutdownTimeoutMs(appConfig));
+    }
+
+    static long resolveShutdownTimeoutMs(AppConfig config) {
+        return config != null ? config.getShutdownTimeoutMs() : AppConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS;
     }
 
     /**
      * Perform ordered asynchronous graceful shutdown:
-     * 1. Stop node-level KafkaCommandConsumer
-     * 2. Stop NodeHealthMonitor and await Redis unregistration
-     * 3. Undeploy verticles (closes HTTP/MQTT/SSL/WS listeners and Kafka producers)
-     * 4. Close shared ResilientRedisClient
-     * 5. Close Vert.x instance
+     * 1. Mark HealthProbeService as draining so /ready immediately returns HTTP 503
+     * 2. Wait readiness-drain-delay-ms before undeploying verticles
+     * 3. Stop node-level KafkaCommandConsumer
+     * 4. Undeploy verticles (admin, MQTT broker drain + listener/endpoint close + Kafka flush, metrics)
+     * 5. Stop NodeHealthMonitor (await Redis unregistration) and shared cluster/session/retain/ACL managers
+     * 6. Close shared HealthProbeService and ResilientRedisClient
+     * 7. Close Vert.x instance
      */
     public static Future<Void> shutdownAsync() {
         List<String> deploymentIds = new ArrayList<>();
@@ -135,51 +149,76 @@ public class DynaMQApplication {
         if (metricsDeploymentId != null) {
             deploymentIds.add(metricsDeploymentId);
         }
-        if (sharedClusterRouter != null) {
-            sharedClusterRouter.stop();
-        }
-        if (sharedRetainMessageStore instanceof RedisRetainMessageStore) {
-            ((RedisRetainMessageStore) sharedRetainMessageStore).stop();
-        }
-        if (sharedAclProvider instanceof RedisAclProvider) {
-            ((RedisAclProvider) sharedAclProvider).stop();
-        }
-        return shutdownAsync(vertx, kafkaCommandConsumer, nodeHealthMonitor, sharedSessionManager, deploymentIds);
+        long readinessDrainDelayMs = appConfig != null ? appConfig.getReadinessDrainDelayMs() : 0L;
+        return shutdownAsync(
+                vertx,
+                readinessDrainDelayMs,
+                null,
+                kafkaCommandConsumer,
+                nodeHealthMonitor,
+                sharedSessionManager,
+                sharedClusterRouter,
+                sharedRetainMessageStore,
+                sharedAclProvider,
+                deploymentIds);
     }
 
     /**
-     * Ordered shutdown helper (package-private/public for testing).
+     * Ordered shutdown helper (package-private for testing, backwards-compatible signature).
      */
     static Future<Void> shutdownAsync(Vertx targetVertx,
             KafkaCommandConsumer commandConsumer,
             NodeHealthMonitor healthMonitor,
             SessionManager sessionManager,
             List<String> deploymentIds) {
+        return shutdownAsync(targetVertx, 0L, null, commandConsumer, healthMonitor,
+                sessionManager, null, null, null, deploymentIds);
+    }
+
+    /**
+     * Full phased shutdown helper (package-private for testing).
+     */
+    static Future<Void> shutdownAsync(Vertx targetVertx,
+            long readinessDrainDelayMs,
+            HealthProbeService healthProbeService,
+            KafkaCommandConsumer commandConsumer,
+            NodeHealthMonitor healthMonitor,
+            SessionManager sessionManager,
+            ClusterMessageRouter clusterRouter,
+            RetainMessageStore retainMessageStore,
+            AclProvider aclProvider,
+            List<String> deploymentIds) {
         if (targetVertx == null) {
             return Future.succeededFuture();
         }
 
-        // Step 1: Stop KafkaCommandConsumer
-        Future<Void> step1 = commandConsumer != null
+        // Phase 1: Flip readiness probe to draining (HTTP 503) immediately
+        if (healthProbeService != null) {
+            healthProbeService.markDraining();
+        }
+        HealthProbeService.markSharedDraining(targetVertx);
+
+        // Phase 2: Pre-undeploy readiness wait so load balancers stop sending new connections
+        Future<Void> readinessWait;
+        if (readinessDrainDelayMs > 0L) {
+            log.info("Waiting {}ms for readiness drain before undeploying verticles...", readinessDrainDelayMs);
+            Promise<Void> waitPromise = Promise.promise();
+            targetVertx.setTimer(readinessDrainDelayMs, id -> waitPromise.complete());
+            readinessWait = waitPromise.future();
+        } else {
+            readinessWait = Future.succeededFuture();
+        }
+
+        // Phase 3: Stop KafkaCommandConsumer
+        Future<Void> step3 = readinessWait.compose(v -> commandConsumer != null
                 ? commandConsumer.stop().recover(err -> {
                     log.warn("Error stopping KafkaCommandConsumer: {}", err.getMessage());
                     return Future.succeededFuture();
                 })
-                : Future.succeededFuture();
-
-        // Step 2: Stop NodeHealthMonitor (await Redis unregistration before closing Redis/Vert.x)
-        Future<Void> step2 = step1.compose(v -> healthMonitor != null
-                ? healthMonitor.stop().recover(err -> {
-                    log.warn("Error stopping NodeHealthMonitor: {}", err.getMessage());
-                    return Future.succeededFuture();
-                })
                 : Future.succeededFuture());
 
-        // Step 3: Stop node-level SessionManager pub/sub if applicable, then undeploy verticles
-        Future<Void> step3 = step2.compose(v -> {
-            if (sessionManager instanceof RedisSessionManager) {
-                ((RedisSessionManager) sessionManager).stop();
-            }
+        // Phase 4: Undeploy verticles (closes MQTT listeners, drains QoS handshakes, flushes Kafka)
+        Future<Void> step4 = step3.compose(v -> {
             if (deploymentIds == null || deploymentIds.isEmpty()) {
                 return Future.succeededFuture();
             }
@@ -195,14 +234,34 @@ public class DynaMQApplication {
             return chain;
         });
 
-        // Step 4: Close shared Redis client
-        Future<Void> step4 = step3.compose(v -> {
+        // Phase 5: Stop NodeHealthMonitor and shared cluster/session managers only after verticle draining finishes
+        Future<Void> step5 = step4.compose(v -> healthMonitor != null
+                ? healthMonitor.stop().recover(err -> {
+                    log.warn("Error stopping NodeHealthMonitor: {}", err.getMessage());
+                    return Future.succeededFuture();
+                })
+                : Future.succeededFuture());
+
+        Future<Void> step6 = step5.compose(v -> {
+            if (clusterRouter != null) {
+                clusterRouter.stop();
+            }
+            if (sessionManager instanceof RedisSessionManager) {
+                ((RedisSessionManager) sessionManager).stop();
+            }
+            if (retainMessageStore instanceof RedisRetainMessageStore) {
+                ((RedisRetainMessageStore) retainMessageStore).stop();
+            }
+            if (aclProvider instanceof RedisAclProvider) {
+                ((RedisAclProvider) aclProvider).stop();
+            }
+            HealthProbeService.clearShared(targetVertx);
             ResilientRedisClient.closeShared(targetVertx);
             return Future.succeededFuture();
         });
 
-        // Step 5: Close Vert.x
-        return step4.compose(v -> targetVertx.close());
+        // Phase 6: Close Vert.x
+        return step6.compose(v -> targetVertx.close());
     }
 
     private static Future<JsonObject> loadConfiguration(Vertx vertx) {

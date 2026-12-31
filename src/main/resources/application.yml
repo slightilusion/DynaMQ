@@ -9,6 +9,9 @@ dynamq:
     proxy-protocol-enabled: false
     idle-timeout-seconds: 450
     reuse-port: true
+    readiness-drain-delay-ms: 5000
+    drain-timeout-ms: 15000
+    shutdown-timeout-ms: 30000
     
   mqtt:
     max-message-size: 65536

@@ -140,4 +140,80 @@ class ShutdownHardeningTest {
 
         assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));
     }
+
+    @Test
+    void applicationShutdownFlipsReadinessBeforeDelayAndStopsClusterManagersAfterVerticleDrain(
+            VertxTestContext testContext) throws Throwable {
+        Vertx dedicatedVertx = Vertx.vertx();
+        FakeRedisSupport.InMemoryRedis redis = new FakeRedisSupport.InMemoryRedis();
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("server", new JsonObject()
+                                .put("readiness-drain-delay-ms", 120L)
+                                .put("drain-timeout-ms", 1000L)
+                                .put("shutdown-timeout-ms", 5000L))
+                        .put("cluster", new JsonObject().put("enabled", false).put("node-name", "node-phased-shutdown"))
+                        .put("redis", new JsonObject().put("enabled", false))
+                        .put("kafka", new JsonObject().put("enabled", false)))));
+
+        org.dynabot.health.HealthProbeService probeService =
+                new org.dynabot.health.HealthProbeService(dedicatedVertx, config, 1000L, 60_000L);
+        SessionManager sessionManager = SessionManager.create(dedicatedVertx, config);
+        NodeHealthMonitor monitor = new NodeHealthMonitor(dedicatedVertx, config, sessionManager, redis.api());
+        redis.api().set(List.of("dynamq:node:node-phased-shutdown", "99999"));
+        redis.api().sadd(List.of("dynamq:nodes:active", "node-phased-shutdown"));
+
+        List<String> order = new java.util.concurrent.CopyOnWriteArrayList<>();
+        io.vertx.core.AbstractVerticle dummyMqttVerticle = new io.vertx.core.AbstractVerticle() {
+            @Override
+            public void stop(io.vertx.core.Promise<Void> stopPromise) {
+                order.add("verticle-stop-start");
+                // NodeHealthMonitor must still be registered while verticle is draining
+                assertTrue(probeService.isDraining(), "HealthProbeService must already be draining before verticle stop");
+                assertTrue(redis.strings.containsKey("dynamq:node:node-phased-shutdown"),
+                        "NodeHealthMonitor must NOT unregister before verticle draining finishes");
+                dedicatedVertx.setTimer(30L, id -> {
+                    order.add("verticle-stop-complete");
+                    stopPromise.complete();
+                });
+            }
+        };
+
+        String deploymentId = dedicatedVertx.deployVerticle(dummyMqttVerticle)
+                .toCompletionStage()
+                .toCompletableFuture()
+                .get(5, TimeUnit.SECONDS);
+
+        long startMs = System.currentTimeMillis();
+        Future<Void> shutdownFuture = DynaMQApplication.shutdownAsync(
+                dedicatedVertx,
+                config.getReadinessDrainDelayMs(),
+                probeService,
+                null,
+                monitor,
+                sessionManager,
+                null,
+                null,
+                null,
+                List.of(deploymentId));
+
+        // Immediately after shutdownAsync() is called, readiness must be draining
+        assertTrue(probeService.isDraining(),
+                "shutdownAsync() must immediately mark HealthProbeService as draining");
+        assertTrue(order.isEmpty(),
+                "Verticle must not be undeployed before readiness-drain-delay-ms elapses");
+
+        shutdownFuture.onComplete(testContext.succeeding(v -> testContext.verify(() -> {
+            long elapsedMs = System.currentTimeMillis() - startMs;
+            assertTrue(elapsedMs >= 100L,
+                    "shutdownAsync() must wait for readiness-drain-delay-ms before completing");
+            assertEquals(List.of("verticle-stop-start", "verticle-stop-complete"), order);
+            assertFalse(redis.strings.containsKey("dynamq:node:node-phased-shutdown"),
+                    "NodeHealthMonitor must unregister after verticle draining completes");
+            assertEquals(5000L, DynaMQApplication.resolveShutdownTimeoutMs(config));
+            testContext.completeNow();
+        })));
+
+        assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));
+    }
 }

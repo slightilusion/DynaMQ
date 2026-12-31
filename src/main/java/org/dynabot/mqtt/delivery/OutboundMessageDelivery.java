@@ -14,6 +14,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Shared outbound MQTT delivery guard.
@@ -34,6 +35,7 @@ public class OutboundMessageDelivery {
     private final int writeQueueHighWaterMark;
     private final int writeQueueLowWaterMark;
     private final int backpressureDisconnectThreshold;
+    private final AtomicBoolean draining = new AtomicBoolean(false);
 
     public OutboundMessageDelivery(SessionManager sessionManager, AppConfig config) {
         this(sessionManager,
@@ -148,10 +150,21 @@ public class OutboundMessageDelivery {
     }
 
     /**
+     * Suppress queue draining while the broker verticle is draining inflight handshakes for shutdown.
+     */
+    public void setDraining(boolean draining) {
+        this.draining.set(draining);
+    }
+
+    public boolean isDraining() {
+        return this.draining.get();
+    }
+
+    /**
      * Drain queued messages into the inflight window when capacity and write-queue headroom are available.
      */
     public void drainQueue(ClientSession session) {
-        if (session == null) {
+        if (session == null || draining.get()) {
             return;
         }
         session.ensureInitialized();

@@ -39,6 +39,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -90,6 +91,13 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     private final AtomicLong totalMessagesReceived = new AtomicLong(0);
     private final AtomicLong totalMessagesSent = new AtomicLong(0);
     private Long idleSweepTimerId;
+
+    // Graceful shutdown / draining state
+    private static final long DRAIN_POLL_INTERVAL_MS = 50L;
+    private final AtomicBoolean draining = new AtomicBoolean(false);
+    private final AtomicBoolean closingEndpoints = new AtomicBoolean(false);
+    private final AtomicInteger pendingPersistOps = new AtomicInteger(0);
+    private volatile Runnable drainCheckCallback;
 
     public MqttBrokerVerticle() {
         this(null, null, null, null);
@@ -331,28 +339,34 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     @Override
     public void stop(Promise<Void> stopPromise) {
         log.info("Stopping MqttBrokerVerticle: {}", deploymentID());
+        draining.set(true);
+        if (outboundDelivery != null) {
+            outboundDelivery.setDraining(true);
+        }
 
-        // Stop idle sweep timer and retry scheduler
+        // Stop idle sweep timer, but keep retryScheduler and sessionManager active during QoS drain
         if (idleSweepTimerId != null) {
             vertx.cancelTimer(idleSweepTimerId);
             idleSweepTimerId = null;
         }
-        if (retryScheduler != null) {
-            retryScheduler.stop();
-        }
 
-        // Close all client connections gracefully and release any remaining rate limiter slots
-        localSessions.values().forEach(session -> {
-            if (session.getEndpoint() != null && session.getEndpoint().isConnected()) {
-                session.getEndpoint().close();
-            }
-        });
-        localSessions.clear();
-        activeReleaseCallbacks.forEach(Runnable::run);
-        activeReleaseCallbacks.clear();
+        // Phase 1: Close all listeners (TCP, SSL, WebSocket, WSS) first so no new connections arrive
+        closeAllListeners()
+                // Phase 2: Wait for inflight QoS 1/2 handshakes (and state persistence) to drain or timeout
+                .compose(v -> awaitQoSDrain())
+                // Phase 3: Stop retry scheduler, close remaining endpoints cleanly, flush Kafka, stop managers
+                .compose(v -> finishStop())
+                .onComplete(ar -> {
+                    if (ar.failed()) {
+                        log.warn("Some resources encountered errors during MqttBrokerVerticle stop: {}",
+                                ar.cause().getMessage());
+                    }
+                    stopPromise.complete();
+                });
+    }
 
-        // Close all listeners (TCP, SSL, WebSocket, WSS) and Kafka publisher
-        List<Future<?>> closeFutures = new ArrayList<>();
+    private Future<Void> closeAllListeners() {
+        List<Future<?>> listenerCloseFutures = new ArrayList<>();
         Set<MqttServer> serversToClose = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         serversToClose.addAll(startedServers);
         startedServers.clear();
@@ -366,44 +380,169 @@ public class MqttBrokerVerticle extends AbstractVerticle {
             serversToClose.add(wsServer);
         }
         for (MqttServer server : serversToClose) {
-            closeFutures.add(server.close()
-                    .onComplete(ar -> log.info("MQTT Server stopped for verticle: {}", deploymentID())));
+            listenerCloseFutures.add(server.close()
+                    .onComplete(ar -> log.info("MQTT Server stopped for verticle: {}", deploymentID()))
+                    .recover(err -> {
+                        log.warn("Error closing MQTT server listener: {}", err.getMessage());
+                        return Future.succeededFuture();
+                    }));
         }
-        if (publishHandler != null) {
-            closeFutures.add(publishHandler.closeKafkaPublisher());
+        if (listenerCloseFutures.isEmpty()) {
+            return Future.succeededFuture();
+        }
+        return Future.join(listenerCloseFutures).mapEmpty();
+    }
+
+    private Future<Void> awaitQoSDrain() {
+        long drainTimeoutMs = appConfig != null ? appConfig.getDrainTimeoutMs() : 0L;
+        if (drainTimeoutMs <= 0L || isDrainComplete()) {
+            return Future.succeededFuture();
         }
 
-        // Close Pub/Sub connections and local manager resources
-        if (ownsSharedManagers) {
-            if (clusterRouter != null) {
-                clusterRouter.stop();
+        Promise<Void> drainPromise = Promise.promise();
+        AtomicBoolean completed = new AtomicBoolean(false);
+        long[] pollTimerId = new long[] { -1L };
+        long[] timeoutTimerId = new long[] { -1L };
+
+        Runnable completeDrain = () -> {
+            if (completed.compareAndSet(false, true)) {
+                drainCheckCallback = null;
+                if (pollTimerId[0] != -1L) {
+                    vertx.cancelTimer(pollTimerId[0]);
+                }
+                if (timeoutTimerId[0] != -1L) {
+                    vertx.cancelTimer(timeoutTimerId[0]);
+                }
+                drainPromise.tryComplete();
             }
-            if (sessionManager instanceof RedisSessionManager) {
-                ((RedisSessionManager) sessionManager).stop();
+        };
+
+        Runnable check = () -> {
+            if (isDrainComplete()) {
+                log.info("Inflight QoS 1/2 handshakes drained cleanly for verticle: {}", deploymentID());
+                completeDrain.run();
             }
-        }
-        if (routeManager != null) {
-            routeManager.stop();
-        }
-        if (aclProvider instanceof RedisAclProvider) {
-            ((RedisAclProvider) aclProvider).stop();
-        }
-        if (ownsRetainStore && retainMessageStore instanceof RedisRetainMessageStore) {
-            ((RedisRetainMessageStore) retainMessageStore).stop();
+        };
+
+        drainCheckCallback = check;
+        pollTimerId[0] = vertx.setPeriodic(DRAIN_POLL_INTERVAL_MS, id -> check.run());
+        timeoutTimerId[0] = vertx.setTimer(drainTimeoutMs, id -> {
+            if (!isDrainComplete()) {
+                log.warn("QoS drain timeout ({}ms) expired with {} pending handshakes remaining for verticle: {}",
+                        drainTimeoutMs, countPendingQoS(), deploymentID());
+            }
+            completeDrain.run();
+        });
+
+        // Re-check immediately in case handshakes finished while setting up timers
+        check.run();
+
+        return drainPromise.future();
+    }
+
+    private Future<Void> finishStop() {
+        if (retryScheduler != null) {
+            retryScheduler.stop();
         }
 
-        if (closeFutures.isEmpty()) {
-            stopPromise.complete();
-        } else {
-            Future.join(closeFutures)
-                    .onComplete(ar -> {
-                        if (ar.failed()) {
-                            log.warn("Some resources encountered errors during MqttBrokerVerticle stop: {}",
-                                    ar.cause().getMessage());
-                        }
-                        stopPromise.complete();
-                    });
+        // Close remaining client connections gracefully without triggering spurious LWT floods
+        closingEndpoints.set(true);
+        List<ClientSession> remainingSessions = new ArrayList<>(localSessions.values());
+        localSessions.clear();
+        for (ClientSession session : remainingSessions) {
+            if (session == null) {
+                continue;
+            }
+            session.setWillMessage(null);
+            if (sessionManager != null && session.getClientId() != null) {
+                sessionManager.clearWillMessage(session.getClientId(), session.getConnectionId());
+                if (!session.isCleanSession()) {
+                    sessionManager.disconnectSession(session);
+                }
+            }
+            MqttEndpoint ep = session.getEndpoint();
+            if (ep != null && ep.isConnected()) {
+                ep.close();
+            }
         }
+        activeReleaseCallbacks.forEach(Runnable::run);
+        activeReleaseCallbacks.clear();
+
+        Future<Void> kafkaCloseFuture = publishHandler != null
+                ? publishHandler.closeKafkaPublisher().recover(err -> {
+                    log.warn("Error closing Kafka publisher during stop: {}", err.getMessage());
+                    return Future.succeededFuture();
+                })
+                : Future.succeededFuture();
+
+        return kafkaCloseFuture.onComplete(ar -> {
+            // Close Pub/Sub connections and local manager resources only after draining and Kafka flush
+            if (ownsSharedManagers) {
+                if (clusterRouter != null) {
+                    clusterRouter.stop();
+                }
+                if (sessionManager instanceof RedisSessionManager) {
+                    ((RedisSessionManager) sessionManager).stop();
+                }
+            }
+            if (routeManager != null) {
+                routeManager.stop();
+            }
+            if (aclProvider instanceof RedisAclProvider) {
+                ((RedisAclProvider) aclProvider).stop();
+            }
+            if (ownsRetainStore && retainMessageStore instanceof RedisRetainMessageStore) {
+                ((RedisRetainMessageStore) retainMessageStore).stop();
+            }
+        });
+    }
+
+    private boolean isDrainComplete() {
+        return !hasPendingQoS() && pendingPersistOps.get() <= 0;
+    }
+
+    private boolean hasPendingQoS() {
+        for (ClientSession session : localSessions.values()) {
+            if (session == null) {
+                continue;
+            }
+            if ((session.getPendingQoS1() != null && !session.getPendingQoS1().isEmpty())
+                    || (session.getPendingQoS2() != null && !session.getPendingQoS2().isEmpty())
+                    || (session.getInboundQoS2() != null && !session.getInboundQoS2().isEmpty())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private int countPendingQoS() {
+        int count = 0;
+        for (ClientSession session : localSessions.values()) {
+            if (session == null) {
+                continue;
+            }
+            if (session.getPendingQoS1() != null) {
+                count += session.getPendingQoS1().size();
+            }
+            if (session.getPendingQoS2() != null) {
+                count += session.getPendingQoS2().size();
+            }
+            if (session.getInboundQoS2() != null) {
+                count += session.getInboundQoS2().size();
+            }
+        }
+        return count;
+    }
+
+    private void notifyDrainCheck() {
+        Runnable callback = drainCheckCallback;
+        if (callback != null) {
+            callback.run();
+        }
+    }
+
+    public boolean isDraining() {
+        return draining.get();
     }
 
     // Package-private accessors for testing
@@ -431,6 +570,47 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         this.mqttServer = mqttServer;
         this.sslServer = sslServer;
         this.wsServer = wsServer;
+    }
+
+    void addStartedServerForTest(MqttServer server) {
+        if (server != null) {
+            this.startedServers.add(server);
+        }
+    }
+
+    void putLocalSessionForTest(ClientSession session) {
+        if (session != null && session.getClientId() != null) {
+            this.localSessions.put(session.getClientId(), session);
+        }
+    }
+
+    void setRuntimeDependenciesForTest(SessionManager sessionManager, OutboundMessageDelivery outboundDelivery,
+            MessageRetryScheduler retryScheduler, PublishHandler publishHandler, DisconnectHandler disconnectHandler) {
+        this.sessionManager = sessionManager;
+        this.outboundDelivery = outboundDelivery;
+        this.retryScheduler = retryScheduler;
+        this.publishHandler = publishHandler;
+        this.disconnectHandler = disconnectHandler;
+    }
+
+    void handleEndpointForTest(MqttEndpoint endpoint) {
+        handleEndpoint(endpoint);
+    }
+
+    void handlePubackForTest(MqttEndpoint endpoint, ClientSession session, int messageId) {
+        handlePuback(endpoint, session, messageId);
+    }
+
+    void handlePubrecForTest(MqttEndpoint endpoint, ClientSession session, int messageId) {
+        handlePubrec(endpoint, session, messageId);
+    }
+
+    void handlePubrelForTest(MqttEndpoint endpoint, ClientSession session, int messageId) {
+        handlePubrel(endpoint, session, messageId);
+    }
+
+    void handlePubcompForTest(MqttEndpoint endpoint, ClientSession session, int messageId) {
+        handlePubcomp(endpoint, session, messageId);
     }
 
     private void initializeManagers() {
@@ -526,6 +706,19 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
             log.debug("New MQTT connection from: {}, clientId: {}",
                     remoteAddr, clientId);
+
+            // Reject late connections once shutdown draining has started
+            if (draining.get()) {
+                org.dynabot.metrics.MetricsVerticle.incrementRejectedConnections();
+                log.info("Connection rejected because broker is draining: {} clientId={}",
+                        remoteAddr, clientId);
+                try {
+                    endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE);
+                } catch (IllegalStateException e) {
+                    log.debug("Endpoint already closed");
+                }
+                return;
+            }
 
             // Check rate limit before accepting connection
             if (!rateLimiter.allowConnection(remoteAddr)) {
@@ -677,12 +870,12 @@ public class MqttBrokerVerticle extends AbstractVerticle {
             }
         }));
 
-        // Connection close handler (abnormal disconnect)
+        // Connection close handler (abnormal disconnect unless broker is closing endpoints during planned shutdown)
         endpoint.closeHandler(v -> withClientMdc(clientId, () -> {
             releaseSlot.run();
             if (disconnected.compareAndSet(false, true)) {
                 disconnectConsumer.unregister();
-                handleDisconnect(endpoint, session, true);
+                handleDisconnect(endpoint, session, !closingEndpoints.get());
             }
         }));
 
@@ -692,7 +885,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
             releaseSlot.run();
             if (disconnected.compareAndSet(false, true)) {
                 disconnectConsumer.unregister();
-                handleDisconnect(endpoint, session, true);
+                handleDisconnect(endpoint, session, !closingEndpoints.get());
             }
         }));
     }
@@ -752,6 +945,9 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         org.dynabot.metrics.MetricsVerticle.decrementActiveConnections();
 
         boolean removedLocal = localSessions.remove(clientId, session);
+        if (removedLocal) {
+            notifyDrainCheck();
+        }
         if (!removedLocal) {
             // A newer session epoch already replaced this session on this verticle.
             // Do not evict the new session, remove its subscriptions, or publish LWT.
@@ -792,12 +988,20 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         ClientSession.PendingMessage removed = session.getPendingQoS1().remove(messageId);
         if (removed != null) {
             log.debug("QoS 1 message {} acknowledged by {}", messageId, session.getClientId());
-            if (!session.isCleanSession()) {
+            if (!session.isCleanSession() && sessionManager != null) {
+                pendingPersistOps.incrementAndGet();
                 sessionManager.removePendingMessage(session.getClientId(), 1, messageId)
                         .onFailure(err -> log.warn("Failed to remove persisted QoS 1 message {} for {}: {}",
-                                messageId, session.getClientId(), err.getMessage()));
+                                messageId, session.getClientId(), err.getMessage()))
+                        .onComplete(ar -> {
+                            pendingPersistOps.decrementAndGet();
+                            notifyDrainCheck();
+                        });
             }
-            outboundDelivery.drainQueue(session);
+            if (!draining.get() && outboundDelivery != null) {
+                outboundDelivery.drainQueue(session);
+            }
+            notifyDrainCheck();
         }
     }
 
@@ -815,10 +1019,15 @@ public class MqttBrokerVerticle extends AbstractVerticle {
             pending.setSentAt(java.time.Instant.now());
             pending.setRetryCount(0);
 
-            if (!session.isCleanSession()) {
+            if (!session.isCleanSession() && sessionManager != null) {
+                pendingPersistOps.incrementAndGet();
                 sessionManager.savePendingMessage(session.getClientId(), pending)
                         .onFailure(err -> log.warn("Failed to persist PUBREC_RECEIVED state for {} message {}: {}",
-                                session.getClientId(), messageId, err.getMessage()));
+                                session.getClientId(), messageId, err.getMessage()))
+                        .onComplete(ar -> {
+                            pendingPersistOps.decrementAndGet();
+                            notifyDrainCheck();
+                        });
             }
 
             // Send PUBREL (step 3)
@@ -839,10 +1048,18 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
         // Remove only from inbound QoS 2 tracking (separate from outbound pendingQoS2)
         boolean removed = session.removeInboundQoS2(messageId);
-        if (removed && !session.isCleanSession()) {
+        if (removed && !session.isCleanSession() && sessionManager != null) {
+            pendingPersistOps.incrementAndGet();
             sessionManager.removeInboundQoS2(session.getClientId(), messageId)
                     .onFailure(err -> log.warn("Failed to remove persisted inbound QoS 2 ID {} for {}: {}",
-                            messageId, session.getClientId(), err.getMessage()));
+                            messageId, session.getClientId(), err.getMessage()))
+                    .onComplete(ar -> {
+                        pendingPersistOps.decrementAndGet();
+                        notifyDrainCheck();
+                    });
+        }
+        if (removed) {
+            notifyDrainCheck();
         }
 
         log.debug("Inbound QoS 2 delivery complete for {}: messageId={}", session.getClientId(), messageId);
@@ -858,12 +1075,20 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         ClientSession.PendingMessage removed = session.getPendingQoS2().remove(messageId);
         if (removed != null) {
             log.debug("QoS 2 message {} fully acknowledged by {}", messageId, session.getClientId());
-            if (!session.isCleanSession()) {
+            if (!session.isCleanSession() && sessionManager != null) {
+                pendingPersistOps.incrementAndGet();
                 sessionManager.removePendingMessage(session.getClientId(), 2, messageId)
                         .onFailure(err -> log.warn("Failed to remove persisted QoS 2 message {} for {}: {}",
-                                messageId, session.getClientId(), err.getMessage()));
+                                messageId, session.getClientId(), err.getMessage()))
+                        .onComplete(ar -> {
+                            pendingPersistOps.decrementAndGet();
+                            notifyDrainCheck();
+                        });
             }
-            outboundDelivery.drainQueue(session);
+            if (!draining.get() && outboundDelivery != null) {
+                outboundDelivery.drainQueue(session);
+            }
+            notifyDrainCheck();
         }
     }
 }

@@ -455,4 +455,34 @@ class AppConfigTest {
         IllegalStateException ex = assertThrows(IllegalStateException.class, () -> new AppConfig(raw, k -> null));
         assertTrue(ex.getMessage().contains("Invalid role"));
     }
+
+    @Test
+    void loadsShutdownAndDrainTimeoutsWithSafeDefaultsAndNonNegativeBounds() {
+        AppConfig defaults = new AppConfig(minimalSecureConfig(VALID_TEST_KEY), k -> null);
+
+        assertTrue(defaults.getReadinessDrainDelayMs() > 0);
+        assertTrue(defaults.getDrainTimeoutMs() > 0);
+        assertTrue(defaults.getShutdownTimeoutMs() > defaults.getReadinessDrainDelayMs() + defaults.getDrainTimeoutMs(),
+                "Default shutdown-timeout-ms must exceed readiness-drain-delay-ms + drain-timeout-ms");
+
+        JsonObject customRaw = minimalSecureConfig(VALID_TEST_KEY);
+        customRaw.getJsonObject("dynamq").put("server", new JsonObject()
+                .put("readiness-drain-delay-ms", 2500L)
+                .put("drain-timeout-ms", 7500L)
+                .put("shutdown-timeout-ms", 15000L));
+        AppConfig custom = new AppConfig(customRaw, k -> null);
+        assertEquals(2500L, custom.getReadinessDrainDelayMs());
+        assertEquals(7500L, custom.getDrainTimeoutMs());
+        assertEquals(15000L, custom.getShutdownTimeoutMs());
+
+        JsonObject zeroAndNegativeRaw = minimalSecureConfig(VALID_TEST_KEY);
+        zeroAndNegativeRaw.getJsonObject("dynamq").put("server", new JsonObject()
+                .put("readiness-drain-delay-ms", 0L)
+                .put("drain-timeout-ms", -100L)
+                .put("shutdown-timeout-ms", -500L));
+        AppConfig clamped = new AppConfig(zeroAndNegativeRaw, k -> null);
+        assertEquals(0L, clamped.getReadinessDrainDelayMs());
+        assertEquals(0L, clamped.getDrainTimeoutMs());
+        assertEquals(0L, clamped.getShutdownTimeoutMs());
+    }
 }

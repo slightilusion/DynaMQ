@@ -206,4 +206,56 @@ class MetricsVerticleTest {
 
         assertTrue(testContext.awaitCompletion(10, TimeUnit.SECONDS));
     }
+
+    @Test
+    void testReadyEndpointReturns503ImmediatelyWhenDraining(VertxTestContext testContext) throws Throwable {
+        PrometheusMeterRegistry registry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
+        metricsVertx = Vertx.vertx(new VertxOptions()
+                .setMetricsOptions(new MicrometerMetricsOptions()
+                        .setPrometheusOptions(new VertxPrometheusOptions().setEnabled(true))
+                        .setMicrometerRegistry(registry)
+                        .setEnabled(true)));
+
+        JsonObject config = new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("cluster", new JsonObject().put("enabled", false).put("node-name", "test-node"))
+                        .put("redis", new JsonObject().put("enabled", false))
+                        .put("kafka", new JsonObject().put("enabled", false))
+                        .put("metrics", new JsonObject().put("enabled", true).put("port", metricsPort).put("path", "/metrics")));
+
+        AppConfig appConfig = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(config));
+        HealthProbeService probeService = new HealthProbeService(metricsVertx, appConfig, 1000L, 60_000L);
+        HttpClient client = metricsVertx.createHttpClient();
+
+        metricsVertx.deployVerticle(new MetricsVerticle(probeService),
+                        new DeploymentOptions().setConfig(org.dynabot.TestConfigs.withTestSecurity(config)))
+                .compose(id -> client.request(HttpMethod.GET, metricsPort, "localhost", "/ready")
+                        .compose(req -> req.send().compose(resp -> resp.body().map(b -> new Object[]{resp.statusCode(), b.toJsonObject()}))))
+                .compose(beforeDrain -> {
+                    testContext.verify(() -> {
+                        assertEquals(200, beforeDrain[0]);
+                        assertEquals("READY", ((JsonObject) beforeDrain[1]).getString("status"));
+                    });
+                    probeService.markDraining();
+                    return client.request(HttpMethod.GET, metricsPort, "localhost", "/ready")
+                            .compose(req -> req.send().compose(resp -> resp.body().map(b -> new Object[]{resp.statusCode(), b.toJsonObject()})));
+                })
+                .compose(duringDrain -> {
+                    testContext.verify(() -> {
+                        assertEquals(503, duringDrain[0]);
+                        JsonObject json = (JsonObject) duringDrain[1];
+                        assertEquals("DRAINING", json.getString("status"));
+                        assertEquals(Boolean.TRUE, json.getBoolean("draining"));
+                    });
+                    return client.request(HttpMethod.GET, metricsPort, "localhost", "/health")
+                            .compose(req -> req.send().compose(resp -> resp.body().map(b -> new Object[]{resp.statusCode(), b.toJsonObject()})));
+                })
+                .onComplete(testContext.succeeding(liveness -> testContext.verify(() -> {
+                    assertEquals(200, liveness[0]);
+                    assertEquals("UP", ((JsonObject) liveness[1]).getString("status"));
+                    testContext.completeNow();
+                })));
+
+        assertTrue(testContext.awaitCompletion(10, TimeUnit.SECONDS));
+    }
 }

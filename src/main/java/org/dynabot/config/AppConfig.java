@@ -21,6 +21,9 @@ import java.util.function.Function;
 public class AppConfig {
 
     public static final int MIN_ADMIN_API_KEY_LENGTH = 32;
+    public static final long DEFAULT_READINESS_DRAIN_DELAY_MS = 5000L;
+    public static final long DEFAULT_DRAIN_TIMEOUT_MS = 15000L;
+    public static final long DEFAULT_SHUTDOWN_TIMEOUT_MS = 30000L;
 
     private final JsonObject config;
 
@@ -34,6 +37,9 @@ public class AppConfig {
     private final boolean proxyProtocolEnabled;
     private final int idleTimeoutSeconds;
     private final boolean reusePort;
+    private final long readinessDrainDelayMs;
+    private final long drainTimeoutMs;
+    private final long shutdownTimeoutMs;
 
     // MQTT configuration
     private final int maxMessageSize;
@@ -156,6 +162,13 @@ public class AppConfig {
         this.proxyProtocolEnabled = server.getBoolean("proxy-protocol-enabled", false);
         this.idleTimeoutSeconds = Math.max(0, server.getInteger("idle-timeout-seconds", 450));
         this.reusePort = server.getBoolean("reuse-port", true);
+        this.readinessDrainDelayMs = Math.max(0L, server.getLong("readiness-drain-delay-ms", DEFAULT_READINESS_DRAIN_DELAY_MS));
+        this.drainTimeoutMs = Math.max(0L, server.getLong("drain-timeout-ms", DEFAULT_DRAIN_TIMEOUT_MS));
+        this.shutdownTimeoutMs = Math.max(0L, server.getLong("shutdown-timeout-ms", DEFAULT_SHUTDOWN_TIMEOUT_MS));
+        if (this.shutdownTimeoutMs > 0L && this.shutdownTimeoutMs <= (this.readinessDrainDelayMs + this.drainTimeoutMs)) {
+            log.warn("Configured dynamq.server.shutdown-timeout-ms ({}ms) should exceed readiness-drain-delay-ms ({}ms) + drain-timeout-ms ({}ms)",
+                    this.shutdownTimeoutMs, this.readinessDrainDelayMs, this.drainTimeoutMs);
+        }
 
         // MQTT
         JsonObject mqtt = dynamq.getJsonObject("mqtt", new JsonObject());
