@@ -25,13 +25,60 @@ public interface SessionManager {
     }
 
     /**
-     * Create or restore a session for a client
-     * 
+     * Create or restore a session for a client without enforcing ownership
+     * (for unauthenticated mode or internal callers).
+     *
      * @param clientId     Client identifier
      * @param cleanSession Whether to start with a clean session
      * @return Future containing the session
      */
-    Future<ClientSession> createSession(String clientId, boolean cleanSession);
+    default Future<ClientSession> createSession(String clientId, boolean cleanSession) {
+        return createSession(clientId, cleanSession, null, false);
+    }
+
+    /**
+     * Create or restore a session for a client while enforcing ownership against {@code ownerUsername}.
+     *
+     * @param clientId      Client identifier
+     * @param cleanSession  Whether to start with a clean session
+     * @param ownerUsername Authenticated owner username
+     * @return Future containing the session, or failed with {@link SessionOwnershipException}
+     */
+    default Future<ClientSession> createSession(String clientId, boolean cleanSession, String ownerUsername) {
+        return createSession(clientId, cleanSession, ownerUsername, true);
+    }
+
+    /**
+     * Create or restore a session for a client with optional ownership enforcement.
+     *
+     * @param clientId         Client identifier
+     * @param cleanSession     Whether to start with a clean session
+     * @param ownerUsername    Authenticated owner username to record/verify
+     * @param enforceOwnership Whether to enforce session ownership checks
+     * @return Future containing the session, or failed with {@link SessionOwnershipException}
+     */
+    Future<ClientSession> createSession(String clientId, boolean cleanSession,
+            String ownerUsername, boolean enforceOwnership);
+
+    /**
+     * Verify whether an existing session for {@code clientId} is owned by {@code ownerUsername}.
+     * Returns {@code false} if no session exists, if the stored session has a null/blank owner,
+     * or if the owner does not match.
+     *
+     * @param clientId      Client identifier
+     * @param ownerUsername Requesting authenticated username
+     * @return Future containing true if the existing session is owned by {@code ownerUsername}
+     */
+    default Future<Boolean> isSessionOwnedBy(String clientId, String ownerUsername) {
+        if (ownerUsername == null || ownerUsername.isBlank()) {
+            return Future.succeededFuture(false);
+        }
+        return getSession(clientId).map(optSession ->
+                optSession.map(ClientSession::getUsername)
+                        .filter(owner -> !owner.isBlank())
+                        .map(owner -> owner.equals(ownerUsername))
+                        .orElse(false));
+    }
 
     /**
      * Get an existing session
