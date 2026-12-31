@@ -272,6 +272,9 @@ public class ConnectHandler {
                             offlineMessageStore.clear(clientId);
                         }
                     } else {
+                        // Remove client from local/cluster offline subscription trie on reconnect
+                        subscriptionManager.markClientOnline(clientId);
+
                         // If session was restored, re-register subscriptions
                         if (!session.getSubscriptions().isEmpty()) {
                             session.getSubscriptions()

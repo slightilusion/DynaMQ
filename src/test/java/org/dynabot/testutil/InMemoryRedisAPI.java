@@ -39,9 +39,12 @@ public class InMemoryRedisAPI {
     private final ConcurrentHashMap<String, Entry> store = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Set<String>> sets = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, List<String>> publishedMessages = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, List<java.util.function.Consumer<String>>> pubSubListeners = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, AtomicInteger> commandCounts = new ConcurrentHashMap<>();
     private final Object luaLock = new Object();
     private final AtomicLong nowMillis = new AtomicLong(System.currentTimeMillis());
     private final AtomicInteger evalCount = new AtomicInteger(0);
+    private volatile int sscanPageSize = Integer.MAX_VALUE;
     private final RedisAPI proxy;
 
     public InMemoryRedisAPI() {
@@ -103,6 +106,31 @@ public class InMemoryRedisAPI {
         return publishedMessages.getOrDefault(channel, Collections.emptyList());
     }
 
+    public void addPubSubListener(String channel, java.util.function.Consumer<String> listener) {
+        pubSubListeners.computeIfAbsent(channel, k -> new CopyOnWriteArrayList<>()).add(listener);
+    }
+
+    public void setSscanPageSize(int pageSize) {
+        this.sscanPageSize = Math.max(1, pageSize);
+    }
+
+    public int getCommandCount(String command) {
+        AtomicInteger counter = commandCounts.get(command);
+        return counter != null ? counter.get() : 0;
+    }
+
+    public int getTotalCommandCount() {
+        int total = 0;
+        for (AtomicInteger c : commandCounts.values()) {
+            total += c.get();
+        }
+        return total;
+    }
+
+    public void resetCommandCounts() {
+        commandCounts.clear();
+    }
+
     public Set<String> getSetMembers(String key) {
         Set<String> s = sets.get(key);
         return s != null ? new LinkedHashSet<>(s) : Collections.emptySet();
@@ -125,6 +153,9 @@ public class InMemoryRedisAPI {
         @SuppressWarnings("unchecked")
         public Object invoke(Object proxy, Method method, Object[] args) {
             String name = method.getName();
+            if (!"toString".equals(name) && !"hashCode".equals(name) && !"equals".equals(name)) {
+                commandCounts.computeIfAbsent(name, k -> new AtomicInteger(0)).incrementAndGet();
+            }
             switch (name) {
                 case "set": {
                     List<String> list = (List<String>) args[0];
@@ -261,6 +292,29 @@ public class InMemoryRedisAPI {
                     }
                     return Future.succeededFuture(multi(items));
                 }
+                case "sscan": {
+                    List<String> scanArgs = (List<String>) args[0];
+                    String key = scanArgs.get(0);
+                    int cursor = Integer.parseInt(scanArgs.get(1));
+                    int count = sscanPageSize;
+                    for (int i = 2; i + 1 < scanArgs.size(); i++) {
+                        if ("COUNT".equalsIgnoreCase(scanArgs.get(i))) {
+                            count = Math.min(sscanPageSize, Integer.parseInt(scanArgs.get(i + 1)));
+                            i++;
+                        }
+                    }
+                    Set<String> set = sets.get(key);
+                    List<String> members = set != null ? new ArrayList<>(set) : Collections.emptyList();
+                    Collections.sort(members);
+                    int start = Math.min(cursor, members.size());
+                    int end = Math.min(start + Math.max(1, count), members.size());
+                    List<Response> slice = new ArrayList<>(end - start);
+                    for (int i = start; i < end; i++) {
+                        slice.add(bulkString(members.get(i)));
+                    }
+                    String nextCursor = end >= members.size() ? "0" : String.valueOf(end);
+                    return Future.succeededFuture(multi(List.of(bulkString(nextCursor), multi(slice))));
+                }
                 case "hgetall": {
                     return Future.succeededFuture(multi(List.of()));
                 }
@@ -282,6 +336,12 @@ public class InMemoryRedisAPI {
                     String channel = (String) args[0];
                     String msg = (String) args[1];
                     publishedMessages.computeIfAbsent(channel, k -> new CopyOnWriteArrayList<>()).add(msg);
+                    List<java.util.function.Consumer<String>> listeners = pubSubListeners.get(channel);
+                    if (listeners != null) {
+                        for (java.util.function.Consumer<String> listener : listeners) {
+                            listener.accept(msg);
+                        }
+                    }
                     return Future.succeededFuture(integer(1));
                 }
                 case "eval": {

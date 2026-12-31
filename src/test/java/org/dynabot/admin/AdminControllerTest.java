@@ -266,6 +266,49 @@ class AdminControllerTest {
     }
 
     @Test
+    void kickClientRemovesOfflineSubscriptionIndexAndPublishesOfflineRemove(Vertx vertx, VertxTestContext testContext) throws Throwable {
+        FakeRedisSupport.InMemoryRedis redis = new FakeRedisSupport.InMemoryRedis();
+        String cid = "offline-kicked-client";
+        redis.api().set(List.of("dynamq:session:" + cid, "{\"clientId\":\"" + cid + "\"}"));
+        redis.api().set(List.of("dynamq:subscriptions:" + cid, "{\"alerts/#\":1}"));
+        redis.api().sadd(List.of(org.dynabot.subscription.SubscriptionManager.OFFLINE_CLIENTS_KEY, cid));
+
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
+                .put("dynamq", new JsonObject().put("redis", new JsonObject().put("enabled", true)))));
+        AdminController controller = new AdminController(vertx, config, redis.api(), null);
+
+        Router router = Router.router(vertx);
+        router.delete("/api/admin/clients/:clientId").handler(controller::kickClient);
+
+        HttpServer server = vertx.createHttpServer().requestHandler(router);
+        HttpClient httpClient = vertx.createHttpClient();
+
+        server.listen(0, "127.0.0.1")
+                .compose(s -> sendHttp(httpClient, HttpMethod.DELETE, s.actualPort(), "/api/admin/clients/" + cid, null)
+                        .compose(resp -> {
+                            testContext.verify(() -> {
+                                assertEquals(200, resp.statusCode);
+                                assertFalse(redis.sets.get(org.dynabot.subscription.SubscriptionManager.OFFLINE_CLIENTS_KEY).contains(cid),
+                                        "Admin kick must remove client from Redis offline index");
+                                String prefix = org.dynabot.subscription.SubscriptionManager.OFFLINE_SYNC_CHANNEL + "::";
+                                List<String> offlineRemoves = redis.publishedMessages.stream()
+                                        .filter(m -> m.startsWith(prefix))
+                                        .toList();
+                                assertEquals(1, offlineRemoves.size(),
+                                        "Admin kick must publish offline remove event");
+                                JsonObject payload = new JsonObject(offlineRemoves.get(0).substring(prefix.length()));
+                                assertEquals("remove", payload.getString("action"));
+                                assertEquals(cid, payload.getString("clientId"));
+                                assertEquals("admin-api", payload.getString("sourceNode"));
+                            });
+                            return s.close();
+                        }))
+                .onComplete(testContext.succeedingThenComplete());
+
+        assertTrue(testContext.awaitCompletion(5, TimeUnit.SECONDS));
+    }
+
+    @Test
     void atomicAclRulesPreserveConcurrentUpdatesAndPublishSyncEvents(Vertx vertx, VertxTestContext testContext) throws Throwable {
         FakeRedisSupport.InMemoryRedis redis = new FakeRedisSupport.InMemoryRedis();
         AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()

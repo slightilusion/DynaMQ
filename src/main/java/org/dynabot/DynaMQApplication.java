@@ -138,6 +138,9 @@ public class DynaMQApplication {
         if (sharedClusterRouter != null) {
             sharedClusterRouter.stop();
         }
+        if (sharedSubscriptionManager != null) {
+            sharedSubscriptionManager.stop();
+        }
         if (sharedRetainMessageStore instanceof RedisRetainMessageStore) {
             ((RedisRetainMessageStore) sharedRetainMessageStore).stop();
         }
