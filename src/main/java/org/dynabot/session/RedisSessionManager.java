@@ -23,7 +23,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -121,8 +121,7 @@ public class RedisSessionManager implements SessionManager {
 
     // Local cache for frequently accessed sessions
     private final ConcurrentHashMap<String, ClientSession> localCache = new ConcurrentHashMap<>();
-    private final AtomicBoolean kickSubscribed = new AtomicBoolean(false);
-    private volatile RedisConnection kickPubSubConnection;
+    private final AtomicReference<ResilientRedisClient.PubSubRegistration> kickRegistration = new AtomicReference<>();
 
     public RedisSessionManager(Vertx vertx, AppConfig config) {
         this.vertx = vertx;
@@ -903,87 +902,62 @@ public class RedisSessionManager implements SessionManager {
     }
 
     /**
-     * Subscribe to kick commands from other nodes (idempotent: opens at most one Redis PubSub connection per node)
+     * Subscribe to kick commands from other nodes using the shared resilient Pub/Sub multiplexer
+     * (idempotent: registers at most one active subscription handle until {@link #stop()} is called).
      */
-    public void subscribeToKickCommands() {
+    public synchronized void subscribeToKickCommands() {
         if (redisClient == null) {
             return;
         }
-        if (!kickSubscribed.compareAndSet(false, true)) {
+        if (kickRegistration.get() != null) {
             log.debug("Already subscribed to kick channel: {}", KICK_CHANNEL);
             return;
         }
 
         String nodeName = config.getNodeName();
+        ResilientRedisClient.PubSubRegistration registration = redisClient.subscribe(
+                KICK_CHANNEL,
+                (channel, payload) -> handleKickMessage(nodeName, payload),
+                () -> log.info("Resubscribed to kick channel after Pub/Sub reconnect: {}", KICK_CHANNEL));
+        kickRegistration.set(registration);
+        log.info("Registered kick channel subscription: {}", KICK_CHANNEL);
+    }
 
-        redisClient.createPubSubConnection()
-                .onSuccess(conn -> {
-                    this.kickPubSubConnection = conn;
-                    conn.handler(message -> {
-                        if (message != null && message.size() >= 3) {
-                            String type = message.get(0).toString();
+    private void handleKickMessage(String nodeName, String payload) {
+        try {
+            JsonObject cmd = new JsonObject(payload);
+            String targetNode = cmd.getString("targetNode");
+            String clientId = cmd.getString("clientId");
+            String connectionId = cmd.getString("connectionId");
 
-                            // Only process actual messages, not subscription confirmations
-                            if (!"message".equals(type)) {
-                                return;
-                            }
-
-                            String channel = message.get(1).toString();
-                            String payload = message.get(2).toString();
-
-                            if (KICK_CHANNEL.equals(channel)) {
-                                try {
-                                    JsonObject cmd = new JsonObject(payload);
-                                    String targetNode = cmd.getString("targetNode");
-                                    String clientId = cmd.getString("clientId");
-                                    String connectionId = cmd.getString("connectionId");
-
-                                    // Process if this command targets this node or broadcasts to all nodes ("*")
-                                    if (nodeName.equals(targetNode) || "*".equals(targetNode)) {
-                                        log.info("Received kick command for client {} (connectionId={}) from node {}",
-                                                clientId, connectionId, cmd.getString("sourceNode"));
-                                        // Trigger local disconnect with epoch info
-                                        vertx.eventBus().publish("mqtt.disconnect." + clientId, cmd);
-                                        // Guard local cache removal by connectionId epoch
-                                        localCache.computeIfPresent(clientId, (k, existing) ->
-                                                (connectionId == null || connectionId.equals(existing.getConnectionId()))
-                                                        ? null : existing);
-                                    }
-                                } catch (Exception e) {
-                                    log.warn("Failed to process kick command: {}", e.getMessage());
-                                }
-                            }
-                        }
-                    });
-
-                    // Subscribe to kick channel
-                    conn.send(Request.cmd(Command.SUBSCRIBE).arg(KICK_CHANNEL))
-                            .onSuccess(v -> log.info("Subscribed to kick channel: {}", KICK_CHANNEL))
-                            .onFailure(err -> {
-                                kickSubscribed.set(false);
-                                log.error("Failed to subscribe to kick channel", err);
-                            });
-                })
-                .onFailure(err -> {
-                    kickSubscribed.set(false);
-                    log.error("Failed to connect to Redis for kick subscription", err);
-                });
+            // Process if this command targets this node or broadcasts to all nodes ("*")
+            if (nodeName.equals(targetNode) || "*".equals(targetNode)) {
+                log.info("Received kick command for client {} (connectionId={}) from node {}",
+                        clientId, connectionId, cmd.getString("sourceNode"));
+                // Trigger local disconnect with epoch info
+                vertx.eventBus().publish("mqtt.disconnect." + clientId, cmd);
+                // Guard local cache removal by connectionId epoch
+                localCache.computeIfPresent(clientId, (k, existing) ->
+                        (connectionId == null || connectionId.equals(existing.getConnectionId()))
+                                ? null : existing);
+            }
+        } catch (Exception e) {
+            log.warn("Failed to process kick command: {}", e.getMessage());
+        }
     }
 
     /**
-     * Close the Redis kick-command PubSub connection if open
+     * Unregister the kick-command Pub/Sub listener if active
      */
-    public void stop() {
-        RedisConnection conn = this.kickPubSubConnection;
-        this.kickPubSubConnection = null;
-        if (conn != null) {
+    public synchronized void stop() {
+        ResilientRedisClient.PubSubRegistration reg = kickRegistration.getAndSet(null);
+        if (reg != null) {
             try {
-                conn.close();
+                reg.close();
             } catch (Exception e) {
-                log.debug("Error closing kick subscription connection: {}", e.getMessage());
+                log.debug("Error closing kick subscription registration: {}", e.getMessage());
             }
         }
-        kickSubscribed.set(false);
     }
 
     @Override
