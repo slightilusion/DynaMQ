@@ -115,11 +115,11 @@ public class ConnectHandler {
         log.debug("CONNECT: clientId={}, cleanSession={}, username={}",
                 clientId, cleanSession, username);
 
-        // Validate keep-alive against configured maximum
+        // Validate keep-alive against configured maximum (keepAlive=0 disables keep-alive per MQTT 3.1.1 Section 3.1.2.10)
         int keepAliveSeconds = endpoint.keepAliveTimeSeconds();
         int keepAliveMax = config.getKeepAliveMax();
         if (keepAliveSeconds < 0
-                || (keepAliveMax > 0 && (keepAliveSeconds == 0 || keepAliveSeconds > keepAliveMax))) {
+                || (keepAliveMax > 0 && keepAliveSeconds > keepAliveMax)) {
             log.warn("Invalid keep-alive {}s for client {} (max allowed: {}s)",
                     keepAliveSeconds, clientId, keepAliveMax);
             try {
@@ -148,6 +148,20 @@ public class ConnectHandler {
 
         final String finalClientId = clientId;
 
+        // Validate Will topic per MQTT 3.1.1 Sections 3.1.2.5 and 4.7 before ACL checks
+        if (endpoint.will() != null && endpoint.will().isWillFlag()) {
+            String willTopic = endpoint.will().getWillTopic();
+            if (!PublishHandler.isValidPublishTopic(willTopic)) {
+                log.warn("Rejecting CONNECT for client={}: invalid Will topic '{}'", finalClientId, willTopic);
+                try {
+                    endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_NOT_AUTHORIZED);
+                } catch (IllegalStateException e) {
+                    log.debug("Endpoint already closed for {}", finalClientId);
+                }
+                return Future.failedFuture("Invalid Will topic");
+            }
+        }
+
         // Authenticate first
         return authProvider.authenticate(finalClientId, username, password)
                 .compose(authResult -> {
@@ -174,11 +188,6 @@ public class ConnectHandler {
                                 // If CONNECT declares a Will message, enforce ACTION_PUBLISH on the Will topic
                                 if (endpoint.will() != null && endpoint.will().isWillFlag()) {
                                     String willTopic = endpoint.will().getWillTopic();
-                                    if (willTopic == null || willTopic.isEmpty()) {
-                                        log.warn("ACL denied CONNECT for client={}: empty Will topic", finalClientId);
-                                        endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_NOT_AUTHORIZED);
-                                        return Future.failedFuture("Invalid Will topic");
-                                    }
                                     return aclProvider.checkPermission(finalClientId, effectiveUsername,
                                                     AclProvider.ACTION_PUBLISH, willTopic)
                                             .compose(willAllowed -> {
@@ -237,6 +246,7 @@ public class ConnectHandler {
                     session.setVerticleId(verticleId);
                     session.setNodeId(config.getNodeName());
                     session.setConnectedAt(Instant.now());
+                    session.touch();
                     session.setKeepAliveSeconds(endpoint.keepAliveTimeSeconds());
                     session.setUsername(username);
 
