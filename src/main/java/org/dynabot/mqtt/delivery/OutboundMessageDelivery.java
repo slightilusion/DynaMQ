@@ -101,11 +101,16 @@ public class OutboundMessageDelivery {
         if (session == null || topic == null) {
             return false;
         }
+        if (qos < 0 || qos > 2) {
+            log.warn("Rejecting outbound delivery to {} on topic {} due to invalid QoS {}",
+                    session.getClientId(), topic, qos);
+            return false;
+        }
         session.ensureInitialized();
         Buffer safePayload = payload != null ? payload : Buffer.buffer();
 
         // QoS 0: fire-and-forget, does not consume inflight window, dropped when write queue is saturated
-        if (qos <= 0) {
+        if (qos == 0) {
             MqttEndpoint endpoint = session.getEndpoint();
             if (endpoint == null || !endpoint.isConnected()) {
                 return false;
@@ -239,6 +244,11 @@ public class OutboundMessageDelivery {
     }
 
     private void sendTrackedQoSMessage(ClientSession session, String topic, byte[] payload, int qos, boolean retain) {
+        if (qos != 1 && qos != 2) {
+            log.warn("Refusing to send tracked QoS message to {} on topic {} with invalid QoS {}",
+                    session.getClientId(), topic, qos);
+            return;
+        }
         int messageId = session.nextMessageId();
         ClientSession.DeliveryState initialState = qos == 1
                 ? ClientSession.DeliveryState.WAIT_PUBACK

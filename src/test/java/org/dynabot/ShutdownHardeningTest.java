@@ -102,6 +102,25 @@ class ShutdownHardeningTest {
     }
 
     @Test
+    void startKafkaCommandConsumerWiresAclProvider(Vertx vertx) {
+        AppConfig config = new AppConfig(org.dynabot.TestConfigs.withTestSecurity(new JsonObject()
+                .put("dynamq", new JsonObject()
+                        .put("redis", new JsonObject().put("enabled", false))
+                        .put("kafka", new JsonObject()
+                                .put("enabled", true)
+                                .put("consumer", new JsonObject().put("enabled", true))))));
+        SessionManager sessionManager = SessionManager.create(vertx, config);
+        org.dynabot.acl.AclProvider aclProvider = org.dynabot.acl.AclProvider.create(vertx, config);
+
+        org.dynabot.kafka.KafkaCommandConsumer consumer = DynaMQApplication.startKafkaCommandConsumer(
+                vertx, config, sessionManager, null, aclProvider);
+        assertNotNull(consumer, "KafkaCommandConsumer must be created when Kafka consumer is enabled");
+        assertSame(aclProvider, consumer.getAclProvider(),
+                "startKafkaCommandConsumer must pass sharedAclProvider to KafkaCommandConsumer.create");
+        consumer.stop();
+    }
+
+    @Test
     void applicationShutdownStopsKafkaCommandConsumerBeforeNodeHealthMonitor(VertxTestContext testContext)
             throws Throwable {
         Vertx dedicatedVertx = Vertx.vertx();
