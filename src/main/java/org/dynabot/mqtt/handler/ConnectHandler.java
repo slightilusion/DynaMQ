@@ -332,12 +332,13 @@ public class ConnectHandler {
                             log.debug("Endpoint closed while draining offline messages for {}", clientId);
                             break;
                         }
+                        // MQTT 3.1.1 Section 3.3.1.3 [MQTT-3.3.1-9]: offline subscription deliveries must have retain=false
                         outboundDelivery.deliver(
                                 session,
                                 msg.getTopic(),
                                 msg.getPayloadAsBuffer(),
                                 msg.getQos(),
-                                msg.isRetain());
+                                false);
                     }
                 })
                 .onFailure(err -> log.warn("Failed to drain offline messages for {}: {}", clientId, err.getMessage()));
