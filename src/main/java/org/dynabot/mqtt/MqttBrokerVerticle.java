@@ -133,24 +133,27 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
     private void startIdleSweepTimer() {
         int idleTimeoutSeconds = appConfig.getIdleTimeoutSeconds();
-        if (idleTimeoutSeconds <= 0) {
-            return;
-        }
-        long intervalMs = Math.max(1000L, Math.min(30_000L, idleTimeoutSeconds * 500L));
-        this.idleSweepTimerId = vertx.setPeriodic(intervalMs, id -> sweepIdleSessions(idleTimeoutSeconds));
+        this.idleSweepTimerId = vertx.setPeriodic(1000L, id -> sweepIdleSessions(idleTimeoutSeconds));
     }
 
     void sweepIdleSessions(int idleTimeoutSeconds) {
-        if (idleTimeoutSeconds <= 0) {
-            return;
-        }
-        java.time.Instant cutoff = java.time.Instant.now().minusSeconds(idleTimeoutSeconds);
+        java.time.Instant now = java.time.Instant.now();
         localSessions.values().forEach(session -> {
+            int keepAliveSeconds = session.getKeepAliveSeconds();
+            long timeoutMs;
+            if (keepAliveSeconds > 0) {
+                timeoutMs = keepAliveSeconds * 1500L;
+            } else if (idleTimeoutSeconds > 0) {
+                timeoutMs = idleTimeoutSeconds * 1000L;
+            } else {
+                return;
+            }
             java.time.Instant lastActivity = session.getLastActivityAt();
+            java.time.Instant cutoff = now.minusMillis(timeoutMs);
             MqttEndpoint ep = session.getEndpoint();
             if (lastActivity != null && lastActivity.isBefore(cutoff) && ep != null && ep.isConnected()) {
-                log.warn("Closing idle MQTT connection for client {} (lastActivity={})",
-                        session.getClientId(), lastActivity);
+                log.warn("Closing idle MQTT connection for client {} (keepAlive={}s, timeoutMs={}, lastActivity={})",
+                        session.getClientId(), keepAliveSeconds, timeoutMs, lastActivity);
                 ep.close();
             }
         });
@@ -721,6 +724,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
     private void handleSubscribe(MqttEndpoint endpoint, ClientSession session, MqttSubscribeMessage message) {
         String clientId = session.getClientId();
+        session.touch();
         log.debug("SUBSCRIBE from {}: topics={}",
                 clientId, message.topicSubscriptions());
 
@@ -733,6 +737,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
     private void handleUnsubscribe(MqttEndpoint endpoint, ClientSession session, MqttUnsubscribeMessage message) {
         String clientId = session.getClientId();
+        session.touch();
         log.debug("UNSUBSCRIBE from {}: topics={}",
                 clientId, message.topics());
 
@@ -787,6 +792,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
      */
     private void handlePuback(MqttEndpoint endpoint, ClientSession session, int messageId) {
         log.trace("PUBACK from {}: messageId={}", endpoint.clientIdentifier(), messageId);
+        session.touch();
 
         // Remove from pending QoS 1 messages
         ClientSession.PendingMessage removed = session.getPendingQoS1().remove(messageId);
@@ -807,6 +813,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
      */
     private void handlePubrec(MqttEndpoint endpoint, ClientSession session, int messageId) {
         log.trace("PUBREC from {}: messageId={}", endpoint.clientIdentifier(), messageId);
+        session.touch();
 
         // Transition pending QoS 2 outgoing entry to PUBREC_RECEIVED
         ClientSession.PendingMessage pending = session.getPendingQoS2().get(messageId);
@@ -833,6 +840,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
      */
     private void handlePubrel(MqttEndpoint endpoint, ClientSession session, int messageId) {
         log.trace("PUBREL from {}: messageId={}", endpoint.clientIdentifier(), messageId);
+        session.touch();
 
         // Send PUBCOMP (step 4) - inbound message delivery complete
         endpoint.publishComplete(messageId);
@@ -853,6 +861,7 @@ public class MqttBrokerVerticle extends AbstractVerticle {
      */
     private void handlePubcomp(MqttEndpoint endpoint, ClientSession session, int messageId) {
         log.trace("PUBCOMP from {}: messageId={}", endpoint.clientIdentifier(), messageId);
+        session.touch();
 
         // Remove from pending QoS 2 messages - delivery complete
         ClientSession.PendingMessage removed = session.getPendingQoS2().remove(messageId);

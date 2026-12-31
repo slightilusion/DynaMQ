@@ -98,8 +98,15 @@ public class DisconnectHandler {
     }
 
     private Future<Void> publishWillMessage(ClientSession session, ClientSession.WillMessage will) {
+        String willTopic = will.getTopic();
+        if (!PublishHandler.isValidPublishTopic(willTopic)) {
+            log.warn("Dropping Will message with invalid topic '{}' for client {}",
+                    willTopic, session.getClientId());
+            return Future.succeededFuture();
+        }
+
         log.info("Publishing Will message for {}: topic={}, qos={}, retain={}",
-                session.getClientId(), will.getTopic(), will.getQos(), will.isRetain());
+                session.getClientId(), willTopic, will.getQos(), will.isRetain());
 
         if (publishHandler == null) {
             log.warn("PublishHandler not configured; publishing Will message via Event Bus for {}",
