@@ -279,6 +279,7 @@ public class DynaMQApplication {
             }
             HealthProbeService.clearShared(targetVertx);
             ResilientRedisClient.closeShared(targetVertx);
+            org.dynabot.mqtt.ReloadableTlsManager.clearShared(targetVertx);
             return Future.succeededFuture();
         });
 

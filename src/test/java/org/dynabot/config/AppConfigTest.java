@@ -485,4 +485,79 @@ class AppConfigTest {
         assertEquals(0L, clamped.getDrainTimeoutMs());
         assertEquals(0L, clamped.getShutdownTimeoutMs());
     }
+
+    @Test
+    void loadsDefaultsAndOverridesForTlsReloadThrottlingLockoutAndPasswordPolicy() {
+        AppConfig defaults = new AppConfig(minimalSecureConfig(VALID_TEST_KEY), k -> null);
+        assertTrue(defaults.isSslReloadEnabled());
+        assertEquals(30000L, defaults.getSslReloadPollIntervalMs());
+        assertEquals(1000L, defaults.getSslReloadDebounceMs());
+        assertEquals(12, defaults.getPasswordMinLength());
+        assertEquals(128, defaults.getPasswordMaxLength());
+        assertTrue(defaults.isPasswordRequireUppercase());
+        assertTrue(defaults.isPasswordRequireLowercase());
+        assertTrue(defaults.isPasswordRequireDigit());
+        assertTrue(defaults.isPasswordRequireSpecial());
+        assertTrue(defaults.isAdminHttpRateLimitEnabled());
+        assertEquals(120, defaults.getAdminHttpRateLimitMaxRequests());
+        assertEquals(60, defaults.getAdminHttpRateLimitWindowSeconds());
+        assertEquals(10000, defaults.getAdminHttpRateLimitMaxTrackedIps());
+        assertTrue(defaults.isAdminAuthLockoutEnabled());
+        assertEquals(5, defaults.getAdminAuthLockoutMaxFailures());
+        assertEquals(300, defaults.getAdminAuthLockoutFailureWindowSeconds());
+        assertEquals(300, defaults.getAdminAuthLockoutDurationSeconds());
+        assertEquals(3600, defaults.getAdminAuthLockoutMaxDurationSeconds());
+        assertEquals(10000, defaults.getAdminAuthLockoutMaxTrackedIps());
+
+        JsonObject customRaw = new JsonObject().put("dynamq", new JsonObject()
+                .put("ssl", new JsonObject()
+                        .put("reload", new JsonObject()
+                                .put("enabled", false)
+                                .put("poll-interval-ms", 5000L)
+                                .put("debounce-ms", 250L)))
+                .put("auth", new JsonObject()
+                        .put("password-policy", new JsonObject()
+                                .put("min-length", 16)
+                                .put("max-length", 64)
+                                .put("require-uppercase", true)
+                                .put("require-lowercase", true)
+                                .put("require-digit", true)
+                                .put("require-special", false)))
+                .put("admin", new JsonObject()
+                        .put("rate-limit", new JsonObject()
+                                .put("trusted-proxies", new JsonArray().add("10.0.0.1")))
+                        .put("http-rate-limit", new JsonObject()
+                                .put("enabled", true)
+                                .put("max-requests", 30)
+                                .put("window-seconds", 10)
+                                .put("max-tracked-ips", 500))
+                        .put("auth", new JsonObject()
+                                .put("enabled", true)
+                                .put("api-key", VALID_TEST_KEY)
+                                .put("lockout", new JsonObject()
+                                        .put("enabled", true)
+                                        .put("max-failures", 3)
+                                        .put("failure-window-seconds", 120)
+                                        .put("lockout-duration-seconds", 60)
+                                        .put("max-lockout-duration-seconds", 600)
+                                        .put("max-tracked-ips", 200)))));
+
+        AppConfig custom = new AppConfig(customRaw, k -> null);
+        assertFalse(custom.isSslReloadEnabled());
+        assertEquals(5000L, custom.getSslReloadPollIntervalMs());
+        assertEquals(250L, custom.getSslReloadDebounceMs());
+        assertEquals(16, custom.getPasswordMinLength());
+        assertEquals(64, custom.getPasswordMaxLength());
+        assertFalse(custom.isPasswordRequireSpecial());
+        assertEquals(30, custom.getAdminHttpRateLimitMaxRequests());
+        assertEquals(10, custom.getAdminHttpRateLimitWindowSeconds());
+        assertEquals(500, custom.getAdminHttpRateLimitMaxTrackedIps());
+        // Falls back to dynamq.admin.rate-limit.trusted-proxies when not explicitly set on http-rate-limit
+        assertEquals(List.of("10.0.0.1"), custom.getAdminHttpRateLimitTrustedProxies());
+        assertEquals(3, custom.getAdminAuthLockoutMaxFailures());
+        assertEquals(120, custom.getAdminAuthLockoutFailureWindowSeconds());
+        assertEquals(60, custom.getAdminAuthLockoutDurationSeconds());
+        assertEquals(600, custom.getAdminAuthLockoutMaxDurationSeconds());
+        assertEquals(200, custom.getAdminAuthLockoutMaxTrackedIps());
+    }
 }

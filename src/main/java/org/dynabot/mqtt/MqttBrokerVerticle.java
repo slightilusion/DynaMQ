@@ -53,8 +53,11 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     private MqttServer mqttServer;
     private MqttServer sslServer;
     private MqttServer wsServer;
+    private MqttServer wssServer;
     private final List<MqttServer> startedServers = new ArrayList<>();
     private AppConfig appConfig;
+    private ReloadableTlsManager tlsManager;
+    private boolean tlsListenerRegistered;
 
     // Unique identifier per verticle instance (deploymentID() is shared across instances)
     private final String verticleId = UUID.randomUUID().toString();
@@ -187,6 +190,14 @@ public class MqttBrokerVerticle extends AbstractVerticle {
             log.info("Plaintext MQTT TCP listener (port {}) is disabled", appConfig.getServerPort());
         }
 
+        boolean needsTls = appConfig.isSslEnabled() || appConfig.isWssEnabled();
+        if (needsTls) {
+            tlsManager = ReloadableTlsManager.getShared(vertx, appConfig);
+            tlsManager.registerListener();
+            tlsListenerRegistered = true;
+            chain = chain.compose(v -> tlsManager.ensureInitialized().mapEmpty());
+        }
+
         if (appConfig.isSslEnabled()) {
             chain = chain.compose(v -> startSslServer());
         }
@@ -199,9 +210,18 @@ public class MqttBrokerVerticle extends AbstractVerticle {
             chain = chain.compose(v -> startWssServer());
         }
 
-        chain.onSuccess(v -> startPromise.complete())
+        chain.onSuccess(v -> {
+                    if (tlsManager != null) {
+                        tlsManager.startPolling();
+                    }
+                    startPromise.complete();
+                })
                 .onFailure(err -> {
                     log.error("Failed to start MQTT Server", err);
+                    if (tlsListenerRegistered && tlsManager != null) {
+                        tlsManager.unregisterListener();
+                        tlsListenerRegistered = false;
+                    }
                     closeStartedServers();
                     startPromise.fail(err);
                 });
@@ -241,14 +261,22 @@ public class MqttBrokerVerticle extends AbstractVerticle {
     MqttServerOptions buildWssServerOptions() {
         MqttServerOptions wssOptions = createBaseServerOptions(appConfig.getWssPort());
         wssOptions.setUseWebSocket(true);
-        SslConfigHelper.configureTls(wssOptions, appConfig);
+        if (tlsManager != null && tlsManager.isInitialized()) {
+            tlsManager.configureServerOptions(wssOptions);
+        } else {
+            SslConfigHelper.configureTls(wssOptions, appConfig);
+        }
         return wssOptions;
     }
 
     MqttServerOptions buildSslServerOptions() {
         MqttServerOptions sslOptions = createBaseServerOptions(appConfig.getSslPort());
         sslOptions.setUseProxyProtocol(appConfig.isProxyProtocolEnabled());
-        SslConfigHelper.configureTls(sslOptions, appConfig);
+        if (tlsManager != null && tlsManager.isInitialized()) {
+            tlsManager.configureServerOptions(sslOptions);
+        } else {
+            SslConfigHelper.configureTls(sslOptions, appConfig);
+        }
         return sslOptions;
     }
 
@@ -291,10 +319,10 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         try {
             MqttServerOptions wssOptions = buildWssServerOptions();
 
-            MqttServer wssServer = MqttServer.create(vertx, wssOptions);
-            wssServer.endpointHandler(this::handleEndpoint);
+            this.wssServer = MqttServer.create(vertx, wssOptions);
+            this.wssServer.endpointHandler(this::handleEndpoint);
 
-            return wssServer.listen()
+            return this.wssServer.listen()
                     .map(server -> {
                         startedServers.add(server);
                         log.info("MQTT WSS Server started on port {} (verticle: {})",
@@ -381,6 +409,13 @@ public class MqttBrokerVerticle extends AbstractVerticle {
         }
         if (wsServer != null) {
             serversToClose.add(wsServer);
+        }
+        if (wssServer != null) {
+            serversToClose.add(wssServer);
+        }
+        if (tlsListenerRegistered && tlsManager != null) {
+            tlsManager.unregisterListener();
+            tlsListenerRegistered = false;
         }
         for (MqttServer server : serversToClose) {
             listenerCloseFutures.add(server.close()

@@ -46,6 +46,10 @@ dynamq:
     protocols:
       - TLSv1.2
       - TLSv1.3
+    reload:
+      enabled: true
+      poll-interval-ms: 30000
+      debounce-ms: 1000
     
   websocket:
     enabled: false
@@ -58,6 +62,13 @@ dynamq:
     provider: ${MQTT_AUTH_PROVIDER:simple}
     allow-legacy-plaintext: false
     bcrypt-cost: 12
+    password-policy:
+      min-length: 12
+      max-length: 128
+      require-uppercase: true
+      require-lowercase: true
+      require-digit: true
+      require-special: true
     # Environment-backed credential configuration (do not hardcode passwords here):
     #   - Single user via env: set MQTT_AUTH_USERNAME and MQTT_AUTH_PASSWORD_HASH (BCrypt hash)
     #   - Multiple users via env: set MQTT_AUTH_USERS="user1:<bcrypt_hash>,user2:<bcrypt_hash>"
@@ -90,6 +101,13 @@ dynamq:
       enabled: true
       api-key: ${ADMIN_API_KEY:}
       keys: []
+      lockout:
+        enabled: true
+        max-failures: 5
+        failure-window-seconds: 300
+        lockout-duration-seconds: 300
+        max-lockout-duration-seconds: 3600
+        max-tracked-ips: 10000
       # Optional scoped RBAC keys (ADMIN = full access, VIEWER = read-only GET/HEAD/OPTIONS):
       # - name: admin-primary
       #   key: ${ADMIN_API_KEY:}
@@ -104,6 +122,11 @@ dynamq:
       max-connections-per-ip: 10000
       connect-rate-per-second: 1000
       trusted-proxies: []
+    http-rate-limit:
+      enabled: true
+      max-requests: 120
+      window-seconds: 60
+      max-tracked-ips: 10000
     
   redis:
     enabled: true
