@@ -641,7 +641,7 @@ class AdminControllerTest {
                                         sendHttp(httpClient, HttpMethod.POST, port, "/api/admin/users",
                                                 new JsonObject().put("username", "alice").put("password", "AliceSecret!1").encode()),
                                         sendHttp(httpClient, HttpMethod.POST, port, "/api/admin/users",
-                                                new JsonObject().put("username", "bob").put("password", "BobSecret!2").encode()),
+                                                new JsonObject().put("username", "bob").put("password", "BobSecret!20").encode()),
                                         sendHttp(httpClient, HttpMethod.POST, port, "/api/admin/users",
                                                 new JsonObject().put("username", "charlie").put("password", "CharlieSecret!3").encode()));
                             })

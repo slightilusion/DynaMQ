@@ -30,6 +30,8 @@ public class AdminApiVerticle extends AbstractVerticle {
     private AdminController adminController;
     private HealthProbeService healthProbeService;
     private RetainMessageStore retainMessageStore;
+    private AdminHttpRateLimiter httpRateLimiter;
+    private AdminAuthHandler authHandler;
 
     public AdminApiVerticle() {
     }
@@ -80,6 +82,12 @@ public class AdminApiVerticle extends AbstractVerticle {
 
     @Override
     public void stop(Promise<Void> stopPromise) {
+        if (httpRateLimiter != null) {
+            httpRateLimiter.stop();
+        }
+        if (authHandler != null) {
+            authHandler.stop();
+        }
         if (adminController != null) {
             adminController.stop();
         }
@@ -129,15 +137,25 @@ public class AdminApiVerticle extends AbstractVerticle {
         // Body handler for JSON parsing with configured size limit
         router.route().handler(BodyHandler.create().setBodyLimit(appConfig.getAdminMaxBodySize()));
 
-        // Health check (no auth required, dependency-aware)
+        // Health check (no auth required, never throttled, dependency-aware)
         router.get("/health").handler(adminController::getHealthStatus);
+
+        // Local per-IP HTTP rate limiter ahead of AdminAuthHandler for /api/admin/*
+        if (httpRateLimiter != null) {
+            httpRateLimiter.stop();
+        }
+        httpRateLimiter = new AdminHttpRateLimiter(vertx, appConfig);
+        router.route("/api/admin/*").handler(httpRateLimiter);
 
         // Operation audit middleware (registered before auth so denied 401/403 mutating attempts are also recorded)
         AdminAuditHandler auditHandler = new AdminAuditHandler(adminController.getAuditStore());
         router.route("/api/admin/*").handler(auditHandler);
 
-        // Admin API authentication & RBAC handler
-        AdminAuthHandler authHandler = new AdminAuthHandler(appConfig);
+        // Admin API authentication & RBAC handler with per-IP failure lockout
+        if (authHandler != null) {
+            authHandler.stop();
+        }
+        authHandler = new AdminAuthHandler(vertx, appConfig);
         router.route("/api/admin/*").handler(authHandler);
 
         // Global failure handler for unified error responses
@@ -201,6 +219,9 @@ public class AdminApiVerticle extends AbstractVerticle {
 
         // Operation Audit Log API
         router.get("/api/admin/audit").handler(adminController::getAuditLogs);
+
+        // TLS Certificate Reload API (ADMIN only via RBAC)
+        router.post("/api/admin/tls/reload").handler(adminController::reloadTls);
 
         log.info("Admin API routes registered");
         return router;

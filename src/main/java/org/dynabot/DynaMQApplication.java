@@ -195,9 +195,10 @@ public class DynaMQApplication {
             return chain;
         });
 
-        // Step 4: Close shared Redis client
+        // Step 4: Close shared Redis client and TLS reload polling
         Future<Void> step4 = step3.compose(v -> {
             ResilientRedisClient.closeShared(targetVertx);
+            org.dynabot.mqtt.ReloadableTlsManager.clearShared(targetVertx);
             return Future.succeededFuture();
         });
 

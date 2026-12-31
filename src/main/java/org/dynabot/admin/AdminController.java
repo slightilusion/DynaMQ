@@ -17,6 +17,7 @@ import org.dynabot.auth.RedisAuthProvider;
 import org.dynabot.config.AppConfig;
 import org.dynabot.health.HealthProbeService;
 import org.dynabot.metrics.MetricsVerticle;
+import org.dynabot.mqtt.ReloadableTlsManager;
 import org.dynabot.retain.LocalRetainMessageStore;
 import org.dynabot.retain.RedisRetainMessageStore;
 import org.dynabot.retain.RetainMessageStore;
@@ -101,6 +102,7 @@ public class AdminController {
     private final RetainMessageStore retainMessageStore;
     private final boolean ownsRetainStore;
     private final AdminAuditStore auditStore;
+    private final PasswordPolicy passwordPolicy;
     private volatile RedisAuthProvider authProvider;
 
     public AdminController(Vertx vertx, AppConfig config) {
@@ -128,6 +130,7 @@ public class AdminController {
             this.ownsRetainStore = true;
         }
         this.auditStore = auditStore != null ? auditStore : new AdminAuditStore(vertx, config);
+        this.passwordPolicy = new PasswordPolicy(config);
     }
 
     /**
@@ -159,6 +162,7 @@ public class AdminController {
             this.ownsRetainStore = true;
         }
         this.auditStore = auditStore != null ? auditStore : new AdminAuditStore(config, directRedis);
+        this.passwordPolicy = new PasswordPolicy(config);
     }
 
     private RedisAPI redis() {
@@ -1227,8 +1231,9 @@ public class AdminController {
         }
 
         String password = readOptionalString(body, "password");
-        if (password == null || password.isEmpty()) {
-            sendError(ctx, 400, "password is required and must be a non-empty string");
+        Optional<String> policyViolation = passwordPolicy.validate(password);
+        if (policyViolation.isPresent()) {
+            sendError(ctx, 400, policyViolation.get());
             return;
         }
 
@@ -1293,6 +1298,46 @@ public class AdminController {
                         .put("limit", limit)
                         .put("hasMore", page.hasMore())))
                 .onFailure(err -> sendError(ctx, 500, err.getMessage()));
+    }
+
+    // ========== TLS Reload API ==========
+
+    /**
+     * POST /api/admin/tls/reload
+     * Validates and atomically reloads TLS certificates, private keys, and CA truststores
+     * off the Vert.x event loop without restarting MQTT listeners.
+     */
+    public void reloadTls(RoutingContext ctx) {
+        ReloadableTlsManager tlsManager = ReloadableTlsManager.getExisting(vertx);
+        if (tlsManager == null) {
+            if (!config.isSslEnabled() && !config.isWssEnabled()) {
+                sendError(ctx, 400, "TLS is not enabled on this broker");
+                return;
+            }
+            tlsManager = ReloadableTlsManager.getShared(vertx, config);
+        }
+
+        tlsManager.reload()
+                .onSuccess(result -> {
+                    JsonObject resp = new JsonObject()
+                            .put("success", true)
+                            .put("message", "TLS credentials reloaded")
+                            .put("reloadedAt", result.reloadedAt() != null ? result.reloadedAt().toString() : null)
+                            .put("reloadCount", result.reloadCount())
+                            .put("certificateSubject", result.certificateSubject())
+                            .put("certificateSerial", result.certificateSerial())
+                            .put("certificateNotAfter", result.certificateNotAfter() != null
+                                    ? result.certificateNotAfter().toString() : null)
+                            .put("fingerprint", result.fingerprint());
+                    sendJson(ctx, 200, resp);
+                })
+                .onFailure(err -> {
+                    String msg = (err != null && err.getMessage() != null && !err.getMessage().isBlank())
+                            ? err.getMessage()
+                            : "TLS credential reload failed";
+                    log.error("Manual TLS reload failed: {}", msg);
+                    sendError(ctx, 400, msg);
+                });
     }
 
     // ========== Helper Methods ==========
