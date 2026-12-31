@@ -158,6 +158,7 @@ public class DynaMQApplication {
                 nodeHealthMonitor,
                 sharedSessionManager,
                 sharedClusterRouter,
+                sharedSubscriptionManager,
                 sharedRetainMessageStore,
                 sharedAclProvider,
                 deploymentIds);
@@ -172,7 +173,24 @@ public class DynaMQApplication {
             SessionManager sessionManager,
             List<String> deploymentIds) {
         return shutdownAsync(targetVertx, 0L, null, commandConsumer, healthMonitor,
-                sessionManager, null, null, null, deploymentIds);
+                sessionManager, null, null, null, null, deploymentIds);
+    }
+
+    /**
+     * Full phased shutdown helper (package-private for testing, backwards-compatible signature).
+     */
+    static Future<Void> shutdownAsync(Vertx targetVertx,
+            long readinessDrainDelayMs,
+            HealthProbeService healthProbeService,
+            KafkaCommandConsumer commandConsumer,
+            NodeHealthMonitor healthMonitor,
+            SessionManager sessionManager,
+            ClusterMessageRouter clusterRouter,
+            RetainMessageStore retainMessageStore,
+            AclProvider aclProvider,
+            List<String> deploymentIds) {
+        return shutdownAsync(targetVertx, readinessDrainDelayMs, healthProbeService, commandConsumer,
+                healthMonitor, sessionManager, clusterRouter, null, retainMessageStore, aclProvider, deploymentIds);
     }
 
     /**
@@ -185,6 +203,7 @@ public class DynaMQApplication {
             NodeHealthMonitor healthMonitor,
             SessionManager sessionManager,
             ClusterMessageRouter clusterRouter,
+            SubscriptionManager subscriptionManager,
             RetainMessageStore retainMessageStore,
             AclProvider aclProvider,
             List<String> deploymentIds) {
@@ -248,6 +267,9 @@ public class DynaMQApplication {
             }
             if (sessionManager instanceof RedisSessionManager) {
                 ((RedisSessionManager) sessionManager).stop();
+            }
+            if (subscriptionManager != null) {
+                subscriptionManager.stop();
             }
             if (retainMessageStore instanceof RedisRetainMessageStore) {
                 ((RedisRetainMessageStore) retainMessageStore).stop();

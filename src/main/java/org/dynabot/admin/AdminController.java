@@ -25,6 +25,7 @@ import org.dynabot.routing.DataRoute;
 import org.dynabot.routing.RouteManager;
 import org.dynabot.session.RedisSessionManager;
 import org.dynabot.session.ResilientRedisClient;
+import org.dynabot.subscription.SubscriptionManager;
 
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -396,7 +397,9 @@ public class AdminController {
         api.del(List.of(SESSION_KEY_PREFIX + clientId, CONNECTION_KEY_PREFIX + clientId, SUBSCRIPTION_KEY_PREFIX + clientId))
                 .compose(r -> Future.all(
                         api.srem(List.of(RedisSessionManager.ACTIVE_SESSIONS_KEY, clientId)),
-                        api.srem(List.of(RedisSessionManager.ACTIVE_CONNECTIONS_KEY, clientId))))
+                        api.srem(List.of(RedisSessionManager.ACTIVE_CONNECTIONS_KEY, clientId)),
+                        api.srem(List.of(SubscriptionManager.OFFLINE_CLIENTS_KEY, clientId)),
+                        SubscriptionManager.publishOfflineRemove(api, clientId, "admin-api")))
                 .onSuccess(r -> sendJson(ctx, new JsonObject()
                         .put("success", true)
                         .put("message", "Client kicked: " + clientId)))

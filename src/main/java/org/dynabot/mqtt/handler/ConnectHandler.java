@@ -331,6 +331,9 @@ public class ConnectHandler {
                                 log.info("Client connected: {} (sessionPresent: {}, connectionId: {})",
                                         clientId, sessionPresent, session.getConnectionId());
 
+                                // Remove client from local/cluster offline subscription trie on reconnect
+                                subscriptionManager.markClientOnline(clientId);
+
                                 if (!allowedSubscriptions.isEmpty()) {
                                     allowedSubscriptions.forEach(
                                             (topic, qos) -> subscriptionManager.addSubscription(clientId, topic, qos));

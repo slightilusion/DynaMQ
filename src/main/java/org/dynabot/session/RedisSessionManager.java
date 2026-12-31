@@ -10,6 +10,7 @@ import io.vertx.mqtt.MqttEndpoint;
 import io.vertx.redis.client.*;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
+import org.dynabot.subscription.SubscriptionManager;
 import org.dynabot.util.JsonUtils;
 
 import java.net.URI;
@@ -801,10 +802,22 @@ public class RedisSessionManager implements SessionManager {
                     .compose(deleted -> {
                         Future<Response> remConn = api.srem(List.of(ACTIVE_CONNECTIONS_KEY, clientId));
                         Future<Response> remSession = api.srem(List.of(ACTIVE_SESSIONS_KEY, clientId));
+                        Future<Void> remOffline = api.srem(List.of(SubscriptionManager.OFFLINE_CLIENTS_KEY, clientId))
+                                .compose(res -> {
+                                    if (res != null && res.toInteger() > 0) {
+                                        return SubscriptionManager.publishOfflineRemove(api, clientId, "session-manager");
+                                    }
+                                    return Future.succeededFuture();
+                                })
+                                .recover(err -> {
+                                    log.warn("Failed to remove offline subscription index for {}: {}",
+                                            clientId, err.getMessage());
+                                    return Future.succeededFuture();
+                                });
                         if (deleted != null && deleted.toInteger() > 0) {
-                            return Future.all(remConn, remSession, api.decr(SESSION_COUNT_KEY)).mapEmpty();
+                            return Future.all(remConn, remSession, remOffline, api.decr(SESSION_COUNT_KEY)).mapEmpty();
                         }
-                        return Future.all(remConn, remSession).mapEmpty();
+                        return Future.all(remConn, remSession, remOffline).mapEmpty();
                     });
         } else {
             return Future.all(

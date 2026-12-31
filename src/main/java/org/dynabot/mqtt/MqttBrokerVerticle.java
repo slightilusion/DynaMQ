@@ -487,6 +487,9 @@ public class MqttBrokerVerticle extends AbstractVerticle {
                 if (sessionManager instanceof RedisSessionManager) {
                     ((RedisSessionManager) sessionManager).stop();
                 }
+                if (subscriptionManager != null) {
+                    subscriptionManager.stop();
+                }
             }
             if (routeManager != null) {
                 routeManager.stop();
@@ -817,9 +820,10 @@ public class MqttBrokerVerticle extends AbstractVerticle {
 
             if (removedLocal) {
                 if (targetConnectionId != null) {
-                    // Superseded by a duplicate clientId takeover: remove only local routing entries
-                    // and release this epoch's connection key without publishing LWT or overwriting Redis session
-                    subscriptionManager.removeLocalSubscriptions(clientId);
+                    // Superseded by a duplicate clientId takeover: remove only local active routing entries
+                    // without adding the actively reconnecting client to the offline trie, and release
+                    // this epoch's connection key without publishing LWT or overwriting Redis session
+                    subscriptionManager.removeLocalRoutingOnly(clientId);
                     sessionManager.releaseConnection(clientId, session.getConnectionId());
                 } else {
                     // Admin kick without epoch token
