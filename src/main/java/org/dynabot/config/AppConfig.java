@@ -211,7 +211,7 @@ public class AppConfig {
         this.kafkaConsumerEnabled = consumer.getBoolean("enabled", true);
         this.kafkaConsumerGroupId = consumer.getString("group-id", "dynamq-broker");
         this.kafkaConsumerAutoOffsetReset = consumer.getString("auto-offset-reset", "latest");
-        this.kafkaConsumerEnableAutoCommit = consumer.getBoolean("enable-auto-commit", true);
+        this.kafkaConsumerEnableAutoCommit = consumer.getBoolean("enable-auto-commit", false);
 
         // Metrics
         JsonObject metrics = dynamq.getJsonObject("metrics", new JsonObject());

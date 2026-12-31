@@ -285,7 +285,7 @@ public class DynaMQApplication {
 
                     // Start single node-level KafkaCommandConsumer when Kafka and its consumer are enabled
                     kafkaCommandConsumer = startKafkaCommandConsumer(
-                            vertx, appConfig, sharedSessionManager, sharedClusterRouter);
+                            vertx, appConfig, sharedSessionManager, sharedClusterRouter, sharedAclProvider);
 
                     logStartupComplete();
                 })
@@ -326,6 +326,15 @@ public class DynaMQApplication {
             AppConfig config,
             SessionManager sessionManager,
             ClusterMessageRouter clusterRouter) {
+        return startKafkaCommandConsumer(targetVertx, config, sessionManager, clusterRouter, null);
+    }
+
+    static KafkaCommandConsumer startKafkaCommandConsumer(
+            Vertx targetVertx,
+            AppConfig config,
+            SessionManager sessionManager,
+            ClusterMessageRouter clusterRouter,
+            AclProvider aclProvider) {
         if (config == null || !config.isKafkaEnabled() || !config.isKafkaConsumerEnabled()) {
             log.info("KafkaCommandConsumer is disabled (kafka.enabled={}, kafka.consumer.enabled={})",
                     config != null && config.isKafkaEnabled(),
@@ -333,7 +342,8 @@ public class DynaMQApplication {
             return null;
         }
         try {
-            KafkaCommandConsumer consumer = KafkaCommandConsumer.create(targetVertx, config, sessionManager, clusterRouter);
+            KafkaCommandConsumer consumer = KafkaCommandConsumer.create(
+                    targetVertx, config, sessionManager, clusterRouter, aclProvider);
             consumer.start()
                     .onSuccess(ignored -> log.info("KafkaCommandConsumer started (single instance per node)"))
                     .onFailure(err -> log.error("Failed to start KafkaCommandConsumer: {}", err.getMessage()));

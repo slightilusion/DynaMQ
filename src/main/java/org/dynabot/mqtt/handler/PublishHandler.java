@@ -376,7 +376,7 @@ public class PublishHandler {
      * Validate PUBLISH topic name according to MQTT 3.1.1 Section 4.7.
      * Topic names must be non-empty and must not contain '+', '#', or U+0000.
      */
-    static boolean isValidPublishTopic(String topic) {
+    public static boolean isValidPublishTopic(String topic) {
         if (topic == null || topic.isEmpty()) {
             return false;
         }
