@@ -106,6 +106,14 @@ public class BoundedRetainCache {
     }
 
     /**
+     * Remove all retained messages from the local cache and reset payload byte accounting.
+     */
+    public synchronized void clear() {
+        cache.clear();
+        currentPayloadBytes = 0L;
+    }
+
+    /**
      * Return all non-expired retained messages matching the given MQTT topic filter.
      */
     public synchronized List<RetainedMessage> getMatching(String topicFilter) {

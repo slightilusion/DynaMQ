@@ -40,7 +40,7 @@ public class RedisRetainMessageStore implements RetainMessageStore {
     private final ObjectMapper objectMapper;
     private final String nodeId;
     private final long retainTtlSeconds;
-    private volatile RedisConnection pubSubConnection;
+    private volatile ResilientRedisClient.PubSubRegistration pubSubRegistration;
 
     // Bounded LRU local cache for faster reads - high performance for million connections
     private final BoundedRetainCache localCache;
@@ -123,23 +123,13 @@ public class RedisRetainMessageStore implements RetainMessageStore {
             return;
         }
 
-        redisClient.createPubSubConnection()
-                .onSuccess(conn -> {
-                    this.pubSubConnection = conn;
-                    conn.handler(message -> {
-                        if (message != null && message.size() >= 3) {
-                            String type = message.get(0).toString();
-                            if ("message".equals(type)) {
-                                handleSyncMessage(message.get(2).toString());
-                            }
-                        }
-                    });
-
-                    RedisAPI.api(conn).subscribe(List.of(RETAIN_SYNC_CHANNEL))
-                            .onSuccess(v -> log.info("Subscribed to retain message sync channel"))
-                            .onFailure(err -> log.error("Failed to subscribe to retain sync", err));
-                })
-                .onFailure(err -> log.error("Failed to connect for retain sync", err));
+        this.pubSubRegistration = redisClient.subscribe(
+                RETAIN_SYNC_CHANNEL,
+                (channel, payload) -> handleSyncMessage(payload),
+                () -> {
+                    log.info("Retain sync Pub/Sub reconnected; clearing local retain cache");
+                    localCache.clear();
+                });
     }
 
     /**
@@ -454,16 +444,16 @@ public class RedisRetainMessageStore implements RetainMessageStore {
     }
 
     /**
-     * Close the dedicated Pub/Sub connection for cache invalidation.
+     * Unregister the Pub/Sub listener for cache invalidation.
      */
     public void stop() {
-        RedisConnection conn = pubSubConnection;
-        pubSubConnection = null;
-        if (conn != null) {
+        ResilientRedisClient.PubSubRegistration reg = pubSubRegistration;
+        pubSubRegistration = null;
+        if (reg != null) {
             try {
-                conn.close();
+                reg.close();
             } catch (Exception e) {
-                log.debug("Error closing retain sync connection: {}", e.getMessage());
+                log.debug("Error closing retain sync registration: {}", e.getMessage());
             }
         }
     }
