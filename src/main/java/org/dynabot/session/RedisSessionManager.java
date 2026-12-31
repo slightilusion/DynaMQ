@@ -15,6 +15,7 @@ import org.dynabot.util.JsonUtils;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
@@ -70,6 +71,42 @@ public class RedisSessionManager implements SessionManager {
             "else " +
             "    return 0 " +
             "end";
+
+    static final String CLAIM_CLEAN_SESSION_SCRIPT =
+            "local existing = redis.call('get', KEYS[1]) " +
+            "local status = 1 " +
+            "if existing then " +
+            "    local ok, doc = pcall(cjson.decode, existing) " +
+            "    if not ok or type(doc) ~= 'table' then " +
+            "        return 0 " +
+            "    end " +
+            "    local owner = doc['username'] " +
+            "    if type(owner) ~= 'string' or string.match(owner, '^%s*$') ~= nil or owner ~= ARGV[1] then " +
+            "        return 0 " +
+            "    end " +
+            "    status = 2 " +
+            "end " +
+            "for i = 1, #KEYS do " +
+            "    redis.call('del', KEYS[i]) " +
+            "end " +
+            "redis.call('setex', KEYS[1], tonumber(ARGV[3]), ARGV[2]) " +
+            "return status";
+
+    static final String CLAIM_PERSISTENT_SESSION_SCRIPT =
+            "local existing = redis.call('get', KEYS[1]) " +
+            "if existing then " +
+            "    local ok, doc = pcall(cjson.decode, existing) " +
+            "    if not ok or type(doc) ~= 'table' then " +
+            "        return {'DENIED'} " +
+            "    end " +
+            "    local owner = doc['username'] " +
+            "    if type(owner) ~= 'string' or string.match(owner, '^%s*$') ~= nil or owner ~= ARGV[1] then " +
+            "        return {'DENIED'} " +
+            "    end " +
+            "    return {'EXISTING', existing} " +
+            "end " +
+            "redis.call('setex', KEYS[1], tonumber(ARGV[3]), ARGV[2]) " +
+            "return {'CREATED'}";
 
     private static final long MAX_REFRESH_THROTTLE_MS = 30_000L;
     private static final long MIN_REFRESH_THROTTLE_MS = 250L;
@@ -183,17 +220,29 @@ public class RedisSessionManager implements SessionManager {
     }
 
     @Override
-    public Future<ClientSession> createSession(String clientId, boolean cleanSession) {
+    public Future<ClientSession> createSession(String clientId, boolean cleanSession,
+            String ownerUsername, boolean enforceOwnership) {
         RedisAPI api = redis();
         if (api == null) {
             return Future.failedFuture("Redis client not connected");
+        }
+
+        if (enforceOwnership) {
+            if (ownerUsername == null || ownerUsername.isBlank()) {
+                log.warn("Rejecting Redis session creation for clientId={}: missing authenticated owner username",
+                        clientId);
+                return Future.failedFuture(new SessionOwnershipException(
+                        clientId, ownerUsername,
+                        "Authenticated username is required to claim session for clientId=" + clientId));
+            }
+            return createSessionWithOwnership(api, clientId, cleanSession, ownerUsername);
         }
 
         String sessionKey = SESSION_KEY_PREFIX + clientId;
         if (cleanSession) {
             // Clean session: delete existing session, connection, subscriptions, offline queue, and inflight keys
             return api.del(allClientKeys(clientId))
-                    .compose(v -> createNewSession(clientId, true));
+                    .compose(v -> createNewSession(clientId, true, ownerUsername));
         } else {
             // Try to restore existing session along with inflight QoS 1/2, inbound QoS 2, and queue
             return api.get(sessionKey)
@@ -202,35 +251,177 @@ public class RedisSessionManager implements SessionManager {
                             try {
                                 ClientSession session = objectMapper.readValue(
                                         response.toString(), ClientSession.class);
-                                session.ensureInitialized();
-                                session.setCleanSession(false);
-                                session.setRestored(true);
-                                session.setConnectionId(UUID.randomUUID().toString());
-                                session.setNodeId(config.getNodeName());
-                                session.setConnectedAt(Instant.now());
-                                session.touch();
-                                return restoreInflightState(session)
-                                        .compose(restoredSession -> saveSession(restoredSession, true)
-                                                .map(v -> {
-                                                    localCache.put(clientId, restoredSession);
-                                                    log.debug("Restored session from Redis for: {} (connectionId={}, qos1={}, qos2={}, inboundQos2={}, queue={})",
-                                                            clientId,
-                                                            restoredSession.getConnectionId(),
-                                                            restoredSession.getPendingQoS1().size(),
-                                                            restoredSession.getPendingQoS2().size(),
-                                                            restoredSession.getInboundQoS2().size(),
-                                                            restoredSession.getPendingQueue().size());
-                                                    return restoredSession;
-                                                }));
+                                return finalizeRestoredSession(clientId, session, ownerUsername, false);
                             } catch (Exception e) {
                                 log.warn("Failed to deserialize session, creating new: {}", clientId, e);
-                                return createNewSession(clientId, false);
+                                return createNewSession(clientId, false, ownerUsername);
                             }
                         } else {
-                            return createNewSession(clientId, false);
+                            return createNewSession(clientId, false, ownerUsername);
                         }
                     });
         }
+    }
+
+    private Future<ClientSession> createSessionWithOwnership(RedisAPI api, String clientId,
+            boolean cleanSession, String ownerUsername) {
+        ClientSession candidate = buildNewSession(clientId, cleanSession, ownerUsername);
+        String candidateJson;
+        try {
+            candidateJson = objectMapper.writeValueAsString(candidate);
+        } catch (Exception e) {
+            return Future.failedFuture(e);
+        }
+        String ttlSeconds = String.valueOf(getSessionTtlSeconds(cleanSession));
+
+        if (cleanSession) {
+            List<String> keys = allClientKeys(clientId);
+            List<String> evalArgs = new ArrayList<>(keys.size() + 5);
+            evalArgs.add(CLAIM_CLEAN_SESSION_SCRIPT);
+            evalArgs.add(String.valueOf(keys.size()));
+            evalArgs.addAll(keys);
+            evalArgs.add(ownerUsername);
+            evalArgs.add(candidateJson);
+            evalArgs.add(ttlSeconds);
+
+            return api.eval(evalArgs)
+                    .compose(res -> {
+                        int status = res != null ? res.toInteger() : 0;
+                        if (status == 0) {
+                            log.warn("Session ownership mismatch on cleanSession=true for clientId={} requestingUser={}",
+                                    clientId, ownerUsername);
+                            return Future.failedFuture(new SessionOwnershipException(
+                                    clientId, ownerUsername,
+                                    "Session for clientId=" + clientId + " is owned by another user"));
+                        }
+                        return saveSession(candidate, true)
+                                .compose(v -> status == 1
+                                        ? api.incr(SESSION_COUNT_KEY).mapEmpty()
+                                        : Future.<Void>succeededFuture())
+                                .map(v -> {
+                                    localCache.put(clientId, candidate);
+                                    log.debug("Created clean session in Redis for: {} (connectionId={})",
+                                            clientId, candidate.getConnectionId());
+                                    return candidate;
+                                });
+                    });
+        } else {
+            String sessionKey = SESSION_KEY_PREFIX + clientId;
+            List<String> evalArgs = List.of(
+                    CLAIM_PERSISTENT_SESSION_SCRIPT,
+                    "1",
+                    sessionKey,
+                    ownerUsername,
+                    candidateJson,
+                    ttlSeconds);
+
+            return api.eval(evalArgs)
+                    .compose(res -> {
+                        String outcome = (res != null && res.size() > 0 && res.get(0) != null)
+                                ? res.get(0).toString()
+                                : "DENIED";
+                        if ("DENIED".equals(outcome)) {
+                            log.warn("Session ownership mismatch on cleanSession=false for clientId={} requestingUser={}",
+                                    clientId, ownerUsername);
+                            return Future.failedFuture(new SessionOwnershipException(
+                                    clientId, ownerUsername,
+                                    "Session for clientId=" + clientId + " is owned by another user"));
+                        }
+                        if ("CREATED".equals(outcome)) {
+                            return saveSession(candidate, true)
+                                    .compose(v -> api.incr(SESSION_COUNT_KEY))
+                                    .map(r -> {
+                                        localCache.put(clientId, candidate);
+                                        log.debug("Created new persistent session in Redis for: {} (connectionId={})",
+                                                clientId, candidate.getConnectionId());
+                                        return candidate;
+                                    });
+                        }
+                        String existingJson = (res != null && res.size() > 1 && res.get(1) != null)
+                                ? res.get(1).toString()
+                                : null;
+                        if (existingJson == null) {
+                            log.warn("Session ownership check returned empty payload for clientId={} requestingUser={}",
+                                    clientId, ownerUsername);
+                            return Future.failedFuture(new SessionOwnershipException(
+                                    clientId, ownerUsername,
+                                    "Session for clientId=" + clientId + " could not be verified"));
+                        }
+                        try {
+                            ClientSession session = objectMapper.readValue(existingJson, ClientSession.class);
+                            String existingOwner = session.getUsername();
+                            if (existingOwner == null || existingOwner.isBlank()
+                                    || !existingOwner.equals(ownerUsername)) {
+                                log.warn("Session ownership mismatch after deserialization for clientId={} requestingUser={}",
+                                        clientId, ownerUsername);
+                                return Future.failedFuture(new SessionOwnershipException(
+                                        clientId, ownerUsername,
+                                        "Session for clientId=" + clientId + " is owned by another user"));
+                            }
+                            return finalizeRestoredSession(clientId, session, ownerUsername, true);
+                        } catch (Exception e) {
+                            log.warn("Failed to deserialize persisted session for ownership check on clientId={} requestingUser={}",
+                                    clientId, ownerUsername, e);
+                            return Future.failedFuture(new SessionOwnershipException(
+                                    clientId, ownerUsername,
+                                    "Persisted session for clientId=" + clientId + " could not be verified"));
+                        }
+                    });
+        }
+    }
+
+    private Future<ClientSession> finalizeRestoredSession(String clientId, ClientSession session,
+            String ownerUsername, boolean enforceOwnership) {
+        session.ensureInitialized();
+        if (!enforceOwnership && ownerUsername != null) {
+            session.setUsername(ownerUsername);
+        }
+        session.setCleanSession(false);
+        session.setRestored(true);
+        session.setConnectionId(UUID.randomUUID().toString());
+        session.setNodeId(config.getNodeName());
+        session.setConnectedAt(Instant.now());
+        session.touch();
+        return restoreInflightState(session)
+                .compose(restoredSession -> saveSession(restoredSession, true)
+                        .map(v -> {
+                            localCache.put(clientId, restoredSession);
+                            log.debug("Restored session from Redis for: {} (connectionId={}, qos1={}, qos2={}, inboundQos2={}, queue={})",
+                                    clientId,
+                                    restoredSession.getConnectionId(),
+                                    restoredSession.getPendingQoS1().size(),
+                                    restoredSession.getPendingQoS2().size(),
+                                    restoredSession.getInboundQoS2().size(),
+                                    restoredSession.getPendingQueue().size());
+                            return restoredSession;
+                        }));
+    }
+
+    @Override
+    public Future<Boolean> isSessionOwnedBy(String clientId, String ownerUsername) {
+        if (ownerUsername == null || ownerUsername.isBlank()) {
+            return Future.succeededFuture(false);
+        }
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+        String sessionKey = SESSION_KEY_PREFIX + clientId;
+        return api.get(sessionKey)
+                .map(response -> {
+                    if (response == null) {
+                        return false;
+                    }
+                    try {
+                        ClientSession session = objectMapper.readValue(response.toString(), ClientSession.class);
+                        String existingOwner = session.getUsername();
+                        return existingOwner != null && !existingOwner.isBlank()
+                                && existingOwner.equals(ownerUsername);
+                    } catch (Exception e) {
+                        log.warn("Failed to deserialize session during ownership check for clientId={}", clientId, e);
+                        return false;
+                    }
+                });
     }
 
     private Future<ClientSession> restoreInflightState(ClientSession session) {
@@ -351,14 +542,10 @@ public class RedisSessionManager implements SessionManager {
                 QUEUE_KEY_PREFIX + clientId);
     }
 
-    private Future<ClientSession> createNewSession(String clientId, boolean cleanSession) {
-        RedisAPI api = redis();
-        if (api == null) {
-            return Future.failedFuture("Redis client not connected");
-        }
-
-        ClientSession session = ClientSession.builder()
+    private ClientSession buildNewSession(String clientId, boolean cleanSession, String ownerUsername) {
+        return ClientSession.builder()
                 .clientId(clientId)
+                .username(ownerUsername)
                 .cleanSession(cleanSession)
                 .connectionId(UUID.randomUUID().toString())
                 .restored(false)
@@ -369,6 +556,15 @@ public class RedisSessionManager implements SessionManager {
                 .pendingQoS1(new ConcurrentHashMap<>())
                 .pendingQoS2(new ConcurrentHashMap<>())
                 .build();
+    }
+
+    private Future<ClientSession> createNewSession(String clientId, boolean cleanSession, String ownerUsername) {
+        RedisAPI api = redis();
+        if (api == null) {
+            return Future.failedFuture("Redis client not connected");
+        }
+
+        ClientSession session = buildNewSession(clientId, cleanSession, ownerUsername);
 
         return saveSession(session, true)
                 .compose(v -> api.incr(SESSION_COUNT_KEY).map(r -> {

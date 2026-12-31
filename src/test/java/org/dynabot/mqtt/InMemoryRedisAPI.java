@@ -1,6 +1,7 @@
 package org.dynabot.mqtt;
 
 import io.vertx.core.Future;
+import io.vertx.core.json.JsonObject;
 import io.vertx.redis.client.RedisAPI;
 import io.vertx.redis.client.Response;
 import io.vertx.redis.client.impl.types.BulkType;
@@ -25,6 +26,7 @@ public class InMemoryRedisAPI {
     private final ConcurrentHashMap<String, ConcurrentHashMap<String, String>> hashes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Set<String>> sets = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, AtomicLong> counters = new ConcurrentHashMap<>();
+    private final Object luaLock = new Object();
 
     private final RedisAPI proxy;
 
@@ -175,29 +177,92 @@ public class InMemoryRedisAPI {
                         case "publish":
                             return Future.succeededFuture(NumberType.create(1));
                         case "eval": {
-                            List<String> evalArgs = (List<String>) args[0];
-                            String script = evalArgs.get(0);
-                            String key = evalArgs.get(2);
-                            if (script.contains("string.find(val") && script.contains("connectionId")) {
-                                String expectedConnId = evalArgs.get(3);
-                                String current = strings.get(key);
-                                if (current != null && current.contains("\"connectionId\":\"" + expectedConnId + "\"")) {
-                                    strings.remove(key);
-                                    return Future.succeededFuture(NumberType.create(1));
+                            synchronized (luaLock) {
+                                List<String> evalArgs = (List<String>) args[0];
+                                String script = evalArgs.get(0);
+                                String key = evalArgs.get(2);
+                                if (script.contains("cjson.decode") && script.contains("for i = 1, #KEYS do")) {
+                                    int numKeys = Integer.parseInt(evalArgs.get(1));
+                                    String sessionKey = evalArgs.get(2);
+                                    int argvOffset = 2 + numKeys;
+                                    String requestingOwner = evalArgs.get(argvOffset);
+                                    String candidateJson = evalArgs.get(argvOffset + 1);
+                                    String existing = strings.get(sessionKey);
+                                    long status = 1L;
+                                    if (existing != null) {
+                                        try {
+                                            JsonObject doc = new JsonObject(existing);
+                                            Object ownerVal = doc.getValue("username");
+                                            if (!(ownerVal instanceof String owner) || owner.isBlank()
+                                                    || !owner.equals(requestingOwner)) {
+                                                return Future.succeededFuture(NumberType.create(0));
+                                            }
+                                            status = 2L;
+                                        } catch (Exception e) {
+                                            return Future.succeededFuture(NumberType.create(0));
+                                        }
+                                    }
+                                    for (int i = 0; i < numKeys; i++) {
+                                        String k = evalArgs.get(2 + i);
+                                        strings.remove(k);
+                                        hashes.remove(k);
+                                        sets.remove(k);
+                                        counters.remove(k);
+                                    }
+                                    strings.put(sessionKey, candidateJson);
+                                    return Future.succeededFuture(NumberType.create(status));
+                                }
+                                if (script.contains("cjson.decode") && script.contains("'EXISTING'")) {
+                                    String sessionKey = evalArgs.get(2);
+                                    String requestingOwner = evalArgs.get(3);
+                                    String candidateJson = evalArgs.get(4);
+                                    String existing = strings.get(sessionKey);
+                                    if (existing != null) {
+                                        try {
+                                            JsonObject doc = new JsonObject(existing);
+                                            Object ownerVal = doc.getValue("username");
+                                            if (!(ownerVal instanceof String owner) || owner.isBlank()
+                                                    || !owner.equals(requestingOwner)) {
+                                                MultiType denied = MultiType.create(1, false);
+                                                denied.add(BulkType.create(io.vertx.core.buffer.Buffer.buffer("DENIED"), false));
+                                                return Future.succeededFuture(denied);
+                                            }
+                                            MultiType found = MultiType.create(2, false);
+                                            found.add(BulkType.create(io.vertx.core.buffer.Buffer.buffer("EXISTING"), false));
+                                            found.add(BulkType.create(io.vertx.core.buffer.Buffer.buffer(existing), false));
+                                            return Future.succeededFuture(found);
+                                        } catch (Exception e) {
+                                            MultiType denied = MultiType.create(1, false);
+                                            denied.add(BulkType.create(io.vertx.core.buffer.Buffer.buffer("DENIED"), false));
+                                            return Future.succeededFuture(denied);
+                                        }
+                                    }
+                                    strings.put(sessionKey, candidateJson);
+                                    MultiType created = MultiType.create(1, false);
+                                    created.add(BulkType.create(io.vertx.core.buffer.Buffer.buffer("CREATED"), false));
+                                    return Future.succeededFuture(created);
+                                }
+                                if (script.contains("string.find(val") && script.contains("connectionId")) {
+                                    String expectedConnId = evalArgs.get(3);
+                                    String current = strings.get(key);
+                                    if (current != null && current.contains("\"connectionId\":\"" + expectedConnId + "\"")) {
+                                        strings.remove(key);
+                                        return Future.succeededFuture(NumberType.create(1));
+                                    }
+                                    return Future.succeededFuture(NumberType.create(0));
+                                }
+                                if (script.contains("redis.call('del', KEYS[1])")
+                                        && script.contains("redis.call('get', KEYS[1])")) {
+                                    String expected = evalArgs.get(3);
+                                    String current = strings.get(key);
+                                    if (expected != null && expected.equals(current)) {
+                                        strings.remove(key);
+                                        return Future.succeededFuture(NumberType.create(1));
+                                    }
+                                    return Future.succeededFuture(NumberType.create(0));
                                 }
                                 return Future.succeededFuture(NumberType.create(0));
                             }
-                            if (script.contains("redis.call('del', KEYS[1])")
-                                    && script.contains("redis.call('get', KEYS[1])")) {
-                                String expected = evalArgs.get(3);
-                                String current = strings.get(key);
-                                if (expected != null && expected.equals(current)) {
-                                    strings.remove(key);
-                                    return Future.succeededFuture(NumberType.create(1));
-                                }
-                                return Future.succeededFuture(NumberType.create(0));
-                            }
-                            return Future.succeededFuture(NumberType.create(0));
                         }
                         default:
                             throw new UnsupportedOperationException("Unimplemented RedisAPI method: " + name);

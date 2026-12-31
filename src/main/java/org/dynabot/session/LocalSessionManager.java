@@ -7,9 +7,12 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.time.Instant;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Local in-memory session manager.
@@ -22,54 +25,95 @@ public class LocalSessionManager implements SessionManager {
     private final AtomicLong sessionCount = new AtomicLong(0);
 
     @Override
-    public Future<ClientSession> createSession(String clientId, boolean cleanSession) {
-        // Check if session exists
-        ClientSession existingSession = sessions.get(clientId);
-
-        if (existingSession != null) {
-            if (cleanSession) {
-                // Clean session requested, remove old session
-                if (sessions.remove(clientId) != null) {
-                    sessionCount.decrementAndGet();
-                }
-                log.debug("Removed existing session for client: {}", clientId);
-            } else {
-                // Restore existing session into a distinct instance with a fresh connectionId epoch
-                // so takeover guards (localSessions.remove(clientId, oldSession)) never match the new session
-                existingSession.ensureInitialized();
-                java.util.Set<Integer> restoredInboundQoS2 = ConcurrentHashMap.newKeySet();
-                restoredInboundQoS2.addAll(existingSession.getInboundQoS2());
-                java.util.concurrent.ConcurrentLinkedQueue<ClientSession.QueuedMessage> restoredQueue =
-                        new java.util.concurrent.ConcurrentLinkedQueue<>(existingSession.getPendingQueue());
-                ClientSession restoredSession = ClientSession.builder()
-                        .clientId(clientId)
-                        .username(existingSession.getUsername())
-                        .cleanSession(false)
-                        .connectionId(UUID.randomUUID().toString())
-                        .connectedAt(Instant.now())
-                        .lastActivityAt(Instant.now())
-                        .nodeId(existingSession.getNodeId())
-                        .verticleId(existingSession.getVerticleId())
-                        .subscriptions(new ConcurrentHashMap<>(existingSession.getSubscriptions()))
-                        .pendingQoS1(new ConcurrentHashMap<>(existingSession.getPendingQoS1()))
-                        .pendingQoS2(new ConcurrentHashMap<>(existingSession.getPendingQoS2()))
-                        .inboundQoS2(restoredInboundQoS2)
-                        .pendingQueue(restoredQueue)
-                        .messageIdCounter(existingSession.getMessageIdCounter())
-                        .sequenceCounter(existingSession.getSequenceCounter())
-                        .restored(true)
-                        .build();
-                restoredSession.ensureInitialized();
-                sessions.put(clientId, restoredSession);
-                log.debug("Restored existing session for client: {} (connectionId={})",
-                        clientId, restoredSession.getConnectionId());
-                return Future.succeededFuture(restoredSession);
-            }
+    public Future<ClientSession> createSession(String clientId, boolean cleanSession,
+            String ownerUsername, boolean enforceOwnership) {
+        if (enforceOwnership && (ownerUsername == null || ownerUsername.isBlank())) {
+            log.warn("Rejecting session creation for clientId={}: missing authenticated owner username", clientId);
+            return Future.failedFuture(new SessionOwnershipException(
+                    clientId, ownerUsername,
+                    "Authenticated username is required to claim session for clientId=" + clientId));
         }
 
-        // Create new session
-        ClientSession session = ClientSession.builder()
+        AtomicReference<SessionOwnershipException> ownershipError = new AtomicReference<>();
+        AtomicReference<ClientSession> resultRef = new AtomicReference<>();
+
+        sessions.compute(clientId, (key, existingSession) -> {
+            if (existingSession != null) {
+                if (enforceOwnership) {
+                    String existingOwner = existingSession.getUsername();
+                    if (existingOwner == null || existingOwner.isBlank() || !existingOwner.equals(ownerUsername)) {
+                        log.warn("Session ownership mismatch for clientId={} requestingUser={}",
+                                clientId, ownerUsername);
+                        ownershipError.set(new SessionOwnershipException(
+                                clientId, ownerUsername,
+                                "Session for clientId=" + clientId + " is owned by another user"));
+                        return existingSession;
+                    }
+                }
+
+                if (cleanSession) {
+                    // Clean session requested by valid owner (or unauthenticated mode): replace in-place
+                    ClientSession fresh = buildNewSession(clientId, true, ownerUsername);
+                    resultRef.set(fresh);
+                    log.debug("Replaced existing session with clean session for client: {} (connectionId={})",
+                            clientId, fresh.getConnectionId());
+                    return fresh;
+                } else {
+                    // Restore existing session into a distinct instance with a fresh connectionId epoch
+                    // so takeover guards (localSessions.remove(clientId, oldSession)) never match the new session
+                    existingSession.ensureInitialized();
+                    Set<Integer> restoredInboundQoS2 = ConcurrentHashMap.newKeySet();
+                    restoredInboundQoS2.addAll(existingSession.getInboundQoS2());
+                    ConcurrentLinkedQueue<ClientSession.QueuedMessage> restoredQueue =
+                            new ConcurrentLinkedQueue<>(existingSession.getPendingQueue());
+                    String resolvedOwner = enforceOwnership
+                            ? existingSession.getUsername()
+                            : (ownerUsername != null ? ownerUsername : existingSession.getUsername());
+                    ClientSession restoredSession = ClientSession.builder()
+                            .clientId(clientId)
+                            .username(resolvedOwner)
+                            .cleanSession(false)
+                            .connectionId(UUID.randomUUID().toString())
+                            .connectedAt(Instant.now())
+                            .lastActivityAt(Instant.now())
+                            .nodeId(existingSession.getNodeId())
+                            .verticleId(existingSession.getVerticleId())
+                            .subscriptions(new ConcurrentHashMap<>(existingSession.getSubscriptions()))
+                            .pendingQoS1(new ConcurrentHashMap<>(existingSession.getPendingQoS1()))
+                            .pendingQoS2(new ConcurrentHashMap<>(existingSession.getPendingQoS2()))
+                            .inboundQoS2(restoredInboundQoS2)
+                            .pendingQueue(restoredQueue)
+                            .messageIdCounter(existingSession.getMessageIdCounter())
+                            .sequenceCounter(existingSession.getSequenceCounter())
+                            .restored(true)
+                            .build();
+                    restoredSession.ensureInitialized();
+                    resultRef.set(restoredSession);
+                    log.debug("Restored existing session for client: {} (connectionId={})",
+                            clientId, restoredSession.getConnectionId());
+                    return restoredSession;
+                }
+            }
+
+            // Create new session
+            ClientSession session = buildNewSession(clientId, cleanSession, ownerUsername);
+            sessionCount.incrementAndGet();
+            resultRef.set(session);
+            log.debug("Created new session for client: {} (connectionId={})", clientId, session.getConnectionId());
+            return session;
+        });
+
+        SessionOwnershipException error = ownershipError.get();
+        if (error != null) {
+            return Future.failedFuture(error);
+        }
+        return Future.succeededFuture(resultRef.get());
+    }
+
+    private ClientSession buildNewSession(String clientId, boolean cleanSession, String ownerUsername) {
+        return ClientSession.builder()
                 .clientId(clientId)
+                .username(ownerUsername)
                 .cleanSession(cleanSession)
                 .connectionId(UUID.randomUUID().toString())
                 .restored(false)
@@ -79,12 +123,6 @@ public class LocalSessionManager implements SessionManager {
                 .pendingQoS1(new ConcurrentHashMap<>())
                 .pendingQoS2(new ConcurrentHashMap<>())
                 .build();
-
-        sessions.put(clientId, session);
-        sessionCount.incrementAndGet();
-
-        log.debug("Created new session for client: {} (connectionId={})", clientId, session.getConnectionId());
-        return Future.succeededFuture(session);
     }
 
     @Override

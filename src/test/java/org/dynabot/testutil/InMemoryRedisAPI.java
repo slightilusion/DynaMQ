@@ -1,6 +1,7 @@
 package org.dynabot.testutil;
 
 import io.vertx.core.Future;
+import io.vertx.core.json.JsonObject;
 import io.vertx.redis.client.RedisAPI;
 import io.vertx.redis.client.Response;
 import io.vertx.redis.client.ResponseType;
@@ -304,6 +305,67 @@ public class InMemoryRedisAPI {
             synchronized (luaLock) {
                 String script = evalArgs.get(0);
                 String key = evalArgs.get(2);
+
+                if (script.contains("cjson.decode") && script.contains("for i = 1, #KEYS do")) {
+                    // Atomic claim for cleanSession=true
+                    int numKeys = Integer.parseInt(evalArgs.get(1));
+                    String sessionKey = evalArgs.get(2);
+                    int argvOffset = 2 + numKeys;
+                    String requestingOwner = evalArgs.get(argvOffset);
+                    String candidateJson = evalArgs.get(argvOffset + 1);
+                    long ttlSeconds = Long.parseLong(evalArgs.get(argvOffset + 2));
+
+                    Entry existing = getLiveEntry(sessionKey);
+                    int status = 1;
+                    if (existing != null && existing.value != null) {
+                        try {
+                            JsonObject doc = new JsonObject(existing.value);
+                            Object ownerVal = doc.getValue("username");
+                            if (!(ownerVal instanceof String owner) || owner.isBlank()
+                                    || !owner.equals(requestingOwner)) {
+                                return Future.succeededFuture(integer(0));
+                            }
+                            status = 2;
+                        } catch (Exception e) {
+                            return Future.succeededFuture(integer(0));
+                        }
+                    }
+                    for (int i = 0; i < numKeys; i++) {
+                        String k = evalArgs.get(2 + i);
+                        store.remove(k);
+                        sets.remove(k);
+                    }
+                    long exp = ttlSeconds > 0 ? nowMillis.get() + ttlSeconds * 1000L : -1;
+                    store.put(sessionKey, new Entry(candidateJson, exp));
+                    return Future.succeededFuture(integer(status));
+                }
+
+                if (script.contains("cjson.decode") && script.contains("'EXISTING'")) {
+                    // Atomic claim/restore for cleanSession=false
+                    String sessionKey = evalArgs.get(2);
+                    String requestingOwner = evalArgs.get(3);
+                    String candidateJson = evalArgs.get(4);
+                    long ttlSeconds = Long.parseLong(evalArgs.get(5));
+
+                    Entry existing = getLiveEntry(sessionKey);
+                    if (existing != null && existing.value != null) {
+                        try {
+                            JsonObject doc = new JsonObject(existing.value);
+                            Object ownerVal = doc.getValue("username");
+                            if (!(ownerVal instanceof String owner) || owner.isBlank()
+                                    || !owner.equals(requestingOwner)) {
+                                return Future.succeededFuture(multi(List.of(bulkString("DENIED"))));
+                            }
+                            return Future.succeededFuture(multi(List.of(
+                                    bulkString("EXISTING"), bulkString(existing.value))));
+                        } catch (Exception e) {
+                            return Future.succeededFuture(multi(List.of(bulkString("DENIED"))));
+                        }
+                    }
+                    long exp = ttlSeconds > 0 ? nowMillis.get() + ttlSeconds * 1000L : -1;
+                    store.put(sessionKey, new Entry(candidateJson, exp));
+                    return Future.succeededFuture(multi(List.of(bulkString("CREATED"))));
+                }
 
                 if (script.contains("redis.call('srem', KEYS[2], ARGV[2])")
                         && script.contains("redis.call('get', KEYS[3])")) {
