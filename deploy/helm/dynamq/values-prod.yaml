@@ -1,0 +1,84 @@
+# Production-hardened fail-closed overrides for DynaMQ HA on Kubernetes.
+# Mirrors deploy/application.prod.yml:
+# - Plaintext MQTT (1883) disabled; TLS 1.2/1.3 (8883) enabled with Secret-mounted certs
+# - Redis-backed MQTT auth and deny-by-default ACL
+# - Secret-backed ADMIN_API_KEY and optional ADMIN_VIEWER_API_KEY (no hardcoded secrets)
+# - Hard pod anti-affinity across nodes and PodDisruptionBudget protecting Hazelcast quorum
+
+replicaCount: 3
+
+podAntiAffinity: hard
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+
+hazelcast:
+  kubernetesEnabled: true
+  splitBrainEnabled: true
+  quorumSize: 2
+
+server:
+  plaintextEnabled: false
+  proxyProtocolEnabled: false
+
+ssl:
+  enabled: true
+  existingSecret: dynamq-tls
+  certFile: tls.crt
+  keyFile: tls.key
+  clientAuth: none
+  protocols:
+    - TLSv1.2
+    - TLSv1.3
+
+websocket:
+  enabled: false
+  wssEnabled: false
+
+auth:
+  enabled: true
+  provider: redis
+  allowLegacyPlaintext: false
+  bcryptCost: 12
+
+acl:
+  enabled: true
+  provider: redis
+  defaultAllow: false
+
+security:
+  allowInsecureDefaults: false
+
+adminAuth:
+  enabled: true
+  existingSecret: dynamq-admin-secret
+  apiKeySecretKey: ADMIN_API_KEY
+  viewerApiKeySecretKey: ADMIN_VIEWER_API_KEY
+
+redis:
+  enabled: true
+  existingSecret: dynamq-redis-secret
+  urlSecretKey: REDIS_URL
+
+kafka:
+  enabled: true
+  bootstrapServers: kafka-bootstrap.messaging.svc.cluster.local:9092
+  producer:
+    acks: "all"
+    enableIdempotence: true
+    maxInFlightRequests: 5
+    retries: 3
+  consumer:
+    enabled: true
+    groupId: dynamq-broker
+    autoOffsetReset: latest
+    enableAutoCommit: true
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 2Gi
+  limits:
+    cpu: "4"
+    memory: 4Gi

@@ -1,0 +1,15 @@
+apiVersion: v2
+name: dynamq
+description: High-performance, HA MQTT broker based on Vert.x, Hazelcast, Redis, and Kafka
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+keywords:
+  - mqtt
+  - iot
+  - broker
+  - vertx
+  - hazelcast
+home: https://github.com/slightilusion/DynaMQ
+sources:
+  - https://github.com/slightilusion/DynaMQ

@@ -1,0 +1,190 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "dynamq.fullname" . }}
+  labels:
+    {{- include "dynamq.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "dynamq.headlessServiceName" . }}
+  podManagementPolicy: {{ .Values.podManagementPolicy }}
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "dynamq.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "dynamq.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "dynamq.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if eq .Values.podAntiAffinity "hard" }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  {{- include "dynamq.selectorLabels" . | nindent 18 }}
+              topologyKey: kubernetes.io/hostname
+      {{- else if eq .Values.podAntiAffinity "soft" }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "dynamq.selectorLabels" . | nindent 20 }}
+                topologyKey: kubernetes.io/hostname
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: dynamq
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            {{- if .Values.server.plaintextEnabled }}
+            - name: mqtt
+              containerPort: {{ .Values.service.mqttPort }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.ssl.enabled }}
+            - name: mqtts
+              containerPort: {{ .Values.service.mqttsPort }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.websocket.enabled }}
+            - name: ws
+              containerPort: {{ .Values.service.wsPort }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.websocket.wssEnabled }}
+            - name: wss
+              containerPort: {{ .Values.service.wssPort }}
+              protocol: TCP
+            {{- end }}
+            - name: admin
+              containerPort: {{ .Values.service.adminPort }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ .Values.service.metricsPort }}
+              protocol: TCP
+            - name: hazelcast
+              containerPort: {{ .Values.hazelcast.port }}
+              protocol: TCP
+          env:
+            - name: HOSTNAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: DYNAMQ_HAZELCAST_CLUSTER_NAME
+              value: {{ .Values.hazelcast.clusterName | quote }}
+            - name: DYNAMQ_HAZELCAST_PORT
+              value: {{ .Values.hazelcast.port | quote }}
+            - name: DYNAMQ_HAZELCAST_KUBERNETES_ENABLED
+              value: {{ .Values.hazelcast.kubernetesEnabled | quote }}
+            - name: DYNAMQ_HAZELCAST_KUBERNETES_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: DYNAMQ_HAZELCAST_KUBERNETES_SERVICE
+              value: {{ include "dynamq.headlessServiceName" . | quote }}
+            - name: DYNAMQ_HAZELCAST_SPLIT_BRAIN_ENABLED
+              value: {{ .Values.hazelcast.splitBrainEnabled | quote }}
+            - name: DYNAMQ_HAZELCAST_QUORUM_SIZE
+              value: {{ .Values.hazelcast.quorumSize | quote }}
+            - name: ADMIN_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.adminAuth.existingSecret | quote }}
+                  key: {{ .Values.adminAuth.apiKeySecretKey | quote }}
+            {{- if .Values.adminAuth.viewerApiKeySecretKey }}
+            - name: ADMIN_VIEWER_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.adminAuth.existingSecret | quote }}
+                  key: {{ .Values.adminAuth.viewerApiKeySecretKey | quote }}
+                  optional: true
+            {{- end }}
+            {{- if .Values.admin.corsAllowedOrigins }}
+            - name: ADMIN_CORS_ALLOWED_ORIGINS
+              value: {{ .Values.admin.corsAllowedOrigins | quote }}
+            {{- end }}
+            {{- if .Values.redis.existingSecret }}
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.redis.existingSecret | quote }}
+                  key: {{ .Values.redis.urlSecretKey | quote }}
+            {{- else }}
+            - name: REDIS_URL
+              value: {{ .Values.redis.url | quote }}
+            {{- end }}
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              value: {{ .Values.kafka.bootstrapServers | quote }}
+            - name: JAVA_OPTS
+              value: {{ .Values.javaOpts | quote }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.probes.liveness.path }}
+              port: metrics
+            initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.probes.readiness.path }}
+              port: metrics
+            initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /app/application.yml
+              subPath: application.yml
+              readOnly: true
+            {{- if and .Values.ssl.enabled .Values.ssl.existingSecret }}
+            - name: tls-certs
+              mountPath: /app/certs
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "dynamq.fullname" . }}-config
+        {{- if and .Values.ssl.enabled .Values.ssl.existingSecret }}
+        - name: tls-certs
+          secret:
+            secretName: {{ .Values.ssl.existingSecret }}
+            defaultMode: 0440
+        {{- end }}
