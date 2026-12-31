@@ -120,7 +120,7 @@ dynamq:
       enabled: true
       group-id: dynamq-broker
       auto-offset-reset: latest
-      enable-auto-commit: true
+      enable-auto-commit: false
 
   metrics:
     enabled: true

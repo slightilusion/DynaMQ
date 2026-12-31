@@ -10,7 +10,6 @@ import io.vertx.core.eventbus.MessageConsumer;
 import io.vertx.core.json.JsonObject;
 import io.vertx.mqtt.MqttEndpoint;
 import io.vertx.redis.client.RedisAPI;
-import io.vertx.redis.client.RedisConnection;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.acl.AclProvider;
 import org.dynabot.config.AppConfig;
@@ -50,7 +49,7 @@ public class ClusterMessageRouter {
     private final boolean redisEnabled;
 
     private ResilientRedisClient redisClient;
-    private volatile RedisConnection pubsubConnection;
+    private volatile ResilientRedisClient.PubSubRegistration pubSubRegistration;
     private ObjectMapper objectMapper;
     private final List<MessageConsumer<?>> eventBusConsumers = new ArrayList<>();
     private volatile AclProvider aclProvider;
@@ -97,46 +96,16 @@ public class ClusterMessageRouter {
     }
 
     /**
-     * Initialize Redis for PubSub
+     * Initialize Redis for PubSub using the shared resilient multiplexer
      */
     private void initializeRedis() {
         this.redisClient = ResilientRedisClient.getShared(vertx, config);
-
-        // Create separate connection for PubSub subscription
-        redisClient.createPubSubConnection()
-                .onSuccess(conn -> {
-                    this.pubsubConnection = conn;
-                    setupPubSubHandler(conn);
-                    subscribeToChannels(conn);
-                })
-                .onFailure(err -> log.error("Failed to connect to Redis for PubSub", err));
-    }
-
-    /**
-     * Setup PubSub message handler
-     */
-    private void setupPubSubHandler(RedisConnection conn) {
-        conn.handler(message -> {
-            if (message.size() >= 3) {
-                String type = message.get(0).toString();
-                if ("message".equals(type)) {
-                    String channel = message.get(1).toString();
-                    String payload = message.get(2).toString();
-                    handleRedisPubSubMessage(channel, payload);
-                }
-            }
-        });
-    }
-
-    /**
-     * Subscribe to Redis channels
-     */
-    private void subscribeToChannels(RedisConnection conn) {
         String nodeChannel = NODE_PUBLISH_PREFIX + nodeId;
-
-        RedisAPI.api(conn).subscribe(List.of(CLUSTER_PUBLISH_CHANNEL, nodeChannel))
-                .onSuccess(v -> log.info("Subscribed to Redis channels: {}, {}", CLUSTER_PUBLISH_CHANNEL, nodeChannel))
-                .onFailure(err -> log.error("Failed to subscribe to Redis channels", err));
+        this.pubSubRegistration = redisClient.subscribe(
+                List.of(CLUSTER_PUBLISH_CHANNEL, nodeChannel),
+                this::handleRedisPubSubMessage,
+                () -> log.info("Resubscribed ClusterMessageRouter to Redis channels: {}, {}",
+                        CLUSTER_PUBLISH_CHANNEL, nodeChannel));
     }
 
     /**
@@ -499,9 +468,10 @@ public class ClusterMessageRouter {
         }
         eventBusConsumers.clear();
 
-        if (pubsubConnection != null) {
-            pubsubConnection.close();
-            pubsubConnection = null;
+        ResilientRedisClient.PubSubRegistration reg = this.pubSubRegistration;
+        this.pubSubRegistration = null;
+        if (reg != null) {
+            reg.close();
         }
         log.info("Cluster message router stopped");
     }

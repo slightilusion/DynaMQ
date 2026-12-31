@@ -9,7 +9,13 @@ import org.dynabot.testutil.InMemoryRedisAPI;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -236,5 +242,167 @@ class RedisSessionManagerTest {
                             });
                 })
                 .onComplete(ctx.succeeding(v -> ctx.completeNow()));
+    }
+
+    @Test
+    void atomicLuaOwnershipRejectsCrossUserRestoreAndCleanDeleteWithoutMutatingState(Vertx vertx, VertxTestContext ctx) {
+        InMemoryRedisAPI redis = new InMemoryRedisAPI();
+        AppConfig config = createConfig("node-1", 30, 3600);
+        RedisSessionManager manager = new RedisSessionManager(vertx, config, redis.api());
+
+        String clientId = "redis-owned-client";
+        manager.createSession(clientId, false, "alice")
+                .compose(session -> {
+                    session.addSubscription("alice/secret/#", 1);
+                    return manager.updateSession(session)
+                            .compose(v -> manager.saveInboundQoS2(clientId, 42))
+                            .compose(v -> manager.disconnectSession(session));
+                })
+                .compose(v -> manager.createSession(clientId, false, "bob")
+                        .transform(ar -> {
+                            ctx.verify(() -> {
+                                assertTrue(ar.failed(), "Bob must not restore Alice's session");
+                                assertInstanceOf(SessionOwnershipException.class, ar.cause());
+                            });
+                            return io.vertx.core.Future.succeededFuture();
+                        }))
+                .compose(v -> manager.createSession(clientId, true, "bob")
+                        .transform(ar -> {
+                            ctx.verify(() -> {
+                                assertTrue(ar.failed(), "Bob must not wipe Alice's session with cleanSession=true");
+                                assertInstanceOf(SessionOwnershipException.class, ar.cause());
+                                // Verify Alice's Redis session and inbound QoS 2 keys are still intact
+                                assertNotNull(redis.getRaw(RedisSessionManager.SESSION_KEY_PREFIX + clientId));
+                                assertTrue(redis.getSetMembers("dynamq:inbound:qos2:" + clientId).contains("42"));
+                            });
+                            return io.vertx.core.Future.succeededFuture();
+                        }))
+                .compose(v -> manager.createSession(clientId, false, "alice"))
+                .compose(restored -> {
+                    ctx.verify(() -> {
+                        assertTrue(restored.isRestored());
+                        assertEquals("alice", restored.getUsername());
+                        assertEquals(1, restored.getSubscriptions().get("alice/secret/#"));
+                        assertTrue(restored.getInboundQoS2().contains(42));
+                    });
+                    return manager.createSession(clientId, true, "alice");
+                })
+                .onComplete(ctx.succeeding(fresh -> {
+                    ctx.verify(() -> {
+                        assertFalse(fresh.isRestored());
+                        assertEquals("alice", fresh.getUsername());
+                        assertTrue(fresh.getSubscriptions().isEmpty());
+                        assertTrue(fresh.getInboundQoS2().isEmpty());
+                    });
+                    ctx.completeNow();
+                }));
+    }
+
+    @Test
+    void rejectsLegacyPersistedSessionWithNullOrBlankUsernameInRedis(Vertx vertx, VertxTestContext ctx) {
+        InMemoryRedisAPI redis = new InMemoryRedisAPI();
+        AppConfig config = createConfig("node-1", 30, 3600);
+        RedisSessionManager manager = new RedisSessionManager(vertx, config, redis.api());
+
+        // Seed legacy session with null username via unauthenticated 2-arg createSession
+        manager.createSession("legacy-redis-1", false)
+                .compose(v -> manager.createSession("legacy-redis-1", false, "alice")
+                        .transform(ar -> {
+                            ctx.verify(() -> {
+                                assertTrue(ar.failed());
+                                assertInstanceOf(SessionOwnershipException.class, ar.cause());
+                            });
+                            return io.vertx.core.Future.succeededFuture();
+                        }))
+                .compose(v -> manager.createSession("legacy-redis-1", true, "alice")
+                        .transform(ar -> {
+                            ctx.verify(() -> {
+                                assertTrue(ar.failed());
+                                assertInstanceOf(SessionOwnershipException.class, ar.cause());
+                                assertNotNull(redis.getRaw(RedisSessionManager.SESSION_KEY_PREFIX + "legacy-redis-1"));
+                            });
+                            return io.vertx.core.Future.succeededFuture();
+                        }))
+                .compose(v -> manager.isSessionOwnedBy("legacy-redis-1", "alice"))
+                .onComplete(ctx.succeeding(owned -> {
+                    ctx.verify(() -> assertFalse(owned));
+                    ctx.completeNow();
+                }));
+    }
+
+    @Test
+    void isSessionOwnedByReadsAuthoritativeRedisStateAcrossNodes(Vertx vertx, VertxTestContext ctx) {
+        InMemoryRedisAPI redis = new InMemoryRedisAPI();
+        RedisSessionManager node1 = new RedisSessionManager(vertx, createConfig("node-1", 30, 3600), redis.api());
+        RedisSessionManager node2 = new RedisSessionManager(vertx, createConfig("node-2", 30, 3600), redis.api());
+
+        node1.createSession("cross-node-client", true, "alice")
+                .compose(v -> node2.isSessionOwnedBy("cross-node-client", "bob"))
+                .compose(bobOwned -> {
+                    ctx.verify(() -> assertFalse(bobOwned));
+                    return node2.isSessionOwnedBy("cross-node-client", "alice");
+                })
+                .onComplete(ctx.succeeding(aliceOwned -> {
+                    ctx.verify(() -> assertTrue(aliceOwned));
+                    ctx.completeNow();
+                }));
+    }
+
+    @Test
+    void concurrentRedisConnectRaceEnforcesSingleOwnerAtomically(Vertx vertx, VertxTestContext ctx) throws Exception {
+        InMemoryRedisAPI redis = new InMemoryRedisAPI();
+        RedisSessionManager manager = new RedisSessionManager(vertx, createConfig("node-1", 30, 3600), redis.api());
+
+        int threads = 8;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            for (int round = 0; round < 15; round++) {
+                String clientId = "redis-race-" + round;
+                CountDownLatch ready = new CountDownLatch(threads);
+                CountDownLatch start = new CountDownLatch(1);
+                AtomicInteger aliceWins = new AtomicInteger();
+                AtomicInteger bobWins = new AtomicInteger();
+                AtomicInteger ownershipRejects = new AtomicInteger();
+
+                List<java.util.concurrent.Future<?>> tasks = new ArrayList<>();
+                for (int i = 0; i < threads; i++) {
+                    final String user = (i % 2 == 0) ? "alice" : "bob";
+                    final boolean clean = (i % 4 == 0);
+                    tasks.add(pool.submit(() -> {
+                        ready.countDown();
+                        try {
+                            start.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                        io.vertx.core.Future<ClientSession> res = manager.createSession(clientId, clean, user);
+                        if (res.succeeded()) {
+                            if ("alice".equals(user)) {
+                                aliceWins.incrementAndGet();
+                            } else {
+                                bobWins.incrementAndGet();
+                            }
+                        } else if (res.cause() instanceof SessionOwnershipException) {
+                            ownershipRejects.incrementAndGet();
+                        }
+                    }));
+                }
+
+                assertTrue(ready.await(5, TimeUnit.SECONDS));
+                start.countDown();
+                for (java.util.concurrent.Future<?> t : tasks) {
+                    t.get(5, TimeUnit.SECONDS);
+                }
+
+                assertTrue((aliceWins.get() > 0 && bobWins.get() == 0)
+                                || (bobWins.get() > 0 && aliceWins.get() == 0),
+                        "Both users claimed " + clientId + ": alice=" + aliceWins.get() + ", bob=" + bobWins.get());
+                assertEquals(threads / 2, ownershipRejects.get());
+            }
+            ctx.completeNow();
+        } finally {
+            pool.shutdownNow();
+        }
     }
 }

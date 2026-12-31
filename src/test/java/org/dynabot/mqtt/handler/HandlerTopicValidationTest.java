@@ -173,6 +173,55 @@ class HandlerTopicValidationTest {
         assertEquals(1, subscriptionManager.getClientSubscriptions("sub-client").size());
     }
 
+    @Test
+    void testDisconnectHandlerDropsInvalidWillTopicsWithoutCallingPublishInternal() {
+        String[] invalidTopics = {
+                null,
+                "",
+                "devices/+/status",
+                "devices/#",
+                "devices/bad\u0000/status"
+        };
+
+        for (int i = 0; i < invalidTopics.length; i++) {
+            String invalidTopic = invalidTopics[i];
+            AtomicInteger publishInternalCalls = new AtomicInteger(0);
+            PublishHandler spyPublishHandler = new PublishHandler(
+                    vertx, sessionManager, subscriptionManager, appConfig,
+                    retainStore, null, createAclProvider(new AtomicInteger(), true), null) {
+                @Override
+                public Future<Void> publishInternal(String sourceClientId, String topic, Buffer payload,
+                        MqttQoS qos, boolean retain) {
+                    publishInternalCalls.incrementAndGet();
+                    return super.publishInternal(sourceClientId, topic, payload, qos, retain);
+                }
+            };
+
+            DisconnectHandler disconnectHandler = new DisconnectHandler(
+                    vertx, sessionManager, subscriptionManager, spyPublishHandler);
+
+            String clientId = "restored-bad-will-" + i;
+            EndpointRecorder recorder = new EndpointRecorder();
+            MqttEndpoint endpoint = recorder.asProxy();
+            ClientSession session = sessionManager.createSession(clientId, false).result();
+            session.setEndpoint(endpoint);
+            session.setRestored(true);
+            session.setWillMessage(ClientSession.WillMessage.builder()
+                    .topic(invalidTopic)
+                    .payload("offline".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                    .qos(1)
+                    .retain(true)
+                    .build());
+
+            Future<Void> result = disconnectHandler.handle(endpoint, session, true);
+            assertTrue(result.succeeded(), "Disconnect should succeed cleanly for invalid Will topic: " + invalidTopic);
+            assertEquals(0, publishInternalCalls.get(),
+                    "publishInternal() must be skipped for invalid Will topic: " + invalidTopic);
+            assertEquals(0, retainStore.getRetainCount(),
+                    "Retain store must remain empty for invalid Will topic: " + invalidTopic);
+        }
+    }
+
     private static AclProvider createAclProvider(AtomicInteger callCounter, boolean allow) {
         return new AclProvider() {
             @Override

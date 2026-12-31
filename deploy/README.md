@@ -46,6 +46,97 @@ Use `deploy/docker-compose-server-a.yml` (Nodes 1 & 2) and `deploy/docker-compos
 
 ---
 
+## Kubernetes HA Deployment (Helm v3)
+
+A production-ready Helm v3 chart is provided in `deploy/helm/dynamq/`. It deploys:
+- A 3-replica broker `StatefulSet` running as non-root UID `1001` with pod anti-affinity, `/health` liveness and `/ready` readiness probes on port `9090`, and `DYNAMQ_HAZELCAST_KUBERNETES_ENABLED=true`.
+- A headless `Service` (`<release>-headless`, port `5701`) and least-privilege `ServiceAccount` + `Role`/`RoleBinding` for Hazelcast Kubernetes peer discovery.
+- A `PodDisruptionBudget` (`minAvailable: 2` by default) matching `DYNAMQ_HAZELCAST_QUORUM_SIZE=2` so node drains never break cluster quorum.
+- A client `Service` (MQTT/MQTTS, Admin API, Prometheus metrics) and a non-root Admin UI `Deployment` + `Service`.
+
+External managed or operator-deployed Redis and Kafka clusters are required (they are intentionally **not** bundled in this chart).
+
+### 1. Create Required Kubernetes Secrets
+
+Never hardcode `ADMIN_API_KEY`, Redis credentials, or TLS private keys in Helm values files:
+
+```bash
+kubectl create namespace dynamq
+
+# Admin API key (minimum 32 characters; optional VIEWER key for values-prod.yaml)
+kubectl create secret generic dynamq-admin-secret \
+  --namespace dynamq \
+  --from-literal=ADMIN_API_KEY="$(openssl rand -hex 32)" \
+  --from-literal=ADMIN_VIEWER_API_KEY="$(openssl rand -hex 32)"
+
+# External Redis connection string (used by values-prod.yaml)
+kubectl create secret generic dynamq-redis-secret \
+  --namespace dynamq \
+  --from-literal=REDIS_URL="redis://:strongpassword@redis.messaging.svc.cluster.local:6379"
+
+# TLS certificate & private key for MQTTS (port 8883)
+kubectl create secret tls dynamq-tls \
+  --namespace dynamq \
+  --cert=server.crt \
+  --key=server.key
+```
+
+### 2. Install or Upgrade the Chart
+
+For default development/staging HA installs:
+
+```bash
+helm upgrade --install dynamq deploy/helm/dynamq \
+  --namespace dynamq \
+  --set redis.url="redis://redis.messaging.svc.cluster.local:6379" \
+  --set kafka.bootstrapServers="kafka.messaging.svc.cluster.local:9092"
+```
+
+For fail-closed TLS-only production installs (mirrors `deploy/application.prod.yml` with plaintext MQTT disabled, Redis auth/ACL enabled, hard pod anti-affinity, and Secret-backed credentials):
+
+```bash
+helm upgrade --install dynamq deploy/helm/dynamq \
+  --namespace dynamq \
+  -f deploy/helm/dynamq/values-prod.yaml \
+  --set kafka.bootstrapServers="kafka-bootstrap.messaging.svc.cluster.local:9092"
+```
+
+### 3. Validate Rendered Manifests Locally
+
+```bash
+helm lint deploy/helm/dynamq
+helm lint deploy/helm/dynamq -f deploy/helm/dynamq/values-prod.yaml
+helm template dynamq deploy/helm/dynamq | kubeconform -strict -summary
+helm template dynamq deploy/helm/dynamq -f deploy/helm/dynamq/values-prod.yaml | kubeconform -strict -summary
+```
+
+---
+
+## Local Testcontainers Integration Testing
+
+Unit tests (`*Test.java`) use in-memory test doubles and require **no Docker daemon**:
+
+```bash
+mvn -B test
+```
+
+Real-backend integration tests (`*IT.java`) run via `maven-failsafe-plugin` against live Redis and Kafka Testcontainers (Docker required):
+- `RedisLuaScriptsIT`: executes all 6 production Redis Lua scripts (`RedisOfflineMessageStore`, `RedisSessionManager`, `NodeHealthMonitor`) against `redis:7-alpine`.
+- `KafkaIntegrationIT`: verifies `KafkaPublisher` (`acks=all`, idempotence) and `KafkaCommandConsumer` (delivery, consumer group rebalancing, offset commits) against `apache/kafka-native:3.8.0`.
+- `HazelcastFailoverIT`: starts two clustered Vert.x/Hazelcast nodes backed by `redis:7-alpine`, terminates one node, and verifies stale connection cleanup and LWT delivery.
+
+Run the full build (unit tests + integration tests + JaCoCo + SpotBugs) or only the integration suite:
+
+```bash
+# Full verification (unit + integration tests + JaCoCo + SpotBugs)
+mvn -B verify
+
+# Integration tests only
+mvn -B test-compile failsafe:integration-test failsafe:verify
+```
+
+---
+
 ## Ports & Health Probes
 
 | Service | Host Port | Container Port | Probe / Description |

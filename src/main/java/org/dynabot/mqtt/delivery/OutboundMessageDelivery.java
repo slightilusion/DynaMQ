@@ -14,6 +14,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Shared outbound MQTT delivery guard.
@@ -34,6 +35,7 @@ public class OutboundMessageDelivery {
     private final int writeQueueHighWaterMark;
     private final int writeQueueLowWaterMark;
     private final int backpressureDisconnectThreshold;
+    private final AtomicBoolean draining = new AtomicBoolean(false);
 
     public OutboundMessageDelivery(SessionManager sessionManager, AppConfig config) {
         this(sessionManager,
@@ -101,11 +103,16 @@ public class OutboundMessageDelivery {
         if (session == null || topic == null) {
             return false;
         }
+        if (qos < 0 || qos > 2) {
+            log.warn("Rejecting outbound delivery to {} on topic {} due to invalid QoS {}",
+                    session.getClientId(), topic, qos);
+            return false;
+        }
         session.ensureInitialized();
         Buffer safePayload = payload != null ? payload : Buffer.buffer();
 
         // QoS 0: fire-and-forget, does not consume inflight window, dropped when write queue is saturated
-        if (qos <= 0) {
+        if (qos == 0) {
             MqttEndpoint endpoint = session.getEndpoint();
             if (endpoint == null || !endpoint.isConnected()) {
                 return false;
@@ -148,10 +155,21 @@ public class OutboundMessageDelivery {
     }
 
     /**
+     * Suppress queue draining while the broker verticle is draining inflight handshakes for shutdown.
+     */
+    public void setDraining(boolean draining) {
+        this.draining.set(draining);
+    }
+
+    public boolean isDraining() {
+        return this.draining.get();
+    }
+
+    /**
      * Drain queued messages into the inflight window when capacity and write-queue headroom are available.
      */
     public void drainQueue(ClientSession session) {
-        if (session == null) {
+        if (session == null || draining.get()) {
             return;
         }
         session.ensureInitialized();
@@ -239,6 +257,11 @@ public class OutboundMessageDelivery {
     }
 
     private void sendTrackedQoSMessage(ClientSession session, String topic, byte[] payload, int qos, boolean retain) {
+        if (qos != 1 && qos != 2) {
+            log.warn("Refusing to send tracked QoS message to {} on topic {} with invalid QoS {}",
+                    session.getClientId(), topic, qos);
+            return;
+        }
         int messageId = session.nextMessageId();
         ClientSession.DeliveryState initialState = qos == 1
                 ? ClientSession.DeliveryState.WAIT_PUBACK

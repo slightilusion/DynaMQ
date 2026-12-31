@@ -303,6 +303,18 @@ public final class FakeRedisSupport {
                             }
                             case "expire":
                                 return Future.succeededFuture(NumberType.create(1));
+                            case "incr": {
+                                String key = (String) args[0];
+                                long next = Long.parseLong(strings.getOrDefault(key, "0")) + 1L;
+                                strings.put(key, String.valueOf(next));
+                                return Future.succeededFuture(NumberType.create(next));
+                            }
+                            case "decr": {
+                                String key = (String) args[0];
+                                long next = Long.parseLong(strings.getOrDefault(key, "0")) - 1L;
+                                strings.put(key, String.valueOf(next));
+                                return Future.succeededFuture(NumberType.create(next));
+                            }
                             case "close":
                                 return null;
                             case "toString":
@@ -352,12 +364,16 @@ public final class FakeRedisSupport {
     }
 
     /**
-     * Controllable fake RedisConnection that allows triggering exceptionHandler and endHandler in tests.
+     * Controllable fake RedisConnection that allows triggering exceptionHandler, endHandler,
+     * and Pub/Sub messages in tests, and records sent Redis commands.
      */
     public static class ControllableRedisConnection {
         private volatile Handler<Throwable> exceptionHandler;
         private volatile Handler<Void> endHandler;
+        private volatile Handler<Response> messageHandler;
         private volatile boolean closed = false;
+        private final List<Request> sentRequests = new CopyOnWriteArrayList<>();
+        private final List<String> sentCommands = new CopyOnWriteArrayList<>();
         private final RedisConnection proxy;
 
         public ControllableRedisConnection() {
@@ -377,8 +393,15 @@ public final class FakeRedisSupport {
                                 this.endHandler = endH;
                                 return p;
                             case "handler":
+                                @SuppressWarnings("unchecked")
+                                Handler<Response> mh = (Handler<Response>) args[0];
+                                this.messageHandler = mh;
                                 return p;
                             case "send":
+                                if (args != null && args.length > 0 && args[0] instanceof Request req) {
+                                    sentRequests.add(req);
+                                    sentCommands.add(req.toString());
+                                }
                                 return Future.succeededFuture(SimpleStringType.OK);
                             case "close":
                                 closed = true;
@@ -407,6 +430,37 @@ public final class FakeRedisSupport {
             if (h != null) {
                 h.handle(null);
             }
+        }
+
+        public void triggerMessage(String channel, String payload) {
+            Handler<Response> h = messageHandler;
+            if (h != null) {
+                MultiType msg = MultiType.create(3, false);
+                msg.add(bulk("message"));
+                msg.add(bulk(channel));
+                msg.add(bulk(payload));
+                h.handle(msg);
+            }
+        }
+
+        public boolean hasExceptionHandler() {
+            return exceptionHandler != null;
+        }
+
+        public boolean hasEndHandler() {
+            return endHandler != null;
+        }
+
+        public boolean hasMessageHandler() {
+            return messageHandler != null;
+        }
+
+        public List<Request> getSentRequests() {
+            return Collections.unmodifiableList(sentRequests);
+        }
+
+        public List<String> getSentCommands() {
+            return Collections.unmodifiableList(sentCommands);
         }
 
         public boolean isClosed() {

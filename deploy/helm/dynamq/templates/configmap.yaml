@@ -1,0 +1,144 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "dynamq.fullname" . }}-config
+  labels:
+    {{- include "dynamq.labels" . | nindent 4 }}
+data:
+  application.yml: |
+    dynamq:
+      server:
+        port: {{ .Values.service.mqttPort }}
+        plaintext-enabled: {{ .Values.server.plaintextEnabled }}
+        ssl-port: {{ .Values.service.mqttsPort }}
+        websocket-port: {{ .Values.service.wsPort }}
+        max-connections: {{ .Values.server.maxConnections }}
+        verticle-instances: {{ .Values.server.verticleInstances }}
+        proxy-protocol-enabled: {{ .Values.server.proxyProtocolEnabled }}
+        idle-timeout-seconds: {{ .Values.server.idleTimeoutSeconds }}
+        reuse-port: {{ .Values.server.reusePort }}
+
+      mqtt:
+        max-message-size: {{ .Values.mqtt.maxMessageSize }}
+        max-client-id-length: {{ .Values.mqtt.maxClientIdLength }}
+        default-qos: {{ .Values.mqtt.defaultQos }}
+        keep-alive-max: {{ .Values.mqtt.keepAliveMax }}
+        session-expiry: {{ .Values.mqtt.sessionExpiry }}
+        max-inflight-messages: {{ .Values.mqtt.maxInflightMessages }}
+        max-queued-messages: {{ .Values.mqtt.maxQueuedMessages }}
+        max-subscriptions-per-client: {{ .Values.mqtt.maxSubscriptionsPerClient }}
+        outbound-write-queue-high-water-mark: {{ .Values.mqtt.outboundWriteQueueHighWaterMark }}
+        backpressure-disconnect-threshold: {{ .Values.mqtt.backpressureDisconnectThreshold }}
+        retain-max-entries: {{ .Values.mqtt.retainMaxEntries }}
+        retain-max-payload-bytes: {{ .Values.mqtt.retainMaxPayloadBytes }}
+        retain-ttl-seconds: {{ .Values.mqtt.retainTtlSeconds }}
+        retry-interval-ms: {{ .Values.mqtt.retryIntervalMs }}
+        max-retries: {{ .Values.mqtt.maxRetries }}
+        offline-queue-max-size: {{ .Values.mqtt.offlineQueueMaxSize }}
+
+      ssl:
+        enabled: {{ .Values.ssl.enabled }}
+        cert-path: /app/certs/{{ .Values.ssl.certFile }}
+        key-path: /app/certs/{{ .Values.ssl.keyFile }}
+        key-password: ${SSL_KEY_PASSWORD:}
+        keystore-path: ${SSL_KEYSTORE_PATH:}
+        keystore-type: ${SSL_KEYSTORE_TYPE:PKCS12}
+        truststore-path: ${SSL_TRUSTSTORE_PATH:}
+        truststore-type: ${SSL_TRUSTSTORE_TYPE:PEM}
+        truststore-password: ${SSL_TRUSTSTORE_PASSWORD:}
+        ca-cert-path: {{ if .Values.ssl.caCertFile }}/app/certs/{{ .Values.ssl.caCertFile }}{{ else }}${SSL_CA_CERT_PATH:}{{ end }}
+        client-auth: {{ .Values.ssl.clientAuth }}
+        protocols:
+          {{- range .Values.ssl.protocols }}
+          - {{ . }}
+          {{- end }}
+
+      websocket:
+        enabled: {{ .Values.websocket.enabled }}
+        path: {{ .Values.websocket.path }}
+        wss-enabled: {{ .Values.websocket.wssEnabled }}
+        wss-port: {{ .Values.service.wssPort }}
+
+      auth:
+        enabled: {{ .Values.auth.enabled }}
+        provider: {{ .Values.auth.provider }}
+        allow-legacy-plaintext: {{ .Values.auth.allowLegacyPlaintext }}
+        bcrypt-cost: {{ .Values.auth.bcryptCost }}
+
+      acl:
+        enabled: {{ .Values.acl.enabled }}
+        provider: {{ .Values.acl.provider }}
+        default-allow: {{ .Values.acl.defaultAllow }}
+
+      security:
+        allow-insecure-defaults: {{ .Values.security.allowInsecureDefaults }}
+
+      cluster:
+        enabled: true
+        type: hazelcast
+        node-name: ${HOSTNAME:node-1}
+
+      admin:
+        port: {{ .Values.service.adminPort }}
+        max-body-size: {{ .Values.admin.maxBodySize }}
+        cors:
+          allowed-origins: ${ADMIN_CORS_ALLOWED_ORIGINS:}
+        auth:
+          enabled: {{ .Values.adminAuth.enabled }}
+          api-key: ${ADMIN_API_KEY:}
+          {{- if .Values.adminAuth.viewerApiKeySecretKey }}
+          keys:
+            - name: ops-viewer
+              key: ${ADMIN_VIEWER_API_KEY:}
+              role: VIEWER
+          {{- else }}
+          keys: []
+          {{- end }}
+        audit:
+          max-entries: {{ .Values.admin.auditMaxEntries }}
+        rate-limit:
+          enabled: {{ .Values.admin.rateLimit.enabled }}
+          max-connections-per-ip: {{ .Values.admin.rateLimit.maxConnectionsPerIp }}
+          connect-rate-per-second: {{ .Values.admin.rateLimit.connectRatePerSecond }}
+          trusted-proxies:
+            {{- if .Values.admin.rateLimit.trustedProxies }}
+            {{- range .Values.admin.rateLimit.trustedProxies }}
+            - {{ . | quote }}
+            {{- end }}
+            {{- else }}
+            []
+            {{- end }}
+
+      redis:
+        enabled: {{ .Values.redis.enabled }}
+        connection-string: ${REDIS_URL:{{ .Values.redis.url }}}
+        max-pool-size: {{ .Values.redis.maxPoolSize }}
+        max-waiting-handlers: {{ .Values.redis.maxWaitingHandlers }}
+
+      kafka:
+        enabled: {{ .Values.kafka.enabled }}
+        bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:{{ .Values.kafka.bootstrapServers }}}
+        topic-prefix: {{ .Values.kafka.topicPrefix }}
+        producer:
+          acks: {{ .Values.kafka.producer.acks | quote }}
+          enable-idempotence: {{ .Values.kafka.producer.enableIdempotence }}
+          max-in-flight-requests: {{ .Values.kafka.producer.maxInFlightRequests }}
+          retries: {{ .Values.kafka.producer.retries }}
+          batch-size: {{ .Values.kafka.producer.batchSize }}
+          linger-ms: {{ .Values.kafka.producer.lingerMs }}
+        consumer:
+          enabled: {{ .Values.kafka.consumer.enabled }}
+          group-id: {{ .Values.kafka.consumer.groupId }}
+          auto-offset-reset: {{ .Values.kafka.consumer.autoOffsetReset }}
+          enable-auto-commit: {{ .Values.kafka.consumer.enableAutoCommit }}
+
+      metrics:
+        enabled: true
+        port: {{ .Values.service.metricsPort }}
+        path: /metrics
+
+    logging:
+      level:
+        root: {{ .Values.logging.root }}
+        org.dynabot: {{ .Values.logging.dynamq }}
+        io.vertx: {{ .Values.logging.vertx }}

@@ -30,7 +30,7 @@ public class RouteManager {
     private volatile Map<String, DataRoute> routeCache = new ConcurrentHashMap<>();
     private final ResilientRedisClient redisClient;
     private final RedisAPI directRedis;
-    private volatile RedisConnection pubSubConnection;
+    private volatile ResilientRedisClient.PubSubRegistration pubSubRegistration;
     private final boolean redisEnabled;
 
     public RouteManager(Vertx vertx, AppConfig config) {
@@ -79,24 +79,13 @@ public class RouteManager {
             return;
         }
 
-        redisClient.createPubSubConnection()
-                .onSuccess(conn -> {
-                    this.pubSubConnection = conn;
-                    conn.handler(message -> {
-                        if (message != null && message.size() >= 3) {
-                            String type = message.get(0).toString();
-                            if ("message".equals(type)) {
-                                String payload = message.get(2).toString();
-                                handleSyncMessage(payload);
-                            }
-                        }
-                    });
-
-                    RedisAPI.api(conn).subscribe(List.of(ROUTES_SYNC_CHANNEL))
-                            .onSuccess(v -> log.info("Subscribed to route sync channel (instance={})", instanceId))
-                            .onFailure(err -> log.error("Failed to subscribe to route sync", err));
-                })
-                .onFailure(err -> log.error("Failed to connect for route sync", err));
+        this.pubSubRegistration = redisClient.subscribe(
+                ROUTES_SYNC_CHANNEL,
+                (channel, payload) -> handleSyncMessage(payload),
+                () -> {
+                    log.info("Route sync Pub/Sub reconnected (instance={}); reloading routes", instanceId);
+                    loadRoutes();
+                });
     }
 
     /**
@@ -291,16 +280,16 @@ public class RouteManager {
     }
 
     /**
-     * Close the dedicated Pub/Sub connection for route sync.
+     * Unregister the Pub/Sub listener for route sync.
      */
     public void stop() {
-        RedisConnection conn = pubSubConnection;
-        pubSubConnection = null;
-        if (conn != null) {
+        ResilientRedisClient.PubSubRegistration reg = pubSubRegistration;
+        pubSubRegistration = null;
+        if (reg != null) {
             try {
-                conn.close();
+                reg.close();
             } catch (Exception e) {
-                log.debug("Error closing route sync connection: {}", e.getMessage());
+                log.debug("Error closing route sync registration: {}", e.getMessage());
             }
         }
     }

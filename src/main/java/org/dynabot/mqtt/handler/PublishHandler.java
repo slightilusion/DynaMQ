@@ -148,20 +148,43 @@ public class PublishHandler {
                         if (!isNew) {
                             log.debug("Duplicate inbound QoS 2 PUBLISH from {}: messageId={}, sending PUBREC only",
                                     session.getClientId(), messageId);
-                            endpoint.publishReceived(messageId);
+                            handleQoSAck(endpoint, qos, messageId);
                             return Future.succeededFuture();
                         }
-                        if (!session.isCleanSession()) {
-                            sessionManager.saveInboundQoS2(session.getClientId(), messageId)
-                                    .onFailure(err -> log.warn("Failed to persist inbound QoS 2 ID {} for {}: {}",
-                                            messageId, session.getClientId(), err.getMessage()));
-                        }
+                        Future<Void> persistQoS2Future = !session.isCleanSession()
+                                ? sessionManager.saveInboundQoS2(session.getClientId(), messageId)
+                                        .recover(err -> {
+                                            log.warn("Failed to persist inbound QoS 2 ID {} for {}: {}",
+                                                    messageId, session.getClientId(), err.getMessage());
+                                            session.removeInboundQoS2(messageId);
+                                            return Future.failedFuture(err);
+                                        })
+                                : Future.succeededFuture();
+
+                        return persistQoS2Future
+                                .compose(v -> publishInternal(session.getClientId(), topic, payload, qos, retain)
+                                        .recover(err -> {
+                                            session.removeInboundQoS2(messageId);
+                                            if (!session.isCleanSession()) {
+                                                sessionManager.removeInboundQoS2(session.getClientId(), messageId)
+                                                        .onFailure(removeErr -> log.warn(
+                                                                "Failed to roll back persisted inbound QoS 2 ID {} for {}: {}",
+                                                                messageId, session.getClientId(),
+                                                                removeErr.getMessage()));
+                                            }
+                                            return Future.failedFuture(err);
+                                        }))
+                                .map(v -> {
+                                    handleQoSAck(endpoint, qos, messageId);
+                                    return (Void) null;
+                                });
                     }
 
-                    // Handle QoS acknowledgments
-                    handleQoSAck(endpoint, qos, messageId);
-
-                    return publishInternal(session.getClientId(), topic, payload, qos, retain);
+                    return publishInternal(session.getClientId(), topic, payload, qos, retain)
+                            .map(v -> {
+                                handleQoSAck(endpoint, qos, messageId);
+                                return (Void) null;
+                            });
                 })
                 .onComplete(ar -> MetricsVerticle.recordPublishLatency(System.nanoTime() - startNanos));
     }
@@ -194,14 +217,16 @@ public class PublishHandler {
 
         // Enqueue QoS 1/2 messages for disconnected persistent subscribers
         Future<Void> offlineFuture = (safeQos.value() > 0 && offlineMessageStore != null)
-                ? enqueueForOfflineSubscribers(topic, safePayload, safeQos, retain)
+                ? enqueueForOfflineSubscribers(topic, safePayload, safeQos)
                 : Future.succeededFuture();
 
         return Future.all(routeFuture, broadcastFuture, kafkaFuture, retainFuture, offlineFuture).mapEmpty();
     }
 
-    private Future<Void> enqueueForOfflineSubscribers(String topic, Buffer payload, MqttQoS qos, boolean retain) {
+    private Future<Void> enqueueForOfflineSubscribers(String topic, Buffer payload, MqttQoS qos) {
         return subscriptionManager.findPersistedMatchingSubscribers(topic)
+                .onFailure(err -> log.warn("Failed to lookup offline subscribers for topic {}: {}",
+                        topic, err.getMessage()))
                 .compose(persistedSubscribers -> {
                     if (persistedSubscribers == null || persistedSubscribers.isEmpty()) {
                         return Future.succeededFuture();
@@ -225,21 +250,19 @@ public class PublishHandler {
                                                 if (optSession.isEmpty() || optSession.get().isCleanSession()) {
                                                     return Future.succeededFuture();
                                                 }
+                                                // MQTT 3.1.1 Section 3.3.1.3: queued subscription deliveries must have retain=false
                                                 OfflineMessage offlineMsg = OfflineMessage.builder()
                                                         .topic(topic)
                                                         .payload(payload.getBytes())
                                                         .qos(effectiveQos)
-                                                        .retain(retain)
+                                                        .retain(false)
                                                         .timestamp(System.currentTimeMillis())
                                                         .build();
                                                 return offlineMessageStore.enqueue(subscriberClientId, offlineMsg);
                                             });
                                 })
-                                .recover(err -> {
-                                    log.warn("Failed to enqueue offline message for {}: {}",
-                                            subscriberClientId, err.getMessage());
-                                    return Future.<Void>succeededFuture();
-                                });
+                                .onFailure(err -> log.warn("Failed to enqueue offline message for {}: {}",
+                                        subscriberClientId, err.getMessage()));
                         enqueueFutures.add(f);
                     }
 
@@ -247,14 +270,16 @@ public class PublishHandler {
                         return Future.<Void>succeededFuture();
                     }
                     return Future.all(enqueueFutures).<Void>mapEmpty();
-                })
-                .recover(err -> {
-                    log.warn("Failed to lookup offline subscribers for topic {}: {}", topic, err.getMessage());
-                    return Future.<Void>succeededFuture();
                 });
     }
 
     private void handleQoSAck(MqttEndpoint endpoint, MqttQoS qos, int messageId) {
+        if (endpoint == null || !endpoint.isConnected()) {
+            if (qos == MqttQoS.AT_LEAST_ONCE || qos == MqttQoS.EXACTLY_ONCE) {
+                log.debug("Skipping {} ack for messageId={} because endpoint is disconnected", qos, messageId);
+            }
+            return;
+        }
         switch (qos) {
             case AT_LEAST_ONCE: // QoS 1
                 endpoint.publishAcknowledge(messageId);
@@ -279,6 +304,7 @@ public class PublishHandler {
 
         log.debug("Routing to {} local subscribers for topic: {}", subscribers.size(), topic);
 
+        List<Future<Void>> deliveryFutures = new ArrayList<>(subscribers.size());
         // Route to each subscriber
         for (Map.Entry<String, Integer> entry : subscribers.entrySet()) {
             String subscriberClientId = entry.getKey();
@@ -288,35 +314,37 @@ public class PublishHandler {
             int subscriberQos = entry.getValue();
             int effectiveQos = Math.min(qos.value(), subscriberQos);
 
-            deliverToLocalSubscriber(subscriberClientId, topic, payload, effectiveQos);
+            deliveryFutures.add(deliverToLocalSubscriber(subscriberClientId, topic, payload, effectiveQos));
         }
 
-        return Future.succeededFuture();
+        return Future.all(deliveryFutures).mapEmpty();
     }
 
-    private void deliverToLocalSubscriber(String clientId, String topic, Buffer payload, int qos) {
-        sessionManager.getSession(clientId)
-                .onSuccess(optSession -> {
-                    if (optSession.isPresent()) {
-                        ClientSession session = optSession.get();
-                        aclProvider.checkPermission(session.getClientId(), session.getUsername(),
-                                        AclProvider.ACTION_SUBSCRIBE, topic)
-                                .onSuccess(allowed -> {
-                                    if (!Boolean.TRUE.equals(allowed)) {
-                                        log.debug("ACL denied delivery to local {}: topic={}", clientId, topic);
-                                        return;
-                                    }
-                                    // MQTT 3.1.1 Section 3.3.1.3: live forwarded messages must always have retain=false
-                                    session.runOnContext(() ->
-                                            outboundDelivery.deliver(session, topic, payload, qos, false,
-                                                    MetricsVerticle::incrementMessagesSent));
-                                    log.trace("Delivered to local {}: topic={}, qos={}", clientId, topic, qos);
-                                })
-                                .onFailure(err -> log.warn("ACL check failed during delivery to {}: {}",
-                                        clientId, err.getMessage()));
+    private Future<Void> deliverToLocalSubscriber(String clientId, String topic, Buffer payload, int qos) {
+        return sessionManager.getSession(clientId)
+                .onFailure(err -> log.warn("Failed to deliver to {}: {}", clientId, err.getMessage()))
+                .compose(optSession -> {
+                    if (optSession.isEmpty()) {
+                        return Future.<Void>succeededFuture();
                     }
-                })
-                .onFailure(err -> log.warn("Failed to deliver to {}: {}", clientId, err.getMessage()));
+                    ClientSession session = optSession.get();
+                    return aclProvider.checkPermission(session.getClientId(), session.getUsername(),
+                                    AclProvider.ACTION_SUBSCRIBE, topic)
+                            .onFailure(err -> log.warn("ACL check failed during delivery to {}: {}",
+                                    clientId, err.getMessage()))
+                            .map(allowed -> {
+                                if (!Boolean.TRUE.equals(allowed)) {
+                                    log.debug("ACL denied delivery to local {}: topic={}", clientId, topic);
+                                    return (Void) null;
+                                }
+                                // MQTT 3.1.1 Section 3.3.1.3: live forwarded messages must always have retain=false
+                                session.runOnContext(() ->
+                                        outboundDelivery.deliver(session, topic, payload, qos, false,
+                                                MetricsVerticle::incrementMessagesSent));
+                                log.trace("Delivered to local {}: topic={}, qos={}", clientId, topic, qos);
+                                return (Void) null;
+                            });
+                });
     }
 
     private Future<Void> publishToKafka(String clientId, String topic, Buffer payload, MqttQoS qos) {
@@ -348,7 +376,7 @@ public class PublishHandler {
      * Validate PUBLISH topic name according to MQTT 3.1.1 Section 4.7.
      * Topic names must be non-empty and must not contain '+', '#', or U+0000.
      */
-    static boolean isValidPublishTopic(String topic) {
+    public static boolean isValidPublishTopic(String topic) {
         if (topic == null || topic.isEmpty()) {
             return false;
         }

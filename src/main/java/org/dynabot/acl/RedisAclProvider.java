@@ -38,6 +38,7 @@ public class RedisAclProvider implements AclProvider {
 
     private Long refreshTimerId;
     private volatile RedisConnection pubSubConnection;
+    private volatile ResilientRedisClient.PubSubRegistration pubSubRegistration;
 
     public RedisAclProvider(Vertx vertx, AppConfig config) {
         this(vertx, ResilientRedisClient.getShared(vertx, config), null, config, true);
@@ -81,9 +82,14 @@ public class RedisAclProvider implements AclProvider {
             return;
         }
 
-        redisClient.createPubSubConnection()
-                .onSuccess(this::attachPubSubConnection)
-                .onFailure(err -> log.error("Failed to connect for ACL sync subscription", err));
+        this.pubSubRegistration = redisClient.subscribe(
+                ACL_SYNC_CHANNEL,
+                (channel, payload) -> handleAclSyncMessage(payload),
+                () -> {
+                    log.info("ACL sync Pub/Sub reconnected; reloading ACL rules");
+                    reload().onFailure(err -> log.warn("Failed to reload ACL rules after Pub/Sub reconnect: {}",
+                            err.getMessage()));
+                });
     }
 
     /**
@@ -272,12 +278,21 @@ public class RedisAclProvider implements AclProvider {
     }
 
     /**
-     * Stop the periodic refresh and close PubSub connection.
+     * Stop the periodic refresh and unregister Pub/Sub subscription.
      */
     public void stop() {
         if (refreshTimerId != null) {
             vertx.cancelTimer(refreshTimerId);
             refreshTimerId = null;
+        }
+        ResilientRedisClient.PubSubRegistration reg = this.pubSubRegistration;
+        this.pubSubRegistration = null;
+        if (reg != null) {
+            try {
+                reg.close();
+            } catch (Exception e) {
+                log.debug("Error closing ACL sync PubSub registration: {}", e.getMessage());
+            }
         }
         RedisConnection conn = this.pubSubConnection;
         this.pubSubConnection = null;

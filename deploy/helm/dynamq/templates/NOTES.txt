@@ -1,0 +1,20 @@
+DynaMQ has been deployed in namespace "{{ .Release.Namespace }}".
+
+Broker StatefulSet: {{ include "dynamq.fullname" . }} (replicas: {{ .Values.replicaCount }})
+Hazelcast Headless Service: {{ include "dynamq.headlessServiceName" . }} (quorum: {{ .Values.hazelcast.quorumSize }})
+Client Service: {{ include "dynamq.fullname" . }}
+
+Required Secrets before pods become Ready:
+  1. Admin API key secret "{{ .Values.adminAuth.existingSecret }}" with key "{{ .Values.adminAuth.apiKeySecretKey }}":
+     kubectl create secret generic {{ .Values.adminAuth.existingSecret }} \
+       --namespace {{ .Release.Namespace }} \
+       --from-literal={{ .Values.adminAuth.apiKeySecretKey }}=$(openssl rand -hex 32)
+{{- if and .Values.ssl.enabled .Values.ssl.existingSecret }}
+  2. TLS certificate secret "{{ .Values.ssl.existingSecret }}" containing {{ .Values.ssl.certFile }} and {{ .Values.ssl.keyFile }}:
+     kubectl create secret tls {{ .Values.ssl.existingSecret }} \
+       --namespace {{ .Release.Namespace }} \
+       --cert=server.crt --key=server.key
+{{- end }}
+{{- if .Values.redis.existingSecret }}
+  3. External Redis URL secret "{{ .Values.redis.existingSecret }}" with key "{{ .Values.redis.urlSecretKey }}".
+{{- end }}

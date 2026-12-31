@@ -1,0 +1,226 @@
+# Default values for DynaMQ HA Kubernetes deployment.
+# External Redis and Kafka services are required and are NOT bundled in this chart.
+
+replicaCount: 3
+
+podManagementPolicy: Parallel
+
+image:
+  repository: ghcr.io/slightilusion/dynamq
+  tag: latest
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+rbac:
+  create: true
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1001
+  runAsGroup: 1001
+  fsGroup: 1001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  runAsNonRoot: true
+  runAsUser: 1001
+  runAsGroup: 1001
+  capabilities:
+    drop:
+      - ALL
+
+# Pod anti-affinity to spread broker pods across Kubernetes nodes ("soft", "hard", or "none")
+podAntiAffinity: soft
+nodeSelector: {}
+tolerations: []
+
+# PodDisruptionBudget protects Hazelcast quorum (minAvailable matches hazelcast.quorumSize)
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    cpu: "2"
+    memory: 2Gi
+
+javaOpts: >-
+  -Xms512m -Xmx1g
+  -XX:+UseZGC
+  -XX:MaxDirectMemorySize=256m
+  -Dio.netty.recycler.maxCapacityPerThread=0
+  -Dio.netty.leakDetection.level=disabled
+  -Dvertx.hazelcast.config=/app/cluster.xml
+
+probes:
+  liveness:
+    path: /health
+    initialDelaySeconds: 30
+    periodSeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readiness:
+    path: /ready
+    initialDelaySeconds: 15
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+service:
+  type: ClusterIP
+  annotations: {}
+  mqttPort: 1883
+  mqttsPort: 8883
+  wsPort: 8083
+  wssPort: 8084
+  adminPort: 8080
+  metricsPort: 9090
+
+hazelcast:
+  clusterName: dynamq-cluster
+  port: 5701
+  kubernetesEnabled: true
+  splitBrainEnabled: true
+  quorumSize: 2
+
+server:
+  plaintextEnabled: true
+  maxConnections: 150000
+  verticleInstances: 8
+  proxyProtocolEnabled: false
+  idleTimeoutSeconds: 450
+  reusePort: true
+
+mqtt:
+  maxMessageSize: 65536
+  maxClientIdLength: 128
+  defaultQos: 1
+  keepAliveMax: 300
+  sessionExpiry: 86400
+  maxInflightMessages: 20
+  maxQueuedMessages: 1000
+  maxSubscriptionsPerClient: 1000
+  outboundWriteQueueHighWaterMark: 256
+  backpressureDisconnectThreshold: 100
+  retainMaxEntries: 10000
+  retainMaxPayloadBytes: 67108864
+  retainTtlSeconds: 86400
+  retryIntervalMs: 10000
+  maxRetries: 3
+  offlineQueueMaxSize: 1000
+
+ssl:
+  enabled: false
+  # Kubernetes Secret containing server.crt and server.key (and optional ca.crt)
+  existingSecret: ""
+  certFile: server.crt
+  keyFile: server.key
+  caCertFile: ""
+  clientAuth: none
+  protocols:
+    - TLSv1.2
+    - TLSv1.3
+
+websocket:
+  enabled: false
+  path: /mqtt
+  wssEnabled: false
+
+auth:
+  enabled: true
+  provider: redis
+  allowLegacyPlaintext: false
+  bcryptCost: 12
+
+acl:
+  enabled: true
+  provider: redis
+  defaultAllow: false
+
+security:
+  allowInsecureDefaults: false
+
+# Secret-backed Admin API credentials (never hardcode ADMIN_API_KEY in values files)
+adminAuth:
+  enabled: true
+  existingSecret: dynamq-admin-secret
+  apiKeySecretKey: ADMIN_API_KEY
+  viewerApiKeySecretKey: ""
+
+admin:
+  maxBodySize: 1048576
+  corsAllowedOrigins: ""
+  auditMaxEntries: 10000
+  rateLimit:
+    enabled: true
+    maxConnectionsPerIp: 1000
+    connectRatePerSecond: 200
+    trustedProxies: []
+
+# External Redis service (not bundled)
+redis:
+  enabled: true
+  url: redis://redis:6379
+  # Optional Secret holding REDIS_URL with credentials
+  existingSecret: ""
+  urlSecretKey: REDIS_URL
+  maxPoolSize: 512
+  maxWaitingHandlers: 2048
+
+# External Kafka cluster (not bundled)
+kafka:
+  enabled: true
+  bootstrapServers: kafka:9092
+  topicPrefix: dynamq.
+  producer:
+    acks: "all"
+    enableIdempotence: true
+    maxInFlightRequests: 5
+    retries: 3
+    batchSize: 32768
+    lingerMs: 10
+  consumer:
+    enabled: true
+    groupId: dynamq-broker
+    autoOffsetReset: latest
+    enableAutoCommit: false
+
+logging:
+  root: INFO
+  dynamq: INFO
+  vertx: INFO
+
+adminUi:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: ghcr.io/slightilusion/dynamq-admin-ui
+    tag: latest
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 80
+  apiBase: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi

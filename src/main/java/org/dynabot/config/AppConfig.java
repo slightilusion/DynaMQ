@@ -21,6 +21,9 @@ import java.util.function.Function;
 public class AppConfig {
 
     public static final int MIN_ADMIN_API_KEY_LENGTH = 32;
+    public static final long DEFAULT_READINESS_DRAIN_DELAY_MS = 5000L;
+    public static final long DEFAULT_DRAIN_TIMEOUT_MS = 15000L;
+    public static final long DEFAULT_SHUTDOWN_TIMEOUT_MS = 30000L;
 
     private final JsonObject config;
 
@@ -34,6 +37,9 @@ public class AppConfig {
     private final boolean proxyProtocolEnabled;
     private final int idleTimeoutSeconds;
     private final boolean reusePort;
+    private final long readinessDrainDelayMs;
+    private final long drainTimeoutMs;
+    private final long shutdownTimeoutMs;
 
     // MQTT configuration
     private final int maxMessageSize;
@@ -97,6 +103,9 @@ public class AppConfig {
     private final String sslCaCertPath;
     private final String sslClientAuth;
     private final List<String> sslProtocols;
+    private final boolean sslReloadEnabled;
+    private final long sslReloadPollIntervalMs;
+    private final long sslReloadDebounceMs;
 
     // WebSocket configuration
     private final boolean websocketEnabled;
@@ -109,6 +118,12 @@ public class AppConfig {
     private final String authProvider;
     private final boolean authAllowLegacyPlaintext;
     private final int authBcryptCost;
+    private final int passwordMinLength;
+    private final int passwordMaxLength;
+    private final boolean passwordRequireUppercase;
+    private final boolean passwordRequireLowercase;
+    private final boolean passwordRequireDigit;
+    private final boolean passwordRequireSpecial;
 
     // ACL configuration
     private final boolean aclEnabled;
@@ -130,6 +145,17 @@ public class AppConfig {
     private final int maxConnectionsPerIp;
     private final int connectRatePerSecond;
     private final List<String> trustedProxies;
+    private final boolean adminHttpRateLimitEnabled;
+    private final int adminHttpRateLimitMaxRequests;
+    private final int adminHttpRateLimitWindowSeconds;
+    private final int adminHttpRateLimitMaxTrackedIps;
+    private final List<String> adminHttpRateLimitTrustedProxies;
+    private final boolean adminAuthLockoutEnabled;
+    private final int adminAuthLockoutMaxFailures;
+    private final int adminAuthLockoutFailureWindowSeconds;
+    private final int adminAuthLockoutDurationSeconds;
+    private final int adminAuthLockoutMaxDurationSeconds;
+    private final int adminAuthLockoutMaxTrackedIps;
 
     private final Function<String, String> envLookup;
 
@@ -156,6 +182,13 @@ public class AppConfig {
         this.proxyProtocolEnabled = server.getBoolean("proxy-protocol-enabled", false);
         this.idleTimeoutSeconds = Math.max(0, server.getInteger("idle-timeout-seconds", 450));
         this.reusePort = server.getBoolean("reuse-port", true);
+        this.readinessDrainDelayMs = Math.max(0L, server.getLong("readiness-drain-delay-ms", DEFAULT_READINESS_DRAIN_DELAY_MS));
+        this.drainTimeoutMs = Math.max(0L, server.getLong("drain-timeout-ms", DEFAULT_DRAIN_TIMEOUT_MS));
+        this.shutdownTimeoutMs = Math.max(0L, server.getLong("shutdown-timeout-ms", DEFAULT_SHUTDOWN_TIMEOUT_MS));
+        if (this.shutdownTimeoutMs > 0L && this.shutdownTimeoutMs <= (this.readinessDrainDelayMs + this.drainTimeoutMs)) {
+            log.warn("Configured dynamq.server.shutdown-timeout-ms ({}ms) should exceed readiness-drain-delay-ms ({}ms) + drain-timeout-ms ({}ms)",
+                    this.shutdownTimeoutMs, this.readinessDrainDelayMs, this.drainTimeoutMs);
+        }
 
         // MQTT
         JsonObject mqtt = dynamq.getJsonObject("mqtt", new JsonObject());
@@ -211,7 +244,7 @@ public class AppConfig {
         this.kafkaConsumerEnabled = consumer.getBoolean("enabled", true);
         this.kafkaConsumerGroupId = consumer.getString("group-id", "dynamq-broker");
         this.kafkaConsumerAutoOffsetReset = consumer.getString("auto-offset-reset", "latest");
-        this.kafkaConsumerEnableAutoCommit = consumer.getBoolean("enable-auto-commit", true);
+        this.kafkaConsumerEnableAutoCommit = consumer.getBoolean("enable-auto-commit", false);
 
         // Metrics
         JsonObject metrics = dynamq.getJsonObject("metrics", new JsonObject());
@@ -233,6 +266,10 @@ public class AppConfig {
         this.sslCaCertPath = resolveEnvVar(ssl.getString("ca-cert-path", ""), env);
         this.sslClientAuth = ssl.getString("client-auth", "none");
         this.sslProtocols = parseProtocols(ssl.getJsonArray("protocols"));
+        JsonObject sslReload = ssl.getJsonObject("reload", new JsonObject());
+        this.sslReloadEnabled = sslReload.getBoolean("enabled", true);
+        this.sslReloadPollIntervalMs = Math.max(0L, sslReload.getLong("poll-interval-ms", 30000L));
+        this.sslReloadDebounceMs = Math.max(0L, sslReload.getLong("debounce-ms", 1000L));
 
         // WebSocket
         JsonObject websocket = dynamq.getJsonObject("websocket", new JsonObject());
@@ -251,6 +288,13 @@ public class AppConfig {
                 ? "simple" : resolvedAuthProvider.trim();
         this.authAllowLegacyPlaintext = auth.getBoolean("allow-legacy-plaintext", false);
         this.authBcryptCost = auth.getInteger("bcrypt-cost", 12);
+        JsonObject passwordPolicy = auth.getJsonObject("password-policy", new JsonObject());
+        this.passwordMinLength = Math.max(1, passwordPolicy.getInteger("min-length", 12));
+        this.passwordMaxLength = Math.max(this.passwordMinLength, passwordPolicy.getInteger("max-length", 128));
+        this.passwordRequireUppercase = passwordPolicy.getBoolean("require-uppercase", true);
+        this.passwordRequireLowercase = passwordPolicy.getBoolean("require-lowercase", true);
+        this.passwordRequireDigit = passwordPolicy.getBoolean("require-digit", true);
+        this.passwordRequireSpecial = passwordPolicy.getBoolean("require-special", true);
 
         // ACL (fail-closed defaults)
         JsonObject acl = dynamq.getJsonObject("acl", new JsonObject());
@@ -280,6 +324,26 @@ public class AppConfig {
         this.maxConnectionsPerIp = rateLimit.getInteger("max-connections-per-ip", 100);
         this.connectRatePerSecond = rateLimit.getInteger("connect-rate-per-second", 50);
         this.trustedProxies = parseStringList(rateLimit.getValue("trusted-proxies"));
+
+        JsonObject httpRateLimit = admin.getJsonObject("http-rate-limit", new JsonObject());
+        this.adminHttpRateLimitEnabled = httpRateLimit.getBoolean("enabled", true);
+        this.adminHttpRateLimitMaxRequests = Math.max(1, httpRateLimit.getInteger("max-requests", 120));
+        this.adminHttpRateLimitWindowSeconds = Math.max(1, httpRateLimit.getInteger("window-seconds", 60));
+        this.adminHttpRateLimitMaxTrackedIps = Math.max(1, httpRateLimit.getInteger("max-tracked-ips", 10000));
+        List<String> httpTrustedProxies = httpRateLimit.containsKey("trusted-proxies")
+                ? parseStringList(httpRateLimit.getValue("trusted-proxies"))
+                : this.trustedProxies;
+        this.adminHttpRateLimitTrustedProxies = httpTrustedProxies;
+
+        JsonObject authLockout = adminAuth.getJsonObject("lockout", new JsonObject());
+        this.adminAuthLockoutEnabled = authLockout.getBoolean("enabled", true);
+        this.adminAuthLockoutMaxFailures = Math.max(1, authLockout.getInteger("max-failures", 5));
+        this.adminAuthLockoutFailureWindowSeconds = Math.max(1, authLockout.getInteger("failure-window-seconds", 300));
+        this.adminAuthLockoutDurationSeconds = Math.max(1, authLockout.getInteger("lockout-duration-seconds", 300));
+        this.adminAuthLockoutMaxDurationSeconds = Math.max(
+                this.adminAuthLockoutDurationSeconds,
+                authLockout.getInteger("max-lockout-duration-seconds", 3600));
+        this.adminAuthLockoutMaxTrackedIps = Math.max(1, authLockout.getInteger("max-tracked-ips", 10000));
 
         validateSecurityConfig();
 

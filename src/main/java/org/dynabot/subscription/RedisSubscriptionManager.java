@@ -5,7 +5,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.redis.client.RedisAPI;
-import io.vertx.redis.client.RedisConnection;
 import lombok.extern.slf4j.Slf4j;
 import org.dynabot.config.AppConfig;
 import org.dynabot.session.ResilientRedisClient;
@@ -28,7 +27,7 @@ public class RedisSubscriptionManager {
     private final ResilientRedisClient redisClient;
     private final ObjectMapper objectMapper;
     private final AppConfig config;
-    private volatile RedisConnection pubSubConnection;
+    private volatile ResilientRedisClient.PubSubRegistration pubSubRegistration;
 
     // Local subscription tree for fast matching
     private final SubscriptionTree subscriptionTree;
@@ -51,26 +50,14 @@ public class RedisSubscriptionManager {
     }
 
     /**
-     * Subscribe to subscription updates via Redis PubSub
+     * Subscribe to subscription updates via shared resilient Redis PubSub multiplexer
      */
     private void subscribeToUpdates() {
-        redisClient.createPubSubConnection()
-                .onSuccess(conn -> {
-                    this.pubSubConnection = conn;
-                    conn.handler(message -> {
-                        if (message.size() >= 3) {
-                            String type = message.get(0).toString();
-                            if ("message".equals(type)) {
-                                handleSubscriptionUpdate(message.get(2).toString());
-                            }
-                        }
-                    });
-
-                    RedisAPI.api(conn).subscribe(List.of(SUBSCRIPTION_CHANNEL))
-                            .onSuccess(v -> log.info("Subscribed to subscription updates channel"))
-                            .onFailure(err -> log.error("Failed to subscribe to updates channel", err));
-                })
-                .onFailure(err -> log.error("Failed to connect to Redis for PubSub", err));
+        this.pubSubRegistration = redisClient.subscribe(
+                SUBSCRIPTION_CHANNEL,
+                (channel, payload) -> handleSubscriptionUpdate(payload),
+                () -> log.info("Resubscribed to subscription updates channel after Pub/Sub reconnect: {}",
+                        SUBSCRIPTION_CHANNEL));
     }
 
     /**
@@ -295,13 +282,13 @@ public class RedisSubscriptionManager {
      */
     public void stop() {
         log.info("Stopping RedisSubscriptionManager");
-        RedisConnection conn = pubSubConnection;
-        pubSubConnection = null;
-        if (conn != null) {
+        ResilientRedisClient.PubSubRegistration reg = pubSubRegistration;
+        pubSubRegistration = null;
+        if (reg != null) {
             try {
-                conn.close();
+                reg.close();
             } catch (Exception e) {
-                log.debug("Error closing subscription PubSub connection: {}", e.getMessage());
+                log.debug("Error closing subscription PubSub registration: {}", e.getMessage());
             }
         }
         // Clear local caches

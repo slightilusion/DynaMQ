@@ -1,5 +1,6 @@
 package org.dynabot.mqtt;
 
+import io.netty.handler.codec.mqtt.MqttConnectReturnCode;
 import io.netty.handler.codec.mqtt.MqttQoS;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
@@ -30,6 +31,7 @@ public class TestMqttEndpoint {
     public final List<Integer> sentPubrecs = new CopyOnWriteArrayList<>();
     public final List<Integer> sentPubrels = new CopyOnWriteArrayList<>();
     public final List<Integer> sentPubcomps = new CopyOnWriteArrayList<>();
+    public final List<MqttConnectReturnCode> rejectedCodes = new CopyOnWriteArrayList<>();
 
     private final MqttEndpoint proxy;
 
@@ -91,7 +93,11 @@ public class TestMqttEndpoint {
                             return p;
                         case "subscribeAcknowledge":
                         case "unsubscribeAcknowledge":
+                            return p;
                         case "reject":
+                            if (args != null && args.length > 0 && args[0] instanceof MqttConnectReturnCode code) {
+                                rejectedCodes.add(code);
+                            }
                             return p;
                         case "toString":
                             return "TestMqttEndpoint(" + clientId + ")";
