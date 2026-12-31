@@ -199,7 +199,7 @@ kafka:
     enabled: true
     groupId: dynamq-broker
     autoOffsetReset: latest
-    enableAutoCommit: true
+    enableAutoCommit: false
 
 logging:
   root: INFO

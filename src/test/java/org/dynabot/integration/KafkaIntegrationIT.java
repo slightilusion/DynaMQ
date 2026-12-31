@@ -98,7 +98,7 @@ class KafkaIntegrationIT {
                                         .put("enabled", true)
                                         .put("group-id", groupId)
                                         .put("auto-offset-reset", "earliest")
-                                        .put("enable-auto-commit", true))))));
+                                        .put("enable-auto-commit", false))))));
     }
 
     @Test

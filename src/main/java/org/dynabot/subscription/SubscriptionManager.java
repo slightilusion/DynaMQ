@@ -38,8 +38,6 @@ public class SubscriptionManager {
 
     private static final int SSCAN_COUNT = 200;
     private static final int HYDRATION_BATCH_SIZE = 100;
-    private static final long DEFAULT_PUBSUB_INITIAL_BACKOFF_MS = 1000L;
-    private static final long DEFAULT_PUBSUB_MAX_BACKOFF_MS = 30000L;
 
     private final Vertx vertx;
     private final String nodeId;
@@ -62,13 +60,8 @@ public class SubscriptionManager {
     private final ObjectMapper objectMapper = org.dynabot.util.JsonUtils.getMapper();
 
     private final AtomicBoolean stopped = new AtomicBoolean(false);
-    private final AtomicBoolean pubSubConnecting = new AtomicBoolean(false);
-    private final AtomicBoolean pubSubReconnectScheduled = new AtomicBoolean(false);
-    private final AtomicInteger pubSubReconnectAttempts = new AtomicInteger(0);
+    private volatile ResilientRedisClient.PubSubRegistration pubSubRegistration;
     private volatile RedisConnection offlinePubSubConnection;
-    private volatile Long pubSubReconnectTimerId;
-    private volatile long pubSubInitialBackoffMs = DEFAULT_PUBSUB_INITIAL_BACKOFF_MS;
-    private volatile long pubSubMaxBackoffMs = DEFAULT_PUBSUB_MAX_BACKOFF_MS;
 
     public static SubscriptionManager create(Vertx vertx) {
         return new SubscriptionManager(vertx, 0, defaultNodeId());
@@ -95,11 +88,6 @@ public class SubscriptionManager {
 
     String getNodeId() {
         return nodeId;
-    }
-
-    void setPubSubBackoffForTest(long initialBackoffMs, long maxBackoffMs) {
-        this.pubSubInitialBackoffMs = Math.max(1L, initialBackoffMs);
-        this.pubSubMaxBackoffMs = Math.max(this.pubSubInitialBackoffMs, maxBackoffMs);
     }
 
     public void setMaxSubscriptionsPerClient(int maxSubscriptionsPerClient) {
@@ -138,26 +126,22 @@ public class SubscriptionManager {
     }
 
     /**
-     * Stop background Redis Pub/Sub connections and pending reconnect timers.
+     * Stop background Redis Pub/Sub subscriptions and close any attached test connection.
      */
     public void stop() {
         stopped.set(true);
-        Long timerId = pubSubReconnectTimerId;
-        if (timerId != null && vertx != null) {
-            vertx.cancelTimer(timerId);
-            pubSubReconnectTimerId = null;
-        }
-        pubSubReconnectScheduled.set(false);
-        pubSubConnecting.set(false);
-        RedisConnection conn = this.offlinePubSubConnection;
-        this.offlinePubSubConnection = null;
-        if (conn != null) {
+        ResilientRedisClient.PubSubRegistration reg = this.pubSubRegistration;
+        this.pubSubRegistration = null;
+        if (reg != null) {
             try {
-                conn.close();
+                reg.close();
             } catch (Exception e) {
-                log.debug("Error closing offline subscription Pub/Sub connection: {}", e.getMessage());
+                log.debug("Error closing offline subscription Pub/Sub registration: {}", e.getMessage());
             }
         }
+        RedisConnection conn = this.offlinePubSubConnection;
+        this.offlinePubSubConnection = null;
+        closeQuietly(conn);
     }
 
     /**
@@ -550,41 +534,46 @@ public class SubscriptionManager {
     }
 
     /**
-     * Start or reconnect the Redis Pub/Sub subscriber for offline subscription trie sync.
+     * Subscribe to {@link #OFFLINE_SYNC_CHANNEL} via the shared {@link ResilientRedisClient}
+     * Pub/Sub multiplexer and trigger non-blocking background hydration.
      */
     private void startOfflineSync() {
         ResilientRedisClient client = this.redisClient;
-        if (client == null || stopped.get() || !pubSubConnecting.compareAndSet(false, true)) {
+        if (client == null || stopped.get()) {
             return;
         }
 
-        client.createPubSubConnection()
-                .onSuccess(conn -> {
-                    pubSubConnecting.set(false);
-                    if (stopped.get()) {
-                        closeQuietly(conn);
-                        return;
+        ResilientRedisClient.PubSubRegistration existing = this.pubSubRegistration;
+        if (existing != null) {
+            try {
+                existing.close();
+            } catch (Exception e) {
+                log.debug("Error closing previous offline subscription Pub/Sub registration: {}", e.getMessage());
+            }
+        }
+
+        this.pubSubRegistration = client.subscribe(
+                OFFLINE_SYNC_CHANNEL,
+                (channel, payload) -> handleOfflineSyncMessage(payload),
+                () -> {
+                    if (!stopped.get()) {
+                        log.info("Offline subscription Pub/Sub reconnected; re-hydrating offline trie");
+                        hydrateOfflineSubscriptions();
                     }
-                    attachOfflinePubSubConnection(conn);
-                })
-                .onFailure(err -> {
-                    pubSubConnecting.set(false);
-                    log.warn("Failed to connect to Redis for offline subscription sync: {}", err.getMessage());
-                    schedulePubSubReconnect();
                 });
+
+        hydrateOfflineSubscriptions();
     }
 
     /**
-     * Attach a Redis Pub/Sub connection to {@link #OFFLINE_SYNC_CHANNEL}, wire disconnect recovery,
-     * and trigger non-blocking background hydration once subscribed. Package-private for testing.
+     * Attach a Redis Pub/Sub connection to {@link #OFFLINE_SYNC_CHANNEL} and trigger
+     * non-blocking background hydration once subscribed. Package-private for testing.
      */
     void attachOfflinePubSubConnection(RedisConnection conn) {
         if (conn == null || stopped.get()) {
             return;
         }
         this.offlinePubSubConnection = conn;
-        pubSubReconnectAttempts.set(0);
-        pubSubReconnectScheduled.set(false);
 
         conn.handler(message -> {
             if (message != null && message.size() >= 3) {
@@ -598,58 +587,13 @@ public class SubscriptionManager {
             }
         });
 
-        conn.exceptionHandler(err -> {
-            log.warn("Offline subscription Pub/Sub connection error: {}", err.getMessage());
-            handlePubSubDisconnect(conn);
-        });
-
-        conn.endHandler(v -> {
-            log.warn("Offline subscription Pub/Sub connection closed");
-            handlePubSubDisconnect(conn);
-        });
-
         RedisAPI.api(conn).subscribe(List.of(OFFLINE_SYNC_CHANNEL))
                 .onSuccess(v -> {
                     log.info("Subscribed to offline subscription sync channel: {}", OFFLINE_SYNC_CHANNEL);
                     hydrateOfflineSubscriptions();
                 })
-                .onFailure(err -> {
-                    log.warn("Failed to subscribe to offline subscription sync channel {}: {}",
-                            OFFLINE_SYNC_CHANNEL, err.getMessage());
-                    handlePubSubDisconnect(conn);
-                });
-    }
-
-    private void handlePubSubDisconnect(RedisConnection brokenConn) {
-        if (stopped.get()) {
-            closeQuietly(brokenConn);
-            return;
-        }
-        if (this.offlinePubSubConnection == brokenConn) {
-            this.offlinePubSubConnection = null;
-            closeQuietly(brokenConn);
-            schedulePubSubReconnect();
-        }
-    }
-
-    private void schedulePubSubReconnect() {
-        if (stopped.get() || vertx == null || redisClient == null
-                || !pubSubReconnectScheduled.compareAndSet(false, true)) {
-            return;
-        }
-
-        int attempt = pubSubReconnectAttempts.incrementAndGet();
-        long shift = Math.min(attempt - 1, 30);
-        long delay = Math.min(pubSubInitialBackoffMs * (1L << shift), pubSubMaxBackoffMs);
-        log.info("Scheduling offline subscription Pub/Sub reconnect attempt {} in {}ms", attempt, delay);
-
-        pubSubReconnectTimerId = vertx.setTimer(delay, id -> {
-            pubSubReconnectTimerId = null;
-            pubSubReconnectScheduled.set(false);
-            if (!stopped.get() && offlinePubSubConnection == null) {
-                startOfflineSync();
-            }
-        });
+                .onFailure(err -> log.warn("Failed to subscribe to offline subscription sync channel {}: {}",
+                        OFFLINE_SYNC_CHANNEL, err.getMessage()));
     }
 
     private static void closeQuietly(RedisConnection conn) {
